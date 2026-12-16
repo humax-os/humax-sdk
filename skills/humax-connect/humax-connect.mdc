@@ -1,0 +1,64 @@
+---
+description: Instrument an AI agent with OpenTelemetry or OpenInference for Humax OS, connect Cursor through humax mcp, and confirm first-trace arrival with allowlisted read checks.
+alwaysApply: false
+---
+
+# Humax OS Agent Setup and MCP Rule (Cursor)
+
+Apply this rule when instrumenting an AI agent to send traces to Humax OS or configuring Cursor to connect through `humax mcp`.
+
+## Secret and Scope Rules
+
+- Source `HUMAX_ENDPOINT` and `HUMAX_API_KEY` from the environment. Never write literal API keys into code, `.cursor/mcp.json`, tests, or logs.
+- Require `https://` for `HUMAX_ENDPOINT` unless targeting `localhost`.
+- Use least-privilege scopes: `traces:write` and `agents:read` for tracing and arrival checks, plus `datasets:read`, `scorers:read`, `experiments:read`, and optional `configurations:read` for read-only MCP inspection. Add `experiments:write` (or `checks:report`) only if the user asks to run bounded Practice candidate tests.
+
+## Step 1: Instrument Traces to Humax OS
+
+Export OpenTelemetry or OpenInference spans to `POST /v1/otel/v1/traces` with `Authorization: Bearer ${HUMAX_API_KEY}` and `service.name` equal to the connected agent's **Agent ID in requests**:
+
+- Python: install from the workspace wheel (`pip install "humax-sdk @ https://<your-humax-host>/sdk/humax_sdk-0.1.0-py3-none-any.whl"` or with extras such as `pip install "humax-sdk[langgraph] @ https://<your-humax-host>/sdk/humax_sdk-0.1.0-py3-none-any.whl"` or `[openai-agents]`), call `humax.init("<agent-service-name>")`, enable framework instrumentation (`humax.instrument("langgraph")`, `humax.instrument("openai-agents")`, OpenTelemetry GenAI `GoogleGenAiSdkInstrumentor`, or OpenInference `GoogleGenAIInstrumentor`), and call `humax.flush()` before short scripts exit. For LiteLLM, configure `litellm.callbacks = ["otel"]`, `LITELLM_OTEL_V2=true`, `OTEL_EXPORTER=otlp_http`, `OTEL_ENDPOINT="${HUMAX_ENDPOINT}/v1/otel/v1/traces"`, `OTEL_HEADERS="Authorization=Bearer%20${HUMAX_API_KEY}"`, and `OTEL_SERVICE_NAME="<agent-service-name>"` instead of calling `humax.init(...)`.
+- TypeScript / Node.js (`@humax-os/sdk`, ESM-only): import with `import * as humax from "@humax-os/sdk"`, call `humax.init({ project: "<agent-service-name>" })`, attach instrumentation so spans are emitted (`await humax.instrument("langgraph")`, `await humax.instrument("openai-agents")`, `humax.wrapAnthropic(client)`, or `humax.span(...)` / `humax.modelCall(...)` / `humax.toolCall(...)`), and call `await humax.flush()`.
+- Existing OpenTelemetry setup: keep current exporters and attach an extra OTLP/HTTP `OTLPSpanExporter` pointing to `${HUMAX_ENDPOINT}/v1/otel/v1/traces`.
+
+## Step 2: Configure Cursor MCP (`humax mcp`)
+
+The `--read-only` flag is opt-in on `humax mcp`. Write `.cursor/mcp.json` (or `~/.cursor/mcp.json`) with `${env:...}` expansion and `["mcp", "--read-only"]` by default:
+
+```json
+{
+  "mcpServers": {
+    "humax-os": {
+      "command": "humax",
+      "args": ["mcp", "--read-only"],
+      "env": {
+        "HUMAX_ENDPOINT": "${env:HUMAX_ENDPOINT}",
+        "HUMAX_API_KEY": "${env:HUMAX_API_KEY}"
+      }
+    }
+  }
+}
+```
+
+Omit `--read-only` only when the user explicitly requests bounded Practice candidate runs (`estimate_experiment`, `run_experiment`, `cancel_experiment`, `ensure_reported_check`, `send_feedback`). Reading `list_dataset_rows` or `compare_experiments` accesses assigned Practice (`development`) rows only and reserves read rows for development even when `--read-only` is set.
+
+## Step 3: Send One Test Trace and Verify First-Trace Arrival
+
+Send one local test request and confirm arrival using allowlisted read checks only:
+
+1. Check that `POST /v1/otel/v1/traces` returned HTTP 200 with zero `rejectedSpans` and no unmapped `service.name` warning.
+2. Run `humax doctor --json` (or call `doctor_preflight` via `humax mcp`) to verify host reachability (`GET /healthz`, `GET /readyz`, `GET /auth/config`), API key auth, and workspace-level status. Browser-only checks reporting `skip` are expected for a scoped API key.
+3. Because `humax doctor` checks aggregate workspace trace presence, confirm your specific agent via `GET /v1/connected-agents` using `list_agents` in `humax mcp` (or `humax_sdk.Client().agents()`, or an authenticated `GET /v1/connected-agents` request) and confirm the matching `service_name` has a non-null `first_trace_at` or `last_trace_at`.
+
+A signed-in user inspects individual trace bodies in Humax OS under **Live -> Requests**.
+
+## Governance Boundaries
+
+Never attempt or claim to perform human-only governance actions:
+
+- Never sign a quality bar (Task Bar).
+- Never accept or validate a check or judge, and never set `decides_by` to `rule`.
+- Never record a release decision, adopt a version, or mark a Final check.
+- Never edit or create a dataset, confirm expected answers, or submit human review labels.
+- Never read Final check (`held_out`) questions or answers.
+- Never deploy to production, change production defaults, delete agents, edit retention settings, or mint API keys.

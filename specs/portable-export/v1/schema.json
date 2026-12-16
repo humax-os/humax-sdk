@@ -1,0 +1,792 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://humax-os.github.io/humax-sdk/specs/portable-export/v1/schema.json",
+  "title": "Humax OS Portable Workspace Export Format 1",
+  "description": "Manifest schema (top-level) and per-part JSON Lines record schemas ($defs/part_*) for aq.workspace-export format_version 1.",
+  "$ref": "#/$defs/manifest",
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "nullableUuid": {
+      "oneOf": [
+        { "$ref": "#/$defs/uuid" },
+        { "type": "null" }
+      ]
+    },
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "personRef": {
+      "description": "Workspace-scoped member reference: sha256(workspace_id + '\\x00' + member_id).",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "nullablePersonRef": {
+      "oneOf": [
+        { "$ref": "#/$defs/personRef" },
+        { "type": "null" }
+      ]
+    },
+    "isoDateTimeTz": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "nullableIsoDateTimeTz": {
+      "oneOf": [
+        { "$ref": "#/$defs/isoDateTimeTz" },
+        { "type": "null" }
+      ]
+    },
+    "decimalMoney": {
+      "type": "string",
+      "pattern": "^-?[0-9]+(\\.[0-9]+)?$"
+    },
+    "nullableDecimalMoney": {
+      "oneOf": [
+        { "$ref": "#/$defs/decimalMoney" },
+        { "type": "null" }
+      ]
+    },
+    "manifestPartBase": {
+      "type": "object",
+      "required": ["name", "file", "schema_version", "rows", "bytes", "sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "file": { "type": "string" },
+        "schema_version": { "type": "integer", "const": 1 },
+        "rows": { "type": "integer", "minimum": 0 },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "sha256": { "$ref": "#/$defs/sha256Hex" }
+      }
+    },
+    "manifestPart_slice_settings": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "slice_settings" }, "file": { "const": "slice_settings.jsonl" }, "rows": { "maximum": 1 } } }
+      ]
+    },
+    "manifestPart_agents": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "agents" }, "file": { "const": "agents.jsonl" } } }
+      ]
+    },
+    "manifestPart_configurations": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "configurations" }, "file": { "const": "configurations.jsonl" } } }
+      ]
+    },
+    "manifestPart_configuration_labels": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "configuration_labels" }, "file": { "const": "configuration_labels.jsonl" } } }
+      ]
+    },
+    "manifestPart_test_sets": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "test_sets" }, "file": { "const": "test_sets.jsonl" } } }
+      ]
+    },
+    "manifestPart_test_set_rows": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "test_set_rows" }, "file": { "const": "test_set_rows.jsonl" } } }
+      ]
+    },
+    "manifestPart_test_set_versions": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "test_set_versions" }, "file": { "const": "test_set_versions.jsonl" } } }
+      ]
+    },
+    "manifestPart_checks": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "checks" }, "file": { "const": "checks.jsonl" } } }
+      ]
+    },
+    "manifestPart_experiments": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "experiments" }, "file": { "const": "experiments.jsonl" } } }
+      ]
+    },
+    "manifestPart_upload_prompts": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "upload_prompts" }, "file": { "const": "upload_prompts.jsonl" } } }
+      ]
+    },
+    "manifestPart_experiment_results": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "experiment_results" }, "file": { "const": "experiment_results.jsonl" } } }
+      ]
+    },
+    "manifestPart_experiment_scores": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "experiment_scores" }, "file": { "const": "experiment_scores.jsonl" } } }
+      ]
+    },
+    "manifestPart_tasks": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "tasks" }, "file": { "const": "tasks.jsonl" } } }
+      ]
+    },
+    "manifestPart_bars": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "bars" }, "file": { "const": "bars.jsonl" } } }
+      ]
+    },
+    "manifestPart_evidence_packs": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "evidence_packs" }, "file": { "const": "evidence_packs.jsonl" } } }
+      ]
+    },
+    "manifestPart_decisions": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "decisions" }, "file": { "const": "decisions.jsonl" } } }
+      ]
+    },
+    "manifestPart_verdicts": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "verdicts" }, "file": { "const": "verdicts.jsonl" } } }
+      ]
+    },
+    "manifest": {
+      "type": "object",
+      "required": [
+        "format",
+        "format_version",
+        "workspace",
+        "exported_at",
+        "exported_by",
+        "humax_os",
+        "people",
+        "parts",
+        "left_out"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "type": "string",
+          "const": "aq.workspace-export"
+        },
+        "format_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "workspace": {
+          "type": "object",
+          "required": ["id", "name"],
+          "additionalProperties": false,
+          "properties": {
+            "id": { "$ref": "#/$defs/uuid" },
+            "name": { "type": ["string", "null"] }
+          }
+        },
+        "exported_at": {
+          "$ref": "#/$defs/isoDateTimeTz"
+        },
+        "exported_by": {
+          "$ref": "#/$defs/personRef"
+        },
+        "humax_os": {
+          "type": "object",
+          "required": ["version", "build"],
+          "additionalProperties": false,
+          "properties": {
+            "version": { "type": "string", "minLength": 1 },
+            "build": { "type": ["string", "null"] }
+          }
+        },
+        "people": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parts": {
+          "type": "array",
+          "oneOf": [
+            {
+              "description": "Format 1 full part list (17 parts, including optional upload_prompts).",
+              "minItems": 17,
+              "maxItems": 17,
+              "prefixItems": [
+                { "$ref": "#/$defs/manifestPart_slice_settings" },
+                { "$ref": "#/$defs/manifestPart_agents" },
+                { "$ref": "#/$defs/manifestPart_configurations" },
+                { "$ref": "#/$defs/manifestPart_configuration_labels" },
+                { "$ref": "#/$defs/manifestPart_test_sets" },
+                { "$ref": "#/$defs/manifestPart_test_set_rows" },
+                { "$ref": "#/$defs/manifestPart_test_set_versions" },
+                { "$ref": "#/$defs/manifestPart_checks" },
+                { "$ref": "#/$defs/manifestPart_experiments" },
+                { "$ref": "#/$defs/manifestPart_upload_prompts" },
+                { "$ref": "#/$defs/manifestPart_experiment_results" },
+                { "$ref": "#/$defs/manifestPart_experiment_scores" },
+                { "$ref": "#/$defs/manifestPart_tasks" },
+                { "$ref": "#/$defs/manifestPart_bars" },
+                { "$ref": "#/$defs/manifestPart_evidence_packs" },
+                { "$ref": "#/$defs/manifestPart_decisions" },
+                { "$ref": "#/$defs/manifestPart_verdicts" }
+              ],
+              "items": false
+            },
+            {
+              "description": "Format 1 legacy part list (16 parts, without optional upload_prompts).",
+              "minItems": 16,
+              "maxItems": 16,
+              "prefixItems": [
+                { "$ref": "#/$defs/manifestPart_slice_settings" },
+                { "$ref": "#/$defs/manifestPart_agents" },
+                { "$ref": "#/$defs/manifestPart_configurations" },
+                { "$ref": "#/$defs/manifestPart_configuration_labels" },
+                { "$ref": "#/$defs/manifestPart_test_sets" },
+                { "$ref": "#/$defs/manifestPart_test_set_rows" },
+                { "$ref": "#/$defs/manifestPart_test_set_versions" },
+                { "$ref": "#/$defs/manifestPart_checks" },
+                { "$ref": "#/$defs/manifestPart_experiments" },
+                { "$ref": "#/$defs/manifestPart_experiment_results" },
+                { "$ref": "#/$defs/manifestPart_experiment_scores" },
+                { "$ref": "#/$defs/manifestPart_tasks" },
+                { "$ref": "#/$defs/manifestPart_bars" },
+                { "$ref": "#/$defs/manifestPart_evidence_packs" },
+                { "$ref": "#/$defs/manifestPart_decisions" },
+                { "$ref": "#/$defs/manifestPart_verdicts" }
+              ],
+              "items": false
+            }
+          ]
+        },
+        "left_out": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "part_slice_settings": {
+      "type": "object",
+      "required": ["dimensions", "retired", "updated_at"],
+      "additionalProperties": false,
+      "properties": {
+        "dimensions": {},
+        "retired": {},
+        "group_only": {},
+        "updated_at": { "$ref": "#/$defs/isoDateTimeTz" }
+      }
+    },
+    "part_agents": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "supports_overrides",
+        "non_production",
+        "last_configuration_version",
+        "created_by",
+        "created_at",
+        "archived_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "kind": { "type": "string" },
+        "name": { "type": "string" },
+        "supports_overrides": { "type": "boolean" },
+        "non_production": { "type": "boolean" },
+        "last_configuration_version": { "type": "integer", "minimum": 0 },
+        "created_by": { "$ref": "#/$defs/personRef" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "archived_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" }
+      }
+    },
+    "part_configurations": {
+      "type": "object",
+      "required": [
+        "id",
+        "agent_id",
+        "version_number",
+        "content_hash",
+        "content",
+        "change_note",
+        "created_by",
+        "created_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "agent_id": { "$ref": "#/$defs/uuid" },
+        "version_number": { "type": "integer", "minimum": 1 },
+        "content_hash": { "$ref": "#/$defs/sha256Hex" },
+        "content": { "type": "string", "minLength": 2 },
+        "change_note": { "type": ["string", "null"], "maxLength": 2000 },
+        "created_by": { "$ref": "#/$defs/personRef" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" }
+      }
+    },
+    "part_configuration_labels": {
+      "type": "object",
+      "required": ["id", "agent_id", "label", "bundle_id", "revision", "updated_by", "updated_at"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "agent_id": { "$ref": "#/$defs/uuid" },
+        "label": { "type": "string", "minLength": 1 },
+        "bundle_id": { "$ref": "#/$defs/uuid" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "updated_by": { "$ref": "#/$defs/personRef" },
+        "updated_at": { "$ref": "#/$defs/isoDateTimeTz" }
+      }
+    },
+    "part_test_sets": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "description",
+        "current_version",
+        "cluster_field",
+        "created_by",
+        "created_at",
+        "updated_at",
+        "archived_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "name": { "type": "string" },
+        "description": { "type": ["string", "null"] },
+        "current_version": { "type": "integer", "minimum": 0 },
+        "cluster_field": { "type": ["string", "null"] },
+        "created_by": { "$ref": "#/$defs/personRef" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "updated_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "archived_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" }
+      }
+    },
+    "part_test_set_rows": {
+      "type": "object",
+      "required": [
+        "id",
+        "dataset_id",
+        "input",
+        "expected",
+        "expected_status",
+        "suggested_expected",
+        "expected_origin",
+        "metadata",
+        "split",
+        "source_trace_id",
+        "development_reserved_at",
+        "development_exposure_tracked",
+        "created_by",
+        "created_at",
+        "updated_at",
+        "deleted_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "dataset_id": { "$ref": "#/$defs/uuid" },
+        "input": {},
+        "expected": {},
+        "expected_status": { "type": "string" },
+        "suggested_expected": {},
+        "expected_origin": {},
+        "metadata": {},
+        "split": { "type": ["string", "null"] },
+        "source_trace_id": { "type": ["string", "null"] },
+        "development_reserved_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" },
+        "development_exposure_tracked": { "type": "boolean" },
+        "created_by": { "$ref": "#/$defs/personRef" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "updated_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "deleted_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" }
+      }
+    },
+    "part_test_set_versions": {
+      "type": "object",
+      "required": [
+        "id",
+        "dataset_id",
+        "version",
+        "content_hash",
+        "row_count",
+        "change_note",
+        "rows",
+        "split_manifest",
+        "created_by",
+        "created_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "dataset_id": { "$ref": "#/$defs/uuid" },
+        "version": { "type": "integer", "minimum": 1 },
+        "content_hash": { "$ref": "#/$defs/sha256Hex" },
+        "row_count": { "type": "integer", "minimum": 0 },
+        "change_note": { "type": ["string", "null"] },
+        "rows": { "type": "array" },
+        "split_manifest": {
+          "type": "object",
+          "required": ["development", "held_out", "unassigned"],
+          "additionalProperties": false,
+          "properties": {
+            "development": { "type": "array", "items": { "$ref": "#/$defs/uuid" } },
+            "held_out": { "type": "array", "items": { "$ref": "#/$defs/uuid" } },
+            "unassigned": { "type": "array", "items": { "$ref": "#/$defs/uuid" } }
+          }
+        },
+        "created_by": { "$ref": "#/$defs/personRef" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" }
+      }
+    },
+    "part_checks": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "config",
+        "threshold",
+        "agreement_targets",
+        "decides_by",
+        "created_by",
+        "created_at",
+        "updated_at",
+        "archived_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "name": { "type": "string" },
+        "kind": { "type": "string" },
+        "config": {},
+        "threshold": { "type": ["number", "null"] },
+        "agreement_targets": {},
+        "decides_by": { "type": ["string", "null"] },
+        "criterion_origin": { "type": ["object", "null"] },
+        "created_by": { "$ref": "#/$defs/personRef" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "updated_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "archived_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" }
+      }
+    },
+    "part_experiments": {
+      "type": "object",
+      "required": [
+        "id",
+        "agent_id",
+        "name",
+        "dataset_id",
+        "dataset_version_id",
+        "target",
+        "scorers",
+        "repeats",
+        "concurrency",
+        "budget_usd",
+        "estimated_cost_usd",
+        "actual_cost_usd",
+        "cost_status",
+        "status",
+        "stop_reason",
+        "progress",
+        "summary",
+        "role",
+        "source",
+        "started_by",
+        "created_at",
+        "started_at",
+        "finished_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "agent_id": { "$ref": "#/$defs/nullableUuid" },
+        "name": { "type": "string" },
+        "dataset_id": { "$ref": "#/$defs/uuid" },
+        "dataset_version_id": { "$ref": "#/$defs/uuid" },
+        "target": { "type": "object" },
+        "scorers": { "type": "array" },
+        "repeats": { "type": "integer", "minimum": 1 },
+        "concurrency": { "type": "integer", "minimum": 1 },
+        "budget_usd": { "$ref": "#/$defs/nullableDecimalMoney" },
+        "estimated_cost_usd": { "$ref": "#/$defs/nullableDecimalMoney" },
+        "actual_cost_usd": { "$ref": "#/$defs/nullableDecimalMoney" },
+        "cost_status": { "type": "string" },
+        "status": { "type": "string" },
+        "stop_reason": { "type": ["string", "null"] },
+        "progress": { "type": "object" },
+        "summary": {},
+        "role": { "type": "string" },
+        "source": { "type": "string" },
+        "started_by": { "$ref": "#/$defs/personRef" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "started_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" },
+        "finished_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" }
+      }
+    },
+    "part_upload_prompts": {
+      "type": "object",
+      "required": ["experiment_id", "system_prompt", "created_at"],
+      "additionalProperties": false,
+      "properties": {
+        "experiment_id": { "$ref": "#/$defs/uuid" },
+        "system_prompt": { "type": "string" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" }
+      }
+    },
+    "part_experiment_results": {
+      "type": "object",
+      "required": [
+        "id",
+        "experiment_id",
+        "row_id",
+        "attempt",
+        "input",
+        "expected",
+        "output",
+        "output_text",
+        "status",
+        "error",
+        "latency_ms",
+        "tokens_in",
+        "tokens_out",
+        "cost_usd",
+        "session_id",
+        "trace_id",
+        "record",
+        "created_at",
+        "delivery_state",
+        "delivery_reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "experiment_id": { "$ref": "#/$defs/uuid" },
+        "row_id": { "$ref": "#/$defs/uuid" },
+        "attempt": { "type": "integer", "minimum": 0 },
+        "input": {},
+        "expected": {},
+        "output": {},
+        "output_text": { "type": ["string", "null"] },
+        "status": { "type": "string" },
+        "error": { "type": ["string", "null"] },
+        "latency_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "tokens_in": { "type": ["integer", "null"], "minimum": 0 },
+        "tokens_out": { "type": ["integer", "null"], "minimum": 0 },
+        "cost_usd": { "$ref": "#/$defs/nullableDecimalMoney" },
+        "session_id": { "type": ["string", "null"] },
+        "trace_id": { "type": ["string", "null"] },
+        "record": { "type": "object" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "delivery_state": { "type": ["string", "null"] },
+        "delivery_reason": { "type": ["string", "null"] }
+      }
+    },
+    "part_experiment_scores": {
+      "type": "object",
+      "required": [
+        "id",
+        "experiment_id",
+        "result_id",
+        "scorer_id",
+        "score",
+        "passed",
+        "reason",
+        "error",
+        "cost_usd",
+        "details",
+        "created_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "experiment_id": { "$ref": "#/$defs/uuid" },
+        "result_id": { "$ref": "#/$defs/uuid" },
+        "scorer_id": { "$ref": "#/$defs/uuid" },
+        "score": { "type": ["number", "null"] },
+        "passed": { "type": ["boolean", "null"] },
+        "reason": { "type": ["string", "null"] },
+        "error": { "type": ["string", "null"] },
+        "cost_usd": { "$ref": "#/$defs/nullableDecimalMoney" },
+        "details": {},
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" }
+      }
+    },
+    "part_tasks": {
+      "type": "object",
+      "required": [
+        "id",
+        "agent_id",
+        "name",
+        "dataset_id",
+        "owner",
+        "approver",
+        "owner_id",
+        "approver_id",
+        "value_inputs",
+        "question_triage",
+        "eval_setup",
+        "created_by",
+        "created_at",
+        "archived_at",
+        "model_choice"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "agent_id": { "$ref": "#/$defs/uuid" },
+        "name": { "type": "string" },
+        "dataset_id": { "$ref": "#/$defs/nullableUuid" },
+        "owner": { "type": "string" },
+        "approver": { "type": "string" },
+        "owner_id": { "$ref": "#/$defs/nullablePersonRef" },
+        "approver_id": { "$ref": "#/$defs/nullablePersonRef" },
+        "value_inputs": {},
+        "question_triage": {},
+        "eval_setup": {},
+        "created_by": { "$ref": "#/$defs/personRef" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "archived_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" },
+        "model_choice": {
+          "type": "object",
+          "required": [
+            "current_experiment_id",
+            "current_model_id",
+            "prod_configuration_id",
+            "prod_model_id"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "current_experiment_id": { "$ref": "#/$defs/nullableUuid" },
+            "current_model_id": { "type": ["string", "null"] },
+            "prod_configuration_id": { "type": ["string", "null"] },
+            "prod_model_id": { "type": ["string", "null"] }
+          }
+        }
+      }
+    },
+    "part_bars": {
+      "type": "object",
+      "required": ["id", "task_id", "version", "thresholds", "signed_by", "note", "created_by", "created_at"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "task_id": { "$ref": "#/$defs/uuid" },
+        "version": { "type": "integer", "minimum": 1 },
+        "thresholds": {},
+        "slice_levels": {},
+        "signed_by": { "$ref": "#/$defs/personRef" },
+        "note": { "type": ["string", "null"] },
+        "bar_judges": {},
+        "created_by": { "$ref": "#/$defs/personRef" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" }
+      }
+    },
+    "part_evidence_packs": {
+      "type": "object",
+      "required": [
+        "id",
+        "agent_id",
+        "base_experiment_id",
+        "candidate_experiment_id",
+        "fallback_experiment_id",
+        "decision",
+        "comparison_verdict",
+        "envelope",
+        "withheld",
+        "pack_sha256",
+        "public_key_sha256",
+        "timestamped_at",
+        "created_by",
+        "created_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "agent_id": { "$ref": "#/$defs/nullableUuid" },
+        "base_experiment_id": { "$ref": "#/$defs/uuid" },
+        "candidate_experiment_id": { "$ref": "#/$defs/uuid" },
+        "fallback_experiment_id": { "$ref": "#/$defs/nullableUuid" },
+        "decision": { "type": "string" },
+        "comparison_verdict": { "type": "string" },
+        "envelope": { "type": ["string", "null"] },
+        "withheld": { "type": ["string", "null"] },
+        "pack_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "public_key_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "timestamped_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" },
+        "created_by": { "$ref": "#/$defs/personRef" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" }
+      }
+    },
+    "part_decisions": {
+      "type": "object",
+      "required": [
+        "id",
+        "task_id",
+        "experiment_id",
+        "bar_version",
+        "decision",
+        "decided_by",
+        "note",
+        "evidence_pack_id",
+        "binding",
+        "conduct",
+        "created_by",
+        "created_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "task_id": { "$ref": "#/$defs/uuid" },
+        "experiment_id": { "$ref": "#/$defs/uuid" },
+        "bar_version": { "type": "integer", "minimum": 1 },
+        "decision": { "type": "string" },
+        "decided_by": { "$ref": "#/$defs/personRef" },
+        "note": { "type": ["string", "null"] },
+        "evidence_pack_id": { "$ref": "#/$defs/nullableUuid" },
+        "binding": {},
+        "conduct": {},
+        "created_by": { "$ref": "#/$defs/personRef" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" }
+      }
+    },
+    "part_verdicts": {
+      "type": "object",
+      "required": [
+        "task_id",
+        "experiment_id",
+        "bar_version",
+        "verdict",
+        "strict",
+        "verdict_sha256",
+        "verdict_rules_version"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "task_id": { "$ref": "#/$defs/uuid" },
+        "experiment_id": { "$ref": "#/$defs/uuid" },
+        "bar_version": { "type": "integer", "minimum": 1 },
+        "verdict": { "type": "object" },
+        "strict": { "type": "object" },
+        "verdict_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "verdict_rules_version": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

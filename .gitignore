@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+*.whl
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+.venv/
+venv/
+
+# Node / TypeScript
+node_modules/
+*.tgz
+*.tsbuildinfo
+.vitest/
+coverage/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+
+# Secrets / credentials
+.env
+.env.*
+!.env.example
+.npmrc
+.pypirc
+*.pem
+!specs/**/fixtures/**/*.pem
+!python/tests/fixtures/*.pem
+*.key
+*.p12
+*.pfx

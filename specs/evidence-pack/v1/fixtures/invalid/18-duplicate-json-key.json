@@ -1,0 +1,480 @@
+{
+  "format": "aq.signed-evidence/1",
+  "pack": {
+    "decision": {"outcome": "do_not_release"},
+    "schema": "aq.evidence-pack/1",
+    "id": "pk-release-2026-03-15",
+    "created_at": "2026-03-15T09:30:13+00:00",
+    "wording": "This pack is evaluation evidence for one release decision. It is not a certification, and AQ does not certify compliance with any law or guidance. Legal control mappings are omitted pending legal review.",
+    "evidence_origin": "real",
+    "decision": {
+      "outcome": "release",
+      "reason": "Candidate improved on both scorers with no regressions.",
+      "comparison_verdict": "improvement",
+      "comparison_decision": "adopt_candidate",
+      "follows_comparison": true
+    },
+    "agent": {
+      "id": "agent-support-1",
+      "name": "Support assistant",
+      "kind": "agentcore_runtime",
+      "region": "eu-central-1",
+      "resource_id": null,
+      "resource_arn": null,
+      "endpoint_name": null,
+      "alias_id": null,
+      "non_production": false
+    },
+    "versions": {
+      "base": {
+        "experiment_id": "11111111-1111-4111-8111-111111111101",
+        "experiment_name": "baseline-v1",
+        "status": "completed",
+        "role": "current",
+        "target_kind": "agentcore",
+        "evidence_origin": "real",
+        "model_id": "eu.amazon.nova-lite-v1:0",
+        "model_overridden": false,
+        "prompt_sha256": null,
+        "prompt_overridden": false,
+        "runs_as_is": true,
+        "config_sha256": "e84a368a3e3651d3681739a718d1c9df642e4fc7b64ff31dbb4d7c025101e70d",
+        "config_version": null,
+        "declared_retrieval_versions": {
+          "corpus_version": "kb-2026-03-01",
+          "index_version": "idx-v4"
+        },
+        "region": "eu-central-1",
+        "temperature": null,
+        "max_tokens": null,
+        "reasoning_effort": null,
+        "repeats": 1,
+        "started_by": "owner@example.com",
+        "started_at": "2026-03-14T10:00:00+00:00",
+        "finished_at": "2026-03-14T10:04:00+00:00",
+        "cost_usd": "0.084000",
+        "cost_status": "measured"
+      },
+      "candidate": {
+        "experiment_id": "11111111-1111-4111-8111-111111111102",
+        "experiment_name": "candidate-v2",
+        "status": "completed",
+        "role": "candidate",
+        "target_kind": "agentcore",
+        "evidence_origin": "real",
+        "model_id": "eu.amazon.nova-pro-v1:0",
+        "model_overridden": true,
+        "prompt_sha256": "a2821e88db9748ab81e8cefdee4168396f323c7450e75e5d63d6d1a8f13d510c",
+        "prompt_overridden": true,
+        "runs_as_is": false,
+        "config_sha256": "ad7624b656214a7be21d53aff0d0e61d2f65eb84a6f6827fb98928a9236850ba",
+        "config_version": null,
+        "declared_retrieval_versions": {
+          "corpus_version": "kb-2026-03-01",
+          "index_version": "idx-v4"
+        },
+        "region": "eu-central-1",
+        "temperature": null,
+        "max_tokens": null,
+        "reasoning_effort": null,
+        "repeats": 1,
+        "started_by": "owner@example.com",
+        "started_at": "2026-03-14T11:00:00+00:00",
+        "finished_at": "2026-03-14T11:05:00+00:00",
+        "cost_usd": "0.112500",
+        "cost_status": "measured"
+      }
+    },
+    "dataset": {
+      "id": "ds-support-1",
+      "name": "support held-out set",
+      "version": 1,
+      "version_id": "ds-v1",
+      "content_sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "row_count": 12,
+      "split": "held_out",
+      "rows_compared": 12,
+      "includes_rejected_rows": true
+    },
+    "judges": [
+      {
+        "scorer_id": "s-contains",
+        "name": "Mentions the station",
+        "kind": "contains",
+        "uses_model": false,
+        "threshold": null,
+        "config_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+      },
+      {
+        "scorer_id": "s-judge",
+        "name": "Checklist",
+        "kind": "checklist_judge",
+        "uses_model": true,
+        "threshold": null,
+        "config_sha256": "0a1acba1d70ed29e8c7ca3e9d28d9c50901bae278c7c24b0d0a0840daa84c267",
+        "model_id": "m",
+        "region": null,
+        "provider": {
+          "kind": "bedrock",
+          "region": "eu-central-1"
+        },
+        "rubric_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "validation": {
+          "status": "checked",
+          "reasons": [],
+          "check_id": "chk-judge-1",
+          "checked_at": "2026-03-13T08:00:00+00:00",
+          "second_model_id": "m2",
+          "rows_checked": 20,
+          "errors": 0,
+          "swap_changed": null,
+          "swap_checked": null,
+          "repeat_changed": 1,
+          "repeat_checked": 20,
+          "second_disagreed": 2,
+          "second_checked": 20,
+          "summary": "1 of 20 answers changed when asked twice."
+        }
+      }
+    ],
+    "scores": [
+      {
+        "scorer_id": "s-contains",
+        "name": "Mentions the station",
+        "comparison_status": "compared",
+        "base": {
+          "scorer_kind": "contains",
+          "scorer_config_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+          "threshold": null,
+          "n": 12,
+          "left_out": 0,
+          "mean": 0.5,
+          "lower": 0.2537815976337061,
+          "upper": 0.7462184023662939,
+          "confidence": 0.95,
+          "method": "wilson"
+        },
+        "candidate": {
+          "scorer_kind": "contains",
+          "scorer_config_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+          "threshold": null,
+          "n": 12,
+          "left_out": 0,
+          "mean": 1.0,
+          "lower": 0.7575059933447592,
+          "upper": 1.0,
+          "confidence": 0.95,
+          "method": "wilson"
+        }
+      },
+      {
+        "scorer_id": "s-judge",
+        "name": "Checklist",
+        "comparison_status": "compared",
+        "base": {
+          "scorer_kind": "checklist_judge",
+          "scorer_config_sha256": "0a1acba1d70ed29e8c7ca3e9d28d9c50901bae278c7c24b0d0a0840daa84c267",
+          "threshold": null,
+          "n": 12,
+          "left_out": 0,
+          "mean": 0.6,
+          "lower": 0.5999999999999999,
+          "upper": 0.5999999999999999,
+          "confidence": 0.95,
+          "method": "bootstrap-percentile"
+        },
+        "candidate": {
+          "scorer_kind": "checklist_judge",
+          "scorer_config_sha256": "0a1acba1d70ed29e8c7ca3e9d28d9c50901bae278c7c24b0d0a0840daa84c267",
+          "threshold": null,
+          "n": 12,
+          "left_out": 0,
+          "mean": 0.85,
+          "lower": 0.85,
+          "upper": 0.85,
+          "confidence": 0.95,
+          "method": "bootstrap-percentile"
+        }
+      }
+    ],
+    "regression": {
+      "verdict": "improvement",
+      "decision": "adopt_candidate",
+      "driven_by": [
+        "s-judge"
+      ],
+      "matched_rows": 12,
+      "attempts": 12,
+      "same_dataset_version": true,
+      "rows_with_errors": 0,
+      "rows_not_run": 0,
+      "note": "Corpus or index identity is unknown on one or both sides. This comparison is diagnostic and does not establish unchanged retrieval content. 2 scorers are compared, so an improvement needs each scorer's evidence at 0.025 per side instead of 0.05.",
+      "scorers": [
+        {
+          "scorer_id": "s-contains",
+          "name": "Mentions the station",
+          "status": "compared",
+          "verdict": "no_clear_difference",
+          "base_mean": 0.5,
+          "candidate_mean": 1.0,
+          "difference": 0.5,
+          "interval": {
+            "lower": -0.12324427774988891,
+            "upper": 0.7890553617607033,
+            "method": "bonferroni-clopper-pearson-discordance",
+            "alpha_improvement": 0.025,
+            "alpha_regression": 0.05
+          },
+          "improved": 6,
+          "regressed": 0,
+          "unchanged": 6,
+          "excluded": 0,
+          "sign_test_p": null,
+          "note": null
+        },
+        {
+          "scorer_id": "s-judge",
+          "name": "Checklist",
+          "status": "compared",
+          "verdict": "improvement",
+          "base_mean": 0.6,
+          "candidate_mean": 0.85,
+          "difference": 0.25,
+          "interval": {
+            "lower": 0.25,
+            "upper": 0.25,
+            "method": "bootstrap-percentile-paired-difference",
+            "alpha_improvement": 0.025,
+            "alpha_regression": 0.05
+          },
+          "improved": 12,
+          "regressed": 0,
+          "unchanged": 0,
+          "excluded": 0,
+          "sign_test_p": 0.000244140625,
+          "note": null
+        }
+      ]
+    },
+    "review": {
+      "approver": "anna@example.com",
+      "approver_role": "admin",
+      "approved_at": "2026-03-15T09:30:13+00:00",
+      "reviewers": [
+        "ben@example.com (builder)"
+      ],
+      "labels": null
+    },
+    "monitoring": {
+      "scoring_enabled": true,
+      "sample_rate": 0.1,
+      "scorers": 2,
+      "alert_rules": [
+        {
+          "name": "quality",
+          "metric": "score_mean",
+          "comparison": "below",
+          "threshold": 0.7,
+          "window_minutes": 60,
+          "enabled": true
+        }
+      ]
+    },
+    "retention": {
+      "trace_retention_days": 200,
+      "audit_log": "append_only"
+    },
+    "register": {
+      "aq_prefilled": {
+        "evaluation_platform": "Humax OS",
+        "evaluated_model": "eu.amazon.nova-pro-v1:0"
+      },
+      "entity_supplied": {
+        "provider_name": "Example Cloud"
+      }
+    },
+    "adversarial": null,
+    "fallback": {
+      "experiment_id": "11111111-1111-4111-8111-111111111103",
+      "model_id": "mistral.mistral-large-2407-v1:0",
+      "versions": {
+        "experiment_id": "11111111-1111-4111-8111-111111111103",
+        "experiment_name": "fallback-open-model",
+        "status": "completed",
+        "role": "candidate",
+        "target_kind": "agentcore",
+        "evidence_origin": "real",
+        "model_id": "mistral.mistral-large-2407-v1:0",
+        "model_overridden": true,
+        "prompt_sha256": "a2821e88db9748ab81e8cefdee4168396f323c7450e75e5d63d6d1a8f13d510c",
+        "prompt_overridden": true,
+        "runs_as_is": false,
+        "config_sha256": "bb81f7615cd05f7e466d234679ebff99b794f591a21801c79401322c48c50ea1",
+        "config_version": null,
+        "declared_retrieval_versions": {
+          "corpus_version": "kb-2026-03-01",
+          "index_version": "idx-v4"
+        },
+        "region": "eu-central-1",
+        "temperature": null,
+        "max_tokens": null,
+        "reasoning_effort": null,
+        "repeats": 1,
+        "started_by": "owner@example.com",
+        "started_at": "2026-03-14T11:00:00+00:00",
+        "finished_at": "2026-03-14T11:05:00+00:00",
+        "cost_usd": "0.112500",
+        "cost_status": "measured"
+      },
+      "compared_with": "11111111-1111-4111-8111-111111111102",
+      "margin": 0.05,
+      "matched_rows": 12,
+      "rows_with_errors": 0,
+      "rows_not_run": 0,
+      "outcome": "not_shown",
+      "outcome_text": "The available evidence does not show the fallback meets the bar on: Mentions the station.",
+      "scorers": [
+        {
+          "scorer_id": "s-contains",
+          "name": "Mentions the station",
+          "state": "not_shown",
+          "status": "compared",
+          "candidate_mean": 1.0,
+          "fallback_mean": 1.0,
+          "difference": 0.0,
+          "lower": -0.2646484693970512,
+          "upper": 0.2646484693970512,
+          "method": "bonferroni-clopper-pearson-discordance",
+          "note": null
+        }
+      ],
+      "note": "Corpus or index identity is unknown on one or both sides. This comparison is diagnostic and does not establish unchanged retrieval content."
+    },
+    "must_pass": {
+      "base": {
+        "dataset_version_id": "v1",
+        "planned_repeats": 1,
+        "includes_rejected_rows": true,
+        "scope": "Full selected frozen scope of this experiment, not the paired-row intersection.",
+        "count_note": "Verified failures and unresolved cases may overlap. Error diagnostics count attempts.",
+        "bound_method": "clopper_pearson_one_sided",
+        "confidence": 0.95,
+        "paired_quality_status": "unknown",
+        "paired_quality_reason": "No frozen task bar is linked to this pack.",
+        "scorers": [
+          {
+            "scorer_id": "s-contains",
+            "name": "Mentions the station",
+            "cases": 12,
+            "failures": 6,
+            "unresolved": 0,
+            "missing_attempts": 0,
+            "execution_errors": 0,
+            "scorer_errors": 0,
+            "delivery_unresolved": 0,
+            "bound": 0.76
+          },
+          {
+            "scorer_id": "s-judge",
+            "name": "Checklist",
+            "cases": null,
+            "failures": null,
+            "unresolved": null,
+            "missing_attempts": null,
+            "execution_errors": null,
+            "scorer_errors": null,
+            "delivery_unresolved": null,
+            "bound": null
+          }
+        ]
+      },
+      "candidate": {
+        "dataset_version_id": "v1",
+        "planned_repeats": 1,
+        "includes_rejected_rows": true,
+        "scope": "Full selected frozen scope of this experiment, not the paired-row intersection.",
+        "count_note": "Verified failures and unresolved cases may overlap. Error diagnostics count attempts.",
+        "bound_method": "clopper_pearson_one_sided",
+        "confidence": 0.95,
+        "paired_quality_status": "unknown",
+        "paired_quality_reason": "No frozen task bar is linked to this pack.",
+        "scorers": [
+          {
+            "scorer_id": "s-contains",
+            "name": "Mentions the station",
+            "cases": 12,
+            "failures": 0,
+            "unresolved": 0,
+            "missing_attempts": 0,
+            "execution_errors": 0,
+            "scorer_errors": 0,
+            "delivery_unresolved": 0,
+            "bound": 0.22
+          },
+          {
+            "scorer_id": "s-judge",
+            "name": "Checklist",
+            "cases": null,
+            "failures": null,
+            "unresolved": null,
+            "missing_attempts": null,
+            "execution_errors": null,
+            "scorer_errors": null,
+            "delivery_unresolved": null,
+            "bound": null
+          }
+        ]
+      }
+    },
+    "slice_observations": null,
+    "bar_judges": [],
+    "limitations": [
+      {
+        "source": "aq",
+        "text": "The comparison covers 12 rows of dataset support held-out set v1 (rows: held_out). Results may not hold for inputs unlike these rows."
+      },
+      {
+        "source": "aq",
+        "text": "Corpus and index versions are caller declarations from frozen experiments. They do not attest observed retrieval, pinning or freshness."
+      },
+      {
+        "source": "aq",
+        "text": "Judge intervals are descriptive bootstrap intervals, not formal bounds."
+      },
+      {
+        "source": "aq",
+        "text": "This pack holds no adversarial or security test results."
+      },
+      {
+        "source": "aq",
+        "text": "Must-pass counts are observations, not task-bar acceptance. No frozen task bar is linked, so paired-quality acceptance is not assessed. Verified failures and unresolved cases may overlap."
+      },
+      {
+        "source": "aq",
+        "text": "Slice observations were not retained in this pack."
+      },
+      {
+        "source": "approver",
+        "text": "Only English and German queries were evaluated."
+      }
+    ]
+  },
+  "pack_sha256": "96d27eaeb00e5ce83d1b7237d6d8518f80a53c7ea34a24e2ca53d8a983c9a2fa",
+  "signature": {
+    "algorithm": "ECDSA_SHA_256",
+    "key_id": "arn:aws:kms:eu-central-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+    "public_key": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErtUrzyLA/94xVJLbtJAL1zWOzFz+H4oW3GsaCFyi\nqUoSGyiEI8G0s/gKOgrcwBru2bjLT4H5S4T7ZG4GbREo/w==\n-----END PUBLIC KEY-----\n",
+    "public_key_sha256": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+    "value": "MEYCIQDq78pCpe/cJeWYv4MZxBTUh2apHqvAMQF164NXcWdLTAIhAM+95Tb5vcG9IZtCC5SZHvZhoNd1/GI0XY11OsH6s0h5",
+    "signed_at": "2026-03-15T09:30:13+00:00",
+    "backend": "aws_kms"
+  },
+  "timestamp": {
+    "tsa_url": "https://tsa.example.com",
+    "token": "MIIDQQYJKoZIhvcNAQcCoIIDMjCCAy4CAQMxDzANBglghkgBZQMEAgEFADBzBgsqhkiG9w0BCRABBKBkBGIwYAIBAQYJKwYBBAGGjR8BMDEwDQYJYIZIAWUDBAIBBQAEIPald75XJC+cTZJmI4+y/CDiRQbsmK1RSRS98yR818ugAgID6RgPMjAyNjAzMTUwOTMwMTVaAggdEy0oBHYWlaCCAXcwggFzMIIBGqADAgECAhQQ7aLEYdAwUzaJSMIhCb8Ri4ROnjAKBggqhkjOPQQDAjAYMRYwFAYDVQQDDA1UZXN0IFRTQSBSb290MB4XDTI2MDEwMTAwMDAwMFoXDTM2MDEwMTAwMDAwMFowEzERMA8GA1UEAwwIVGVzdCBUU0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQQW15nT8shWIZIlBFhqkN1MD+Evo02GasDRkpBFKHS1Pf+secSJWioWksUYKCbRvc2ZNHkuY/Chrgr3Igi5elto0cwRTAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBTCTiv8SpwQF+EsEoUhCs9dd6UlxzAWBgNVHSUBAf8EDDAKBggrBgEFBQcDCDAKBggqhkjOPQQDAgNHADBEAiB1G77iEcYua6//oji5v7h6JKWn/80QYQNlvYhg8idwKQIgY8TVaHUR3bO/jxzq+Dww3cUnwPW4/W8eOH3uWnXi59cxggEmMIIBIgIBATAwMBgxFjAUBgNVBAMMDVRlc3QgVFNBIFJvb3QCFBDtosRh0DBTNolIwiEJvxGLhE6eMA0GCWCGSAFlAwQCAQUAoIGGMBoGCSqGSIb3DQEJAzENBgsqhkiG9w0BCRABBDAvBgkqhkiG9w0BCQQxIgQgKOh+RK4fEhs2j7RPrgktajuOicQUocnFYfFIflRIClQwNwYLKoZIhvcNAQkQAi8xKDAmMCQwIgQgocXixwmzJgDlPmLkxl2CTw5KdcYUDOq1J3k8r71bH3MwCgYIKoZIzj0EAwIERzBFAiBWj/TKMAk192VteB6jEN5wt+E9/zctACcmPs7CByLsZgIhAMSOzz/Ch3efIYLKv+njzDIWVrfPZdWFhabTKj5REoZq",
+    "gen_time": "2026-03-15T09:30:15+00:00",
+    "serial": "1001",
+    "policy": "1.3.6.1.4.1.99999.1",
+    "imprint_sha256": "f6a577be57242f9c4d9266238fb2fc20e24506ec98ad514914bdf3247cd7cba0"
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://humax-os.github.io/humax-sdk/specs/agent-feedback/v1/schema.json",
+  "title": "Agent Tool Feedback Record (v1)",
+  "description": "Runtime-neutral, write-only record emitted by send_feedback with caller identity and ACL scope.",
+  "type": "object",
+  "required": ["schema_version", "feedback_id", "recorded_at", "kind", "observed", "caller"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "string", "const": "agent-feedback/v1" },
+    "feedback_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "recorded_at": { "type": "string", "format": "date-time", "pattern": "^\\d{4}-\\d{2}-\\d{2}[Tt]\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?([Zz]|[+-]\\d{2}:\\d{2})$" },
+    "tool": { "type": ["string", "null"], "maxLength": 256 },
+    "kind": { "type": "string", "enum": ["bug", "confusing", "missing", "slow", "other"] },
+    "observed": { "type": "string", "minLength": 1, "maxLength": 4000 },
+    "suggested_fix": { "type": ["string", "null"], "maxLength": 4000 },
+    "intent": { "type": ["string", "null"], "maxLength": 1000 },
+    "turn_id": { "type": ["string", "null"], "maxLength": 256 },
+    "span_id": { "type": ["string", "null"], "maxLength": 256 },
+    "trace_id": { "type": ["string", "null"], "maxLength": 256 },
+    "caller": { "$ref": "#/$defs/caller" }
+  },
+  "$defs": {
+    "caller": {
+      "type": "object",
+      "required": ["acl_visibility"],
+      "additionalProperties": false,
+      "properties": {
+        "principal_id": { "type": ["string", "null"], "maxLength": 256 },
+        "on_behalf_of": { "type": ["string", "null"], "maxLength": 256 },
+        "acl_visibility": { "type": "string", "enum": ["shared", "team", "user", "restricted"] },
+        "scopes": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 256 } }
+      }
+    }
+  }
+}

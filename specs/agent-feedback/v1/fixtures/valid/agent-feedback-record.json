@@ -1,0 +1,19 @@
+{
+  "schema_version": "agent-feedback/v1",
+  "feedback_id": "11111111-1111-4111-8111-111111111111",
+  "recorded_at": "2026-12-14T12:00:00Z",
+  "tool": "search_orders",
+  "kind": "confusing",
+  "observed": "The date_range parameter rejects ISO-8601 dates without documenting the required YYYYMMDD format.",
+  "suggested_fix": "Accept ISO-8601 dates or document the exact format in the tool schema.",
+  "intent": "Report unclear date_range error while looking up customer orders.",
+  "turn_id": "turn-20261214-001",
+  "span_id": "1234567890abcdef",
+  "trace_id": "0123456789abcdef0123456789abcdef",
+  "caller": {
+    "principal_id": "agent-support-runtime",
+    "on_behalf_of": "alex.rivera@example.com",
+    "acl_visibility": "user",
+    "scopes": ["user:alex.rivera", "orders:read"]
+  }
+}

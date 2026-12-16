@@ -1,0 +1,19 @@
+{
+  "schema_version": "agent-feedback/v1",
+  "feedback_id": "22222222-2222-4222-8222-222222222222",
+  "recorded_at": "2026-12-14T12:05:00Z",
+  "tool": "search_orders",
+  "kind": "complaint",
+  "observed": "Unsupported kind value outside the agent-feedback/v1 enum.",
+  "suggested_fix": null,
+  "intent": null,
+  "turn_id": "turn-20261214-002",
+  "span_id": null,
+  "trace_id": null,
+  "caller": {
+    "principal_id": "agent-support-runtime",
+    "on_behalf_of": "alex.rivera@example.com",
+    "acl_visibility": "user",
+    "scopes": ["user:alex.rivera"]
+  }
+}

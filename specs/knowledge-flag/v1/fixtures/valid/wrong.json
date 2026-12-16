@@ -1,0 +1,22 @@
+{
+  "schema_version": "knowledge-flag/v1",
+  "flag_id": "22222222-2222-4222-8222-222222222222",
+  "recorded_at": "2026-11-23T12:15:30Z",
+  "kind": "wrong",
+  "item_ref": "concepts/revenue-metrics.md",
+  "observed": "The revenue-metrics concept page instructs querying column gross_rev_usd, which was renamed to recognized_rev_usd in the warehouse view.",
+  "suggested_fix": "Update the tool query reference in concepts/revenue-metrics.md from gross_rev_usd to recognized_rev_usd.",
+  "agent_id": "finance-analyst-agent",
+  "session_id": "sess-20261123-002",
+  "trace_id": "trace-abc-002",
+  "taint": {
+    "tainted": true,
+    "sources": ["tool:warehouse_schema_inspect"]
+  },
+  "acl_scope": {
+    "visibility": "team",
+    "principal_id": "svc-finance-agent",
+    "on_behalf_of": null,
+    "scopes": ["team:finance-ops"]
+  }
+}

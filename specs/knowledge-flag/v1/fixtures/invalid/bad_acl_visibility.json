@@ -1,0 +1,19 @@
+{
+  "schema_version": "knowledge-flag/v1",
+  "flag_id": "99999999-5555-4555-8555-555555555555",
+  "recorded_at": "2026-11-23T12:00:00Z",
+  "kind": "stale",
+  "item_ref": "skills/expense-approval/SKILL.md",
+  "observed": "Approval threshold is outdated.",
+  "suggested_fix": null,
+  "agent_id": "hr-assistant-agent",
+  "session_id": "sess-bad-005",
+  "trace_id": null,
+  "taint": {
+    "tainted": true,
+    "sources": ["tool:policy_search"]
+  },
+  "acl_scope": {
+    "visibility": "public"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "fixtures": [
+    {
+      "file": "bad-kind.json",
+      "expected_error_path": "kind",
+      "description": "Unsupported kind outside bug | confusing | missing | slow | other."
+    }
+  ]
+}

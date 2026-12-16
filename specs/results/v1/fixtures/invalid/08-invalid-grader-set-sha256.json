@@ -1,0 +1,96 @@
+{
+  "schema": "humax.results/1",
+  "run": {
+    "agent_key": "example_agent",
+    "split": "selection",
+    "evidence_class": "development",
+    "k": 2,
+    "role": "candidate",
+    "configuration_id": "opus_seed_v2",
+    "campaign_id": "camp-2026-03",
+    "candidate_id": "cand-002",
+    "model_id": "claude-sonnet-4-5",
+    "instruction_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "corpus_manifest_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "grader_set_sha256": "333333333333333333333333333333333333333333333333333333333333333"
+  },
+  "cases": [
+    {
+      "case_id": "people-title-u123",
+      "attempt": 0,
+      "split": "selection",
+      "capability": "example_agent",
+      "passed": true,
+      "score": 1.0,
+      "evaluable": true,
+      "execution_status": "completed",
+      "decision": "pass",
+      "reason_code": null,
+      "diagnosis": "Exact match on current title.",
+      "trace_ref": "trace-001-a",
+      "cost_usd": 0.0042,
+      "latency_ms": 1420,
+      "runtime": {
+        "model_id": "claude-sonnet-4-5",
+        "instruction_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    },
+    {
+      "case_id": "people-title-u123",
+      "attempt": 1,
+      "split": "selection",
+      "capability": "example_agent",
+      "passed": true,
+      "score": 1.0,
+      "evaluable": true,
+      "execution_status": "completed",
+      "decision": "pass",
+      "reason_code": null,
+      "diagnosis": "Exact match on current title.",
+      "trace_ref": "trace-001-b",
+      "cost_usd": null,
+      "latency_ms": null,
+      "runtime": {
+        "model_id": "claude-sonnet-4-5",
+        "instruction_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    },
+    {
+      "case_id": "people-manager-u456",
+      "attempt": 0,
+      "split": "selection",
+      "capability": "example_agent",
+      "passed": false,
+      "score": 0.25,
+      "evaluable": true,
+      "execution_status": "completed",
+      "decision": "fail",
+      "reason_code": null,
+      "diagnosis": "Returned former manager instead of current manager.",
+      "trace_ref": "sess-002-a",
+      "cost_usd": 0.0038,
+      "latency_ms": 1810,
+      "runtime": {
+        "model_id": "claude-sonnet-4-5"
+      }
+    },
+    {
+      "case_id": "people-timeout-u789",
+      "attempt": 0,
+      "split": "selection",
+      "capability": "example_agent",
+      "passed": false,
+      "score": null,
+      "evaluable": false,
+      "execution_status": "incomplete",
+      "decision": "blocked",
+      "reason_code": "not_evaluable",
+      "diagnosis": "Upstream provider timed out after 30s.",
+      "error": "TimeoutError: provider did not respond within 30s",
+      "trace_ref": null,
+      "cost_usd": null,
+      "latency_ms": null,
+      "runtime": {}
+    }
+  ]
+}

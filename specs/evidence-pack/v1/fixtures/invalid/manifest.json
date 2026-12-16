@@ -1,0 +1,202 @@
+{
+  "fixtures": [
+    {
+      "file": "01-unsupported-envelope-format.json",
+      "schema_valid": false,
+      "verifier_check": "format",
+      "verifier_detail_contains": "format must be aq.signed-evidence/1",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Unsupported envelope format version."
+    },
+    {
+      "file": "02-invalid-pack-sha256-format.json",
+      "schema_valid": false,
+      "verifier_check": "content",
+      "verifier_detail_contains": "does not match pack_sha256",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Malformed pack_sha256 digest string."
+    },
+    {
+      "file": "03-tampered-pack-digest-mismatch.json",
+      "schema_valid": true,
+      "verifier_check": "content",
+      "verifier_detail_contains": "changed after it was signed",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Pack modified after signing so canonical SHA-256 differs from pack_sha256."
+    },
+    {
+      "file": "04-missing-signature.json",
+      "schema_valid": false,
+      "verifier_check": "signature",
+      "verifier_detail_contains": "no signature",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Envelope missing required signature object."
+    },
+    {
+      "file": "05-unsupported-signing-algorithm.json",
+      "schema_valid": false,
+      "verifier_check": "signature",
+      "verifier_detail_contains": "Unsupported signing algorithm",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Unsupported signing algorithm outside the 4 allowed KMS algorithm names."
+    },
+    {
+      "file": "06-unsupported-signing-backend.json",
+      "schema_valid": false,
+      "verifier_check": "signature",
+      "verifier_detail_contains": "Unsupported signing backend",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Unsupported signing backend identifier."
+    },
+    {
+      "file": "07-invalid-signature-bytes.json",
+      "schema_valid": true,
+      "verifier_check": "signature",
+      "verifier_detail_contains": "signature does not match",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Valid base64 signature bytes that fail cryptographic verification."
+    },
+    {
+      "file": "08-public-key-sha256-mismatch.json",
+      "schema_valid": true,
+      "verifier_check": "key",
+      "verifier_detail_contains": "public_key_sha256 does not match",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Declared public_key_sha256 disagrees with embedded PEM public key."
+    },
+    {
+      "file": "09-missing-expected-signer-pin.json",
+      "schema_valid": true,
+      "verifier_check": "key",
+      "verifier_detail_contains": "expected signer is required",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": null,
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Signed pack verified without an independently obtained expected signer pin."
+    },
+    {
+      "file": "10-wrong-expected-signer-pin.json",
+      "schema_valid": true,
+      "verifier_check": "key",
+      "verifier_detail_contains": "not the expected key",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Signed pack verified against a different expected signer fingerprint."
+    },
+    {
+      "file": "11-missing-timestamp.json",
+      "schema_valid": false,
+      "verifier_check": "timestamp",
+      "verifier_detail_contains": "no RFC 3161 time-stamp",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Envelope missing required RFC 3161 timestamp object."
+    },
+    {
+      "file": "12-malformed-timestamp-type.json",
+      "schema_valid": false,
+      "verifier_check": "timestamp",
+      "verifier_detail_contains": "must be an object",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Non-object timestamp value (rejected even when --allow-no-timestamp is set)."
+    },
+    {
+      "file": "13-timestamp-imprint-mismatch.json",
+      "schema_valid": true,
+      "verifier_check": "timestamp",
+      "verifier_detail_contains": "does not cover this signature",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Valid RFC 3161 token stamped over different signature bytes."
+    },
+    {
+      "file": "14-timestamp-missing-ess-binding.json",
+      "schema_valid": true,
+      "verifier_check": "timestamp",
+      "verifier_detail_contains": "no signed TSA certificate binding",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": null,
+      "description": "RFC 3161 token without signed ESS SigningCertificate / SigningCertificateV2 attribute."
+    },
+    {
+      "file": "15-timestamp-missing-eku.json",
+      "schema_valid": true,
+      "verifier_check": "timestamp",
+      "verifier_detail_contains": "not marked for time stamping",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": null,
+      "description": "RFC 3161 token signed by a certificate lacking critical id-kp-timeStamping EKU."
+    },
+    {
+      "file": "16-untrusted-tsa-root.json",
+      "schema_valid": true,
+      "verifier_check": "tsa",
+      "verifier_detail_contains": "does not chain to a trusted TSA certificate",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "untrusted-tsa-root.pem",
+      "description": "Valid RFC 3161 token whose certificate does not chain to the caller's trusted TSA anchor."
+    },
+    {
+      "file": "17-invalid-decision-outcome.json",
+      "schema_valid": false,
+      "verifier_check": "content",
+      "verifier_detail_contains": "does not match pack_sha256",
+      "cli_exit_code": null,
+      "cli_err_contains": null,
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Invalid pack.decision.outcome outside ['release', 'do_not_release']."
+    },
+    {
+      "file": "18-duplicate-json-key.json",
+      "schema_valid": true,
+      "verifier_check": null,
+      "verifier_detail_contains": null,
+      "cli_exit_code": 2,
+      "cli_err_contains": "repeats the key decision",
+      "expected_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "../valid/signed-release-pack.tsa-root.pem",
+      "description": "Envelope JSON with a repeated object key (refused by strict JSON parser in humax evidence verify)."
+    }
+  ]
+}

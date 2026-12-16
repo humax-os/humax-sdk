@@ -1,0 +1,94 @@
+{
+  "fixtures": [
+    {
+      "file": "01-unsupported-schema-version.json",
+      "expected_error_path": "schema",
+      "description": "Unsupported results schema version."
+    },
+    {
+      "file": "02-missing-agent-key.json",
+      "expected_error_path": "run",
+      "description": "Missing required run.agent_key."
+    },
+    {
+      "file": "03-invalid-split.json",
+      "expected_error_path": "run.split",
+      "description": "Unsupported split name outside allowed splits / confirm-<n>."
+    },
+    {
+      "file": "04-invalid-evidence-class.json",
+      "expected_error_path": "run.evidence_class",
+      "description": "Invalid evidence_class value."
+    },
+    {
+      "file": "05-invalid-role.json",
+      "expected_error_path": "run.role",
+      "description": "Invalid role (must be baseline, candidate, or null)."
+    },
+    {
+      "file": "06-invalid-instruction-sha256.json",
+      "expected_error_path": "run.instruction_sha256",
+      "description": "Non-64-lowercase-hex instruction_sha256."
+    },
+    {
+      "file": "07-invalid-corpus-manifest-sha256.json",
+      "expected_error_path": "run.corpus_manifest_sha256",
+      "description": "Invalid hex characters in corpus_manifest_sha256."
+    },
+    {
+      "file": "08-invalid-grader-set-sha256.json",
+      "expected_error_path": "run.grader_set_sha256",
+      "description": "Truncated 63-char grader_set_sha256."
+    },
+    {
+      "file": "09-invalid-k-value.json",
+      "expected_error_path": "run.k",
+      "description": "Attempts per case k must be >= 1."
+    },
+    {
+      "file": "10-empty-cases.json",
+      "expected_error_path": "cases",
+      "description": "Empty cases list (refused at ingestion)."
+    },
+    {
+      "file": "11-missing-case-id.json",
+      "expected_error_path": "cases.0",
+      "description": "Case missing required case_id."
+    },
+    {
+      "file": "12-score-out-of-range.json",
+      "expected_error_path": "cases.0.score",
+      "description": "Score exceeds upper bound 1.0."
+    },
+    {
+      "file": "13-non-evaluable-marked-passed.json",
+      "expected_error_path": "cases.0.passed",
+      "description": "Contradiction: evaluable=false cannot have passed=true."
+    },
+    {
+      "file": "14-non-evaluable-as-quality-fail.json",
+      "expected_error_path": "cases.0.decision",
+      "description": "Contradiction: evaluable=false cannot have decision='fail' (must be 'blocked' or null)."
+    },
+    {
+      "file": "15-error-with-fabricated-score.json",
+      "expected_error_path": "cases.0.score",
+      "description": "Contradiction: non-empty execution error must have score=null, never fabricated 0.0."
+    },
+    {
+      "file": "16-incomplete-status-evaluable-true.json",
+      "expected_error_path": "cases.0.evaluable",
+      "description": "Contradiction: non-completed execution_status requires evaluable=false."
+    },
+    {
+      "file": "17-negative-attempt-index.json",
+      "expected_error_path": "cases.0.attempt",
+      "description": "Negative 0-based attempt index."
+    },
+    {
+      "file": "18-negative-cost-usd.json",
+      "expected_error_path": "cases.0.cost_usd",
+      "description": "Negative cost_usd."
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "schema": "humax.results/1",
+  "run": {
+    "agent_key": "billing_helper",
+    "split": "confirm-1",
+    "evidence_class": "formal"
+  },
+  "cases": [
+    {
+      "passed": true,
+      "score": 1.0
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "schema_version": "knowledge-flag/v1",
+  "flag_id": "99999999-8888-4888-8888-888888888888",
+  "recorded_at": "not-a-timestamp",
+  "kind": "missing",
+  "item_ref": null,
+  "observed": "Definition missing.",
+  "suggested_fix": null,
+  "agent_id": "finance-analyst-agent",
+  "session_id": "sess-bad-008",
+  "trace_id": null,
+  "taint": {
+    "tainted": false,
+    "sources": []
+  },
+  "acl_scope": {
+    "visibility": "shared"
+  }
+}

@@ -1,0 +1,601 @@
+"""A small client for the Humax OS routes the SDK and CLI use. Only a key with the right scopes works."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import time
+import warnings
+from collections.abc import Mapping, Sequence
+from decimal import Decimal, InvalidOperation
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+from . import __version__
+from .config import FINAL_CHECK_GRANT_HEADER, Config, check_humax_api_key, get_config, resolve_final_check_grant
+from .errors import HumaxError
+
+UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+COMMIT_SHA = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+TERMINAL = frozenset({"completed", "stopped_budget", "failed", "cancelled", "interrupted"})
+DECIDES_BY = frozenset({"rule", "model"})
+MAX_CHECK_NAME = 200
+MAX_CHECK_DESCRIPTION = 2000
+PAGE = 1000
+RETRY_AFTER_CAP_S = 30.0
+
+
+def _error(resp: httpx.Response) -> HumaxError:
+    message, fix, code = f"Humax OS answered {resp.status_code}.", None, None
+    try:
+        detail = resp.json().get("detail")
+    except (ValueError, AttributeError):
+        detail = None
+    if isinstance(detail, dict):
+        message = detail.get("message") or message
+        fix, code = detail.get("fix"), detail.get("code")
+    elif isinstance(detail, str):
+        message = detail[:300]
+    elif isinstance(detail, list) and detail:
+        first = detail[0] if isinstance(detail[0], dict) else {}
+        where = ".".join(str(p) for p in first.get("loc", [])[1:])
+        message = f"Humax OS did not accept the request. {where}: {first.get('msg', '')}".strip()
+        fix = "Check the values you pass."
+    if resp.status_code == 401 and fix is None:
+        fix = "Check the API key. It may be wrong, revoked or meant for another Humax OS address."
+    return HumaxError(message, fix, status=resp.status_code, code=code)
+
+
+def _grant_headers(final_check_grant: str | None,
+                   headers: Mapping[str, str] | None = None) -> dict[str, str] | None:
+    merged = dict(headers) if headers is not None else None
+    token = resolve_final_check_grant(final_check_grant, allow_env=False)
+    if token is not None:
+        merged = {**(merged or {}), FINAL_CHECK_GRANT_HEADER: token}
+    return merged
+
+
+def _header_kwargs(final_check_grant: str | None,
+                   headers: Mapping[str, str] | None = None) -> dict[str, Any]:
+    merged = _grant_headers(final_check_grant, headers)
+    return {"headers": merged} if merged is not None else {}
+
+
+class Client:
+    def __init__(self, config: Config | None = None, *, transport: httpx.BaseTransport | None = None,
+                 timeout_s: float = 60.0, sleep=time.sleep) -> None:
+        self.config = config or get_config()
+        check_humax_api_key(self.config.api_key)
+        self._sleep = sleep
+        self._http = httpx.Client(
+            base_url=self.config.endpoint, transport=transport, timeout=timeout_s,
+            headers={"Authorization": f"Bearer {self.config.api_key}", "User-Agent": f"humax-sdk/{__version__}"})
+
+    def close(self) -> None:
+        self._http.close()
+
+    def request(self, method: str, path: str, *, retry_server_errors: bool = False,
+                final_check_grant: str | None = None, **kwargs: Any) -> Any:
+        """One call. Rate limits wait and retry. A server error retries only for reads."""
+        headers = _grant_headers(final_check_grant, kwargs.pop("headers", None))
+        if headers is not None:
+            kwargs["headers"] = headers
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                resp = self._http.request(method, path, **kwargs)
+            except httpx.TransportError as exc:
+                if retry_server_errors and attempts < 3:
+                    self._sleep(attempts)
+                    continue
+                raise HumaxError(f"Humax OS could not be reached at {self.config.endpoint}: {type(exc).__name__}.",
+                              "Check the address and your network, then run it again.") from None
+            if resp.status_code == 429 and attempts <= 5:
+                try:
+                    wait = float(resp.headers.get("Retry-After", "10"))
+                except ValueError:
+                    wait = 10.0
+                if not math.isfinite(wait):
+                    wait = 10.0
+                self._sleep(min(max(wait, 1.0), RETRY_AFTER_CAP_S))
+                continue
+            if resp.status_code in (502, 503, 504) and retry_server_errors and attempts < 3:
+                self._sleep(attempts)
+                continue
+            if resp.status_code >= 300:
+                raise _error(resp)
+            if resp.status_code == 204:
+                return None
+            try:
+                return resp.json()
+            except ValueError:
+                raise HumaxError(
+                    f"Humax OS answered {resp.status_code} with an invalid JSON response.",
+                    "Check the Humax OS endpoint address and try again.",
+                    status=resp.status_code,
+                    code="invalid_response",
+                ) from None
+
+    def get(self, path: str, *, headers: Mapping[str, str] | None = None,
+            final_check_grant: str | None = None, **params: Any) -> Any:
+        return self.request("GET", path, retry_server_errors=True,
+                            params={k: v for k, v in params.items() if v is not None},
+                            **_header_kwargs(final_check_grant, headers))
+
+    def post(self, path: str, body: dict[str, Any], *, headers: Mapping[str, str] | None = None,
+             final_check_grant: str | None = None) -> Any:
+        return self.request("POST", path, json=body, **_header_kwargs(final_check_grant, headers))
+
+    def put(self, path: str, body: dict[str, Any], *, headers: Mapping[str, str] | None = None,
+            final_check_grant: str | None = None) -> Any:
+        return self.request("PUT", path, json=body, **_header_kwargs(final_check_grant, headers))
+
+    # ── Datasets, scorers, agents ────────────────────────────────────────
+
+    def datasets(self) -> list[dict[str, Any]]:
+        return self.get("/v1/datasets")
+
+    def dataset(self, name_or_id: str) -> dict[str, Any]:
+        return _pick(self.datasets(), name_or_id, "dataset", "Open Datasets in Humax OS to see the names.")
+
+    def rows(self, dataset_id: str, version: int | None = None, *, split: str | None = None,
+             final_check_grant: str | None = None) -> list[dict[str, Any]]:
+        grant = resolve_final_check_grant(final_check_grant, allow_env=split == "held_out")
+        kwargs = _header_kwargs(grant)
+        rows: list[dict[str, Any]] = []
+        while True:
+            page = self.get(f"/v1/datasets/{dataset_id}/rows", version=version, split=split,
+                            limit=PAGE, offset=len(rows), **kwargs)
+            rows.extend(page)
+            if len(page) < PAGE:
+                return rows
+
+    def scorers(self) -> list[dict[str, Any]]:
+        return self.get("/v1/scorers")
+
+    def scorer(self, name_or_id: str) -> dict[str, Any]:
+        return _pick(self.scorers(), name_or_id, "scorer", "Open Scorers in Humax OS to see the names.")
+
+    def ensure_check(self, name: str, *, decides_by: str, threshold: float | None = None,
+                     description: str | None = None, fill_decides_by: bool = True) -> dict[str, Any]:
+        """Create or update a reported check with ``decides_by`` (``"rule"`` or ``"model"``).
+
+        Creates a check of kind ``reported`` when the name is missing. Refuses an existing check
+        of another kind. On an existing ``reported`` check with no ``decides_by``, sets it while
+        preserving all other settings; if ``decides_by`` is already set, leaves the check alone. With
+        ``fill_decides_by=False`` an existing check is returned unchanged even when it does not say: "not said"
+        may be a choice made on its page. ``decides_by`` then applies only to a check it creates.
+
+        With an API key (``checks:report``), Humax OS lets a key say only ``"model"``, and only on a check it
+        created: ``"rule"`` takes a check off the judges a bar needs validated, so a person says it.
+        For ``"rule"`` the check is created without it, or left as it is, and a warning says to set Rule on the
+        check's page. Any other refusal raises, unless the check turns out to say what decides it already.
+        """
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_CHECK_NAME:
+            raise HumaxError(f"A check name must be text of 1 to {MAX_CHECK_NAME} characters.",
+                             "Pass a non-empty check name.")
+        clean_name = name.strip()
+        if not isinstance(fill_decides_by, bool):
+            raise HumaxError("fill_decides_by must be True or False.",
+                             "Pass a bool, not text read from a setting such as \"false\".")
+        if not isinstance(decides_by, str) or decides_by not in DECIDES_BY:
+            raise HumaxError("decides_by must be 'rule' or 'model'.",
+                             "Pass decides_by='rule' for plain code or decides_by='model' for a model judge.")
+        if threshold is not None:
+            if (isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+                    or not math.isfinite(threshold) or not (0.0 <= threshold <= 1.0)):
+                raise HumaxError("threshold must be a number between 0 and 1.",
+                                 "Pass a pass mark between 0 and 1, or leave threshold unset.")
+        clean_description: str | None = None
+        if description is not None:
+            if not isinstance(description, str) or len(description.strip()) > MAX_CHECK_DESCRIPTION:
+                raise HumaxError(f"description must be text of at most {MAX_CHECK_DESCRIPTION} characters.",
+                                 "Shorten the description of what your code checks.")
+            clean_description = description.strip() or None
+
+        existing = _find_check_by_name(self.scorers(), clean_name)
+        if existing is not None:
+            return self._reconcile_reported_check(existing, decides_by, fill_decides_by=fill_decides_by)
+
+        body: dict[str, Any] = {
+            "name": clean_name,
+            "kind": "reported",
+            "config": {"description": clean_description} if clean_description is not None else {},
+            "decides_by": decides_by,
+        }
+        if threshold is not None:
+            body["threshold"] = float(threshold)
+        try:
+            return self.post("/v1/scorers", body)
+        except HumaxError as exc:
+            if exc.code == "sdk_rule_needs_member":
+                return self._create_without_rule(body, fill_decides_by=fill_decides_by)
+            if exc.status != 409:
+                raise
+        existing = _find_check_by_name(self.scorers(), clean_name)
+        if existing is None:
+            raise HumaxError(f"A check called {clean_name} exists but could not be read.",
+                             "Check the key can read checks (scorers:read), then run it again.")
+        return self._reconcile_reported_check(existing, decides_by, fill_decides_by=fill_decides_by)
+
+    def _create_without_rule(self, body: dict[str, Any], *, fill_decides_by: bool) -> dict[str, Any]:
+        """An API key may not say rule: create the check without it, then say so once.
+
+        A check someone else created at the same moment is held to the same rules as one found by name: of
+        another kind it is refused, and with ``fill_decides_by=False`` it is returned as it is, without a warning.
+        """
+        try:
+            made = self.post("/v1/scorers", {**body, "decides_by": None})
+        except HumaxError as exc:
+            if exc.status != 409:
+                raise HumaxError(f"{exc.message} (Sent without decides_by, because an API key cannot say rule.)",
+                                 exc.fix, status=exc.status, code=exc.code) from None
+            # Created at the same moment by someone else: check its kind, and change nothing.
+            found = _find_check_by_name(self.scorers(), body["name"])
+            if found is None:
+                raise
+            made = self._reconcile_reported_check(found, "rule", fill_decides_by=False)
+            if not fill_decides_by:
+                return made
+        if made.get("decides_by") is None:
+            _left_to_a_person(made["name"], stacklevel=4)
+        return made
+
+    def _reconcile_reported_check(self, check: dict[str, Any], decides_by: str, *,
+                                  fill_decides_by: bool) -> dict[str, Any]:
+        kind = check.get("kind")
+        if kind != "reported":
+            raise HumaxError(
+                f"The check {check['name']} is of kind {kind}, not reported.",
+                "Choose another name, or use a check of kind reported.",
+                code="wrong_check_kind",
+            )
+        if check.get("decides_by") is not None or not fill_decides_by:
+            return check
+        config = dict(check["config"]) if isinstance(check.get("config"), dict) else {}
+        try:
+            return self.put(f"/v1/scorers/{check['id']}", {
+                "name": check["name"],
+                "kind": "reported",
+                "config": config,
+                "threshold": check.get("threshold"),
+                "decides_by": decides_by,
+            })
+        except HumaxError as exc:
+            if exc.code == "sdk_rule_needs_member":
+                _left_to_a_person(check["name"], stacklevel=4)
+                return check
+            if exc.code != "sdk_check_change_refused":
+                raise
+            # Refused because someone set it in the meantime is no failure. Any other reason stops, as before.
+            try:
+                now = _find_check_by_name(self.scorers(), check["name"])
+            except HumaxError:
+                now = None
+            if now is not None and now.get("id") == check.get("id") and now.get("decides_by") is not None:
+                return now
+            raise
+
+    def agents(self) -> list[dict[str, Any]]:
+        return self.get("/v1/connected-agents")
+
+    def agent(self, name: str) -> dict[str, Any]:
+        found = [a for a in self.agents() if name in (a["name"], a["id"], a.get("service_name"))]
+        if len(found) == 1:
+            return found[0]
+        names = ", ".join(sorted(a["name"] for a in self.agents())) or "none"
+        if found:
+            raise HumaxError(f"More than one connected agent is called {name}.", "Pass the agent ID instead.")
+        raise HumaxError(f"There is no connected agent called {name}. Connected agents: {names}.",
+                      "Connect the agent in Humax OS first, or check the name.")
+
+    def configuration(self, agent_id: str, label: str = "prod") -> dict[str, Any]:
+        """Read the current bundle at a label. Requires ``configurations:read``.
+
+        Each call resolves the label again. Keep the returned immutable version
+        when recording what your application used. This read does not apply the
+        bundle, move a label or start an experiment.
+        """
+        if not isinstance(agent_id, str) or not UUID.fullmatch(agent_id):
+            raise HumaxError("A configuration lookup needs a connected agent UUID.",
+                          "Pass the agent ID shown in Humax OS, not its name or endpoint.")
+        if label not in ("dev", "staging", "prod"):
+            raise HumaxError("A configuration label must be dev, staging or prod.",
+                          "Choose one of the agent's environment labels.")
+        try:
+            bundle = self.get(f"/v1/connected-agents/{agent_id}/configuration-label", label=label)
+            if not isinstance(bundle, dict):
+                raise ValueError
+            canonical = bundle["canonical_content"]
+            content = bundle["content"]
+            if not isinstance(canonical, str) or not isinstance(content, dict):
+                raise ValueError
+            encoded = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                                 allow_nan=False)
+            if canonical != encoded:
+                raise ValueError
+            if bundle["id"] != hashlib.sha256(canonical.encode("utf-8")).hexdigest():
+                raise ValueError
+            if not isinstance(bundle["resource_id"], str) or not UUID.fullmatch(bundle["resource_id"]):
+                raise ValueError
+            if not isinstance(bundle["agent_id"], str) or bundle["agent_id"].lower() != agent_id.lower():
+                raise ValueError
+            revision = bundle["label_revision"]
+            if bundle["label"] != label or type(revision) is not int or revision < 1:
+                raise ValueError
+        except (HumaxError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            if isinstance(exc, HumaxError) and exc.code != "invalid_response":
+                raise
+            raise HumaxError("Humax OS returned a configuration whose identity could not be verified.",
+                          "Check the saved bundle and label in Humax OS before using it.",
+                          code="invalid_configuration") from None
+        return bundle
+
+    # ── Experiments ──────────────────────────────────────────────────────
+
+    def experiments(self, **filters: Any) -> list[dict[str, Any]]:
+        return self.get("/v1/experiments", limit=200, **filters)
+
+    def experiment(self, experiment_id: str) -> dict[str, Any]:
+        return self.get(f"/v1/experiments/{experiment_id}")
+
+    def development_check(self, experiment_id: str) -> dict[str, Any] | None:
+        """Read frozen development must-pass observations. This is not release acceptance."""
+        return self.get(f"/v1/experiments/{experiment_id}", development_must_pass="true").get("development_check")
+
+    def compare(self, base: str, candidate: str, *, slices: Sequence[str] = (),
+                slice_min_difference: float | None = None) -> dict[str, Any]:
+        """The paired compare. ``slices`` adds the compare on each slice of these dimensions (``slice_compare``)."""
+        if not slices:
+            return self.get("/v1/compare", base=base, candidate=candidate)
+        return self.get("/v1/compare", base=base, candidate=candidate, slice=list(slices),
+                        slice_min_difference=slice_min_difference)
+
+    def tasks(self, *, agent_id: str | None = None) -> list[dict[str, Any]]:
+        """List tasks in the workspace, optionally filtered by agent."""
+        return self.get("/v1/agent-tasks", agent_id=agent_id)
+
+    def task(self, name_or_id: str, *, agent_id: str, dataset_id: str) -> dict[str, Any]:
+        """Resolve a task name or ID within the selected agent and dataset."""
+        task = _pick(self.get("/v1/agent-tasks", agent_id=agent_id), name_or_id, "task",
+                     "Open the agent's Overview in Humax OS to see its tasks.")
+        if task.get("agent_id") != agent_id or task.get("dataset_id") != dataset_id:
+            raise HumaxError("The task does not evaluate the selected agent and dataset.",
+                          "Choose the task's agent and dataset. No run was started.")
+        if not task.get("bar"):
+            raise HumaxError("This task has no signed bar.", "Have the owner sign a bar before running the task gate.")
+        return task
+
+    def resolve_task(self, name_or_id: str | None = None, *, agent_id: str,
+                     dataset_id: str | None = None) -> dict[str, Any]:
+        """Resolve a task for ``agent_id``, auto-selecting when only one task matches."""
+        items = self.tasks(agent_id=agent_id)
+        if dataset_id is not None:
+            items = [t for t in items if t.get("dataset_id") == dataset_id]
+        if name_or_id:
+            task = _pick(items, name_or_id, "task", "Open the agent's Overview in Humax OS to see its tasks.")
+        elif len(items) == 1:
+            task = items[0]
+        elif not items:
+            raise HumaxError("This agent has no task configured" + (" for this dataset." if dataset_id else "."),
+                             "Create a task and sign its bar in Humax OS first.")
+        else:
+            names = ", ".join(sorted(str(t.get("name") or t.get("id")) for t in items))
+            raise HumaxError(f"More than one task exists for this agent ({names}).",
+                             "Pass --task with the task name or ID.")
+        if task.get("agent_id") != agent_id or (dataset_id is not None and task.get("dataset_id") != dataset_id):
+            raise HumaxError("The task does not evaluate the selected agent and dataset.",
+                             "Choose the task's agent and dataset. No run was started.")
+        if not task.get("bar"):
+            raise HumaxError("This task has no signed bar.", "Have the owner sign a bar before running the task gate.")
+        return task
+
+    def task_verdict(self, experiment_id: str, task_id: str) -> dict[str, Any]:
+        """Read the server's verdict against the named task's current signed bar."""
+        return self.get(f"/v1/experiments/{experiment_id}/verdict", task_id=task_id)
+
+    def pr_decision(self, task_id: str, *, commit_sha: str | None = None,
+                    experiment_id: str | None = None) -> dict[str, Any]:
+        """Read the content-free recorded decision and freshness state for a pull request check."""
+        if not isinstance(task_id, str) or not UUID.fullmatch(task_id):
+            raise HumaxError("task_id must be a valid UUID.", "Pass the task ID returned by Humax OS.")
+        if commit_sha is None and experiment_id is None:
+            raise HumaxError("Pass commit_sha or experiment_id to look up a PR decision.", "Provide commit_sha or experiment_id.")
+        if commit_sha is not None and (not isinstance(commit_sha, str) or not COMMIT_SHA.fullmatch(commit_sha)):
+            raise HumaxError("commit_sha must be a 40 or 64 character hexadecimal SHA.", "Pass the full Git commit SHA.")
+        if experiment_id is not None and (not isinstance(experiment_id, str) or not UUID.fullmatch(experiment_id)):
+            raise HumaxError("experiment_id must be a valid UUID.", "Pass the experiment ID returned by Humax OS.")
+        data = self.get(f"/v1/agent-tasks/{quote(task_id, safe='')}/pr-decision", commit_sha=commit_sha, experiment_id=experiment_id)
+        if not isinstance(data, dict):
+            raise HumaxError("Humax OS returned an invalid PR decision response.", "Check the endpoint address and try again.", code="invalid_response")
+        return data
+
+    # ── Outcome labels ───────────────────────────────────────────────────
+
+    def outcome(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Post what a person later did with an answer, against a trace or an answer id.
+
+        The label ``edited`` also takes ``draft``, the text the agent wrote, and ``sent``, the text the person
+        sent in its place. The server keeps both and returns the lines that differ as ``delta``.
+        """
+        return self.post("/v1/outcome-labels", body)
+
+    def outcomes(self, **filters: Any) -> list[dict[str, Any]]:
+        return self.get("/v1/outcome-labels", limit=200, **filters)
+
+    def outcome_summary(self, **filters: Any) -> dict[str, Any]:
+        return self.get("/v1/outcome-labels/summary", **filters)
+
+    def outcome_label_map(self, task_id: str) -> dict[str, Any]:
+        """The task's current customer-label vocabulary and its earlier versions."""
+        return self.get(f"/v1/agent-tasks/{task_id}/outcome-label-map")
+
+    def start(self, body: dict[str, Any]) -> dict[str, Any]:
+        return self.post("/v1/experiments", body)
+
+    def estimate(self, body: dict[str, Any]) -> dict[str, Any]:
+        return self.post("/v1/experiments/estimate", body)
+
+    def upload(self, body: dict[str, Any], *, final_check_grant: str | None = None) -> dict[str, Any]:
+        grant = resolve_final_check_grant(final_check_grant, allow_env=body.get("row_scope") == "held_out")
+        return self.post("/v1/experiments/upload", body, **_header_kwargs(grant))
+
+    def cancel(self, experiment_id: str) -> dict[str, Any]:
+        return self.post(f"/v1/experiments/{experiment_id}/cancel", {})
+
+    # ── PR shadow/sandbox replay ─────────────────────────────────────────
+
+    def start_pr_replay(
+        self, agent_id: str, *, commit_sha: str | None = None, pr_number: int | None = None,
+        system_prompt: str | None = None, model_id: str | None = None, max_tokens: int | None = None,
+        mock_tools: Mapping[str, Mapping[str, Any]] | None = None, sample_size: int = 20,
+        max_budget_usd: Decimal | str | float | int | None = None, window_hours: int | None = None,
+        window_days: int | None = None, seed: str | None = None,
+    ) -> dict[str, Any]:
+        """Run an isolated PR shadow/sandbox replay on stratified live traces.
+
+        Matches ``PrReplayCreateIn`` on ``POST /v1/experiments/pr-replay``. ``window_hours`` is a convenience
+        alias that rounds up to whole ``window_days`` (mutually exclusive with ``window_days``).
+        """
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            raise HumaxError("agent_id must be a non-empty connected agent ID.", "Pass the agent ID.")
+        for name, val, lo, hi in (("sample_size", sample_size, 1, 100), ("pr_number", pr_number, 1, 2_147_483_647),
+                                  ("max_tokens", max_tokens, 1, 64_000), ("window_days", window_days, 1, 365),
+                                  ("window_hours", window_hours, 1, 365 * 24)):
+            if val is not None and (type(val) is not int or not lo <= val <= hi):
+                raise HumaxError(f"{name} must be an integer from {lo} to {hi}.", f"Choose a valid {name}.")
+        if window_hours is not None and window_days is not None:
+            raise HumaxError("Pass window_hours or window_days, not both.", "Choose one lookback window option.")
+        body: dict[str, Any] = {"agent_id": agent_id.strip(), "sample_size": sample_size}
+        for key, val in (("commit_sha", commit_sha), ("pr_number", pr_number), ("system_prompt", system_prompt),
+                         ("model_id", model_id), ("max_tokens", max_tokens), ("seed", seed)):
+            if val is not None:
+                body[key] = val
+        if window_days is not None or window_hours is not None:
+            body["window_days"] = window_days if window_days is not None else max(1, math.ceil(window_hours / 24))
+        if max_budget_usd is not None:
+            try:
+                budget = Decimal("NaN") if isinstance(max_budget_usd, bool) else Decimal(str(max_budget_usd))
+            except (InvalidOperation, ValueError):
+                budget = Decimal("NaN")
+            if not budget.is_finite() or not (Decimal(0) <= budget <= Decimal("10000")):
+                raise HumaxError("max_budget_usd must be a finite number from 0 to 10000.", "Pass a USD cap such as 2.50.")
+            body["max_budget_usd"] = str(budget)
+        if mock_tools is not None:
+            if not isinstance(mock_tools, Mapping):
+                raise HumaxError("mock_tools must map tool names to JSON objects.", "Pass a dict of tool responses.")
+            try:
+                body["mock_tools"] = {k.strip(): json.loads(json.dumps(dict(v), allow_nan=False))
+                                      for k, v in mock_tools.items() if isinstance(k, str) and k.strip() and isinstance(v, Mapping)}
+            except (TypeError, ValueError):
+                raise HumaxError("mock_tools payloads must be valid JSON.", "Use plain JSON values.") from None
+            if len(body["mock_tools"]) != len(mock_tools):
+                raise HumaxError("Each mock_tools entry must map a tool name to a JSON object.", "Provide read-only dicts only.")
+        return self.post("/v1/experiments/pr-replay", body)
+
+    def pr_replay(self, replay_id: str) -> dict[str, Any]:
+        if not isinstance(replay_id, str) or not UUID.fullmatch(replay_id):
+            raise HumaxError("replay_id must be a valid UUID.", "Pass the replay ID returned by Humax OS.")
+        return self.get(f"/v1/experiments/pr-replay/{quote(replay_id, safe='')}")
+
+    def list_pr_replays(self, agent_id: str | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise HumaxError("limit must be an integer from 1 to 100.", "Pass a limit from 1 to 100.")
+        return self.get("/v1/experiments/pr-replay", agent_id=agent_id, limit=limit)
+
+    def find_experiment(self, ref: str, *, dataset_id: str, agent_id: str | None) -> dict[str, Any]:
+        """An experiment by ID, by name, or ``current`` for the agent's current version."""
+        if UUID.match(ref):
+            exp = self.experiment(ref)
+            if exp["dataset_id"] != dataset_id:
+                raise HumaxError(f"The experiment {exp['name']} ran on another dataset.",
+                              "Pick an experiment that ran on the same dataset.")
+            return exp
+        if ref.lower() == "current":
+            found = self.experiments(dataset_id=dataset_id, agent_id=agent_id, role="current")
+            if not found:
+                raise HumaxError("This dataset has no current-version experiment for this agent.",
+                              "Run the agent as it is in Humax OS and mark it as the current version, or name another experiment.")
+            return found[0]
+        found = [e for e in self.experiments(dataset_id=dataset_id) if e["name"] == ref and e["status"] == "completed"]
+        if len(found) > 1:
+            raise HumaxError(f"{len(found)} completed experiments on this dataset are called {ref}.",
+                          "Use the experiment ID, or rename the duplicates in Humax OS.")
+        if not found:
+            raise HumaxError(f"No completed experiment called {ref} ran on this dataset.",
+                          "Use an experiment ID, an exact experiment name, or current.")
+        return found[0]
+
+    def _cancel_quietly(self, experiment_id: str) -> None:
+        try:
+            self.cancel(experiment_id)
+        except HumaxError:
+            pass
+
+    def wait(self, experiment_id: str, *, poll_s: float = 3.0, timeout_s: float = 3600.0,
+             on_progress=None, cancel_on_interrupt: bool = True) -> dict[str, Any]:
+        """Wait for the run and pending scores. Return incomplete completed runs at the deadline for reporting."""
+        deadline = time.monotonic() + timeout_s
+        last = None
+        try:
+            while True:
+                exp = self.experiment(experiment_id)
+                pending = any(sc.get("pending", 0) for sc in (exp.get("summary") or {}).get("scorers", []))
+                if exp["status"] in TERMINAL and (exp["status"] != "completed" or not pending):
+                    return exp
+                done = (exp.get("progress") or {}).get("finished")
+                if on_progress and done != last:
+                    on_progress(exp)
+                    last = done
+                if time.monotonic() > deadline:
+                    if exp["status"] == "completed":
+                        # The target already finished. Keep the pending grades and do not cancel or restart it.
+                        return exp
+                    if cancel_on_interrupt:
+                        self._cancel_quietly(experiment_id)
+                        raise HumaxError(
+                            f"The experiment did not finish within {int(timeout_s)} seconds, so it was cancelled in Humax OS.",
+                            "Run it again with a longer timeout, or with fewer rows.", code="wait_timeout")
+                    raise HumaxError(
+                        f"The experiment did not finish within {int(timeout_s)} seconds.",
+                        "Run it again with a longer timeout, or inspect the experiment in Humax OS.",
+                        code="wait_timeout")
+                self._sleep(poll_s)
+        except (KeyboardInterrupt, SystemExit):
+            if cancel_on_interrupt:
+                self._cancel_quietly(experiment_id)
+            raise
+
+
+def _pick(items: list[dict[str, Any]], ref: str, what: str, hint: str) -> dict[str, Any]:
+    exact = [i for i in items if ref in (i["name"], i["id"])]
+    loose = exact or [i for i in items if i["name"].casefold() == ref.casefold()]
+    if len(loose) == 1:
+        return loose[0]
+    if len(loose) > 1:
+        raise HumaxError(f"More than one {what} is called {ref}.", f"Pass the {what} ID instead.")
+    names = ", ".join(sorted(i["name"] for i in items)) or "none"
+    raise HumaxError(f"There is no {what} called {ref}. Found: {names}.", hint)
+
+
+def _left_to_a_person(name: str, *, stacklevel: int) -> None:
+    """Humax OS does not let an API key say plain code decides a check. A person sets it."""
+    warnings.warn(f"{name} does not say what decides it: an API key cannot say plain code (rule) does. "
+                  "Set Rule on the check's page in Humax OS.", stacklevel=stacklevel)
+
+
+def _find_check_by_name(items: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
+    exact = [i for i in items if i.get("name") == name]
+    matched = exact or [i for i in items if isinstance(i.get("name"), str) and i["name"].casefold() == name.casefold()]
+    if len(matched) == 1:
+        return matched[0]
+    if len(matched) > 1:
+        raise HumaxError(
+            f"More than one check is called {name}.",
+            "Rename the duplicate checks in Humax OS, or pass the exact saved name.",
+        )
+    return None

@@ -1,0 +1,92 @@
+{
+  "name": "@humax-os/sdk",
+  "version": "0.1.0",
+  "description": "Send traces to Humax OS and run evaluations from TypeScript code and from CI.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "keywords": [
+    "agents",
+    "evaluation",
+    "opentelemetry",
+    "tracing",
+    "llm",
+    "humax"
+  ],
+  "homepage": "https://github.com/humax-os/humax-sdk",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/humax-os/humax-sdk.git"
+  },
+  "bugs": {
+    "url": "https://github.com/humax-os/humax-sdk/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./feedback": {
+      "types": "./dist/feedback.d.ts",
+      "import": "./dist/feedback.js"
+    }
+  },
+  "bin": {
+    "humax-js": "./dist/bin/humax-js.js",
+    "aq-js": "./dist/bin/aq-js.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "typecheck:examples": "tsc -p tsconfig.examples.json",
+    "check": "npm run typecheck && npm test && npm run build && npm run typecheck:examples"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "^1.9.1",
+    "@opentelemetry/exporter-trace-otlp-proto": "^0.223.0",
+    "@opentelemetry/resources": "^2.12.0",
+    "@opentelemetry/sdk-trace-base": "^2.12.0",
+    "@opentelemetry/sdk-trace-node": "^2.12.0"
+  },
+  "peerDependencies": {
+    "@anthropic-ai/sdk": ">=0.134",
+    "@langchain/core": ">=0.3",
+    "@openai/agents": ">=0.1"
+  },
+  "peerDependenciesMeta": {
+    "@anthropic-ai/sdk": {
+      "optional": true
+    },
+    "@langchain/core": {
+      "optional": true
+    },
+    "@openai/agents": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@anthropic-ai/sdk": "^1.8.0",
+    "@langchain/core": "^1.2.17",
+    "@langchain/langgraph": "^1.5.0",
+    "@openai/agents": "^0.20.0",
+    "@types/node": "^22.20.5",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7",
+    "zod": "^4.6.7"
+  }
+}

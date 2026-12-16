@@ -1,0 +1,18 @@
+{
+  "schema": "humax.results/1",
+  "run": {
+    "agent_key": "billing_helper",
+    "split": "confirm-1",
+    "evidence_class": "formal"
+  },
+  "cases": [
+    {
+      "case_id": "bill-001",
+      "passed": false,
+      "score": 0.0,
+      "evaluable": false,
+      "decision": "blocked",
+      "error": "HTTP 502 Bad Gateway"
+    }
+  ]
+}

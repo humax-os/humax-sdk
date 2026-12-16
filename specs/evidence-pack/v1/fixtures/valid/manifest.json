@@ -1,0 +1,20 @@
+{
+  "fixtures": [
+    {
+      "file": "signed-release-pack.json",
+      "public_key_file": "signed-release-pack.key.pem",
+      "key_fingerprint": "4f308d75abcf2bd7007141bc82d12536b50be5a202a6654b37d6ff7b1494c51e",
+      "tsa_cert_file": "signed-release-pack.tsa-root.pem",
+      "full_release_pack": true,
+      "description": "Full release decision pack produced by build_pack() + sign_pack() with AWS KMS ECDSA_SHA_256 and RFC 3161 ESS token."
+    },
+    {
+      "file": "minimal-sdk-pack.json",
+      "public_key_file": "minimal-sdk-pack.key.pem",
+      "key_fingerprint": "9c9e0a9c212973f63a43fca31d3045f910f3003d8101fe4df4c5071a6efd7fa4",
+      "tsa_cert_file": "minimal-sdk-pack.tsa-root.pem",
+      "full_release_pack": false,
+      "description": "Minimal signed envelope with RFC 3161 ESS token (mirrors the Python SDK evidence-pack-ess.json fixture)."
+    }
+  ]
+}

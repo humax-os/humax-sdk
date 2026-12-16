@@ -1,0 +1,15 @@
+{
+  "schema_version": "knowledge-flag/v1",
+  "flag_id": "99999999-6666-4666-8666-666666666666",
+  "recorded_at": "2026-11-23T12:00:00Z",
+  "kind": "conflicting",
+  "item_ref": "concepts/sla-response-tiers.md",
+  "observed": "Two pages give different SLA response windows.",
+  "suggested_fix": null,
+  "agent_id": "support-triage-agent",
+  "session_id": "sess-bad-006",
+  "trace_id": null,
+  "acl_scope": {
+    "visibility": "team"
+  }
+}

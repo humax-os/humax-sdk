@@ -1,0 +1,22 @@
+{
+  "schema_version": "knowledge-flag/v1",
+  "flag_id": "33333333-3333-4333-8333-333333333333",
+  "recorded_at": "2026-11-23T13:05:12Z",
+  "kind": "stale",
+  "item_ref": "skills/expense-approval/SKILL.md",
+  "observed": "The expense approval skill lists a 500 EUR threshold for manager sign-off, while the current policy retrieved for the user specifies 750 EUR effective Q4.",
+  "suggested_fix": "Verify against the Q4 travel and expense policy document and update the threshold in skills/expense-approval/SKILL.md.",
+  "agent_id": "hr-assistant-agent",
+  "session_id": "sess-20261123-003",
+  "trace_id": "trace-abc-003",
+  "taint": {
+    "tainted": true,
+    "sources": ["tool:policy_search", "user:prompt"]
+  },
+  "acl_scope": {
+    "visibility": "user",
+    "principal_id": "user-4821",
+    "on_behalf_of": "alex.rivera@example.com",
+    "scopes": ["user:user-4821", "region:eu"]
+  }
+}

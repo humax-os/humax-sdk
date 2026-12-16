@@ -1,0 +1,46 @@
+[project]
+name = "humax-overrides"
+version = "0.1.0"
+description = "Opt-in Humax OS prompt and model overrides for Strands, LangGraph, OpenAI Agents SDK and Anthropic SDK agents."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.10"
+keywords = ["agents", "evaluation", "opentelemetry", "overrides", "llm", "humax"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Operating System :: OS Independent",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.optional-dependencies]
+otel = ["opentelemetry-api>=1.20"]
+langgraph = ["langchain-core>=0.3"]
+openai-agents = ["openai-agents>=0.11"]
+anthropic = ["anthropic>=2.7"]
+# The Strands tests run real Strands with a fake model. No model is called.
+test = ["pytest>=8", "strands-agents==1.59.0"]
+
+[project.urls]
+Homepage = "https://github.com/humax-os/humax-sdk"
+Repository = "https://github.com/humax-os/humax-sdk"
+Issues = "https://github.com/humax-os/humax-sdk/issues"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+# humax_overrides is the package. aq_overrides is the earlier import name and only loads humax_overrides.
+packages = ["humax_overrides", "aq_overrides"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

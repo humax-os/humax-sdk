@@ -1,0 +1,157 @@
+{
+  "fixtures": [
+    {
+      "file": "01-unsupported-format.json",
+      "zip_file": "01-unsupported-format.zip",
+      "kind": "manifest",
+      "schema_valid": false,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "not a Humax OS workspace export",
+      "description": "Manifest with wrong format identifier."
+    },
+    {
+      "file": "02-unsupported-format-version.json",
+      "zip_file": "02-unsupported-format-version.zip",
+      "kind": "manifest",
+      "schema_valid": false,
+      "expected_code": "import_format_version",
+      "expected_message_contains": "format version 2",
+      "description": "Manifest with unsupported format_version 2."
+    },
+    {
+      "file": "03-wrong-parts-order.json",
+      "zip_file": "03-wrong-parts-order.zip",
+      "kind": "manifest",
+      "schema_valid": false,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "parts of format 1 in their order",
+      "description": "Manifest parts listed out of Format 1 import order."
+    },
+    {
+      "file": "04-renamed-part-file.json",
+      "zip_file": "04-renamed-part-file.zip",
+      "kind": "manifest",
+      "schema_valid": false,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "manifest entry of agents is not valid",
+      "description": "Manifest part file renamed with path traversal."
+    },
+    {
+      "file": "05-invalid-part-sha256.json",
+      "zip_file": "05-invalid-part-sha256.zip",
+      "kind": "manifest",
+      "schema_valid": false,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "does not match its SHA-256",
+      "description": "Malformed part sha256 in manifest."
+    },
+    {
+      "file": "06-part-digest-mismatch.zip",
+      "zip_file": "06-part-digest-mismatch.zip",
+      "kind": "bundle",
+      "schema_valid": null,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "does not match its SHA-256",
+      "description": "agents.jsonl bytes do not match manifest sha256."
+    },
+    {
+      "file": "07-row-count-mismatch.zip",
+      "zip_file": "07-row-count-mismatch.zip",
+      "kind": "bundle",
+      "schema_valid": null,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "holds 1 records. The manifest says 99",
+      "description": "Manifest row count disagrees with actual JSONL line count."
+    },
+    {
+      "file": "08-extra-zip-member.zip",
+      "zip_file": "08-extra-zip-member.zip",
+      "kind": "bundle",
+      "schema_valid": null,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "member that the manifest does not list",
+      "description": "ZIP archive contains an extra member not listed in manifest."
+    },
+    {
+      "file": "09-missing-trailing-lf.zip",
+      "zip_file": "09-missing-trailing-lf.zip",
+      "kind": "bundle",
+      "schema_valid": null,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "does not end with a line feed",
+      "description": "JSONL part file missing required trailing LF."
+    },
+    {
+      "file": "10-unknown-record-field.zip",
+      "zip_file": "10-unknown-record-field.zip",
+      "kind": "bundle",
+      "schema_valid": null,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "does not have the fields of agents",
+      "description": "Record contains an unexpected extra field."
+    },
+    {
+      "file": "11-invalid-person-reference.zip",
+      "zip_file": "11-invalid-person-reference.zip",
+      "kind": "bundle",
+      "schema_valid": null,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "names a person by something else than the reference",
+      "description": "People column contains a raw email instead of a 64-hex workspace reference."
+    },
+    {
+      "file": "12-timestamp-out-of-range.zip",
+      "zip_file": "12-timestamp-out-of-range.zip",
+      "kind": "bundle",
+      "schema_valid": null,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "created_at is not a valid time value",
+      "description": "Timestamp before year 2000 (rejected by importer time bounds)."
+    },
+    {
+      "file": "13-duplicate-record-id.zip",
+      "zip_file": "13-duplicate-record-id.zip",
+      "kind": "bundle",
+      "schema_valid": null,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "agents names one ID twice",
+      "description": "Two records in agents.jsonl share the same UUID."
+    },
+    {
+      "file": "14-non-canonical-configuration.zip",
+      "zip_file": "14-non-canonical-configuration.zip",
+      "kind": "bundle",
+      "schema_valid": null,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "canonical form",
+      "description": "Configuration content is not in canonical JSON form."
+    },
+    {
+      "file": "15-evidence-pack-envelope-mismatch.zip",
+      "zip_file": "15-evidence-pack-envelope-mismatch.zip",
+      "kind": "bundle",
+      "schema_valid": null,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "does not match its signed envelope",
+      "description": "evidence_packs row decision disagrees with signed envelope payload."
+    },
+    {
+      "file": "16-duplicate-json-key.zip",
+      "zip_file": "16-duplicate-json-key.zip",
+      "kind": "bundle",
+      "schema_valid": null,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "is not valid JSON",
+      "description": "JSONL line contains a repeated JSON object key."
+    },
+    {
+      "file": "17-not-a-zip-file.zip",
+      "zip_file": "17-not-a-zip-file.zip",
+      "kind": "bundle",
+      "schema_valid": null,
+      "expected_code": "import_invalid",
+      "expected_message_contains": "not a zip file",
+      "description": "Upload body is not a valid ZIP archive."
+    }
+  ]
+}

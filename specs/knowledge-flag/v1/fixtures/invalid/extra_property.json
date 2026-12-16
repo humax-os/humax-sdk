@@ -1,0 +1,20 @@
+{
+  "schema_version": "knowledge-flag/v1",
+  "flag_id": "99999999-9999-4999-8999-999999999999",
+  "recorded_at": "2026-11-23T12:00:00Z",
+  "kind": "wrong",
+  "item_ref": "concepts/revenue-metrics.md",
+  "observed": "Metric formula uses wrong denominator.",
+  "suggested_fix": null,
+  "agent_id": "finance-analyst-agent",
+  "session_id": "sess-bad-009",
+  "trace_id": null,
+  "taint": {
+    "tainted": false,
+    "sources": []
+  },
+  "acl_scope": {
+    "visibility": "shared"
+  },
+  "unexpected_field": "disallowed"
+}

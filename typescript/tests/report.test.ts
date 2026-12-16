@@ -1,0 +1,444 @@
+import { existsSync, readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+
+import { Config } from "../src/config.js";
+import * as report from "../src/report.js";
+import type { Comparison, DevelopmentCheck, Experiment, SliceCompare } from "../src/types.js";
+import { AGENT, comparison, DS, experiment, RESULT, SC1 } from "./fake.js";
+
+function devExperiment(over: Partial<Experiment> = {}): Experiment {
+  return experiment(RESULT, "dev run", {
+    dataset_version_id: "frozen-ver-1",
+    progress: { finished: 3, total: 3, row_scope: "development" },
+    ...over,
+  });
+}
+
+function devCheck(exp: Experiment, opts: { failures?: number; unknown?: number } = {}): DevelopmentCheck {
+  const failures = opts.failures ?? 0;
+  const unknown = opts.unknown ?? 0;
+  return {
+    kind: "development_must_pass",
+    release_acceptance: false,
+    experiment_id: exp.id,
+    dataset_id: exp.dataset_id,
+    dataset_version_id: exp.dataset_version_id!,
+    dataset_version: exp.dataset_version,
+    repeats: exp.repeats,
+    row_scope: "development",
+    status: failures ? "failed" : unknown ? "unknown" : "passed",
+    dataset_rows: 5,
+    cases: 5,
+    failures,
+    unresolved: unknown,
+    failed_rows: Array.from({ length: failures }, (_, i) => i + 1),
+    unknown_rows: Array.from({ length: unknown }, (_, i) => 5 - unknown + 1 + i),
+    bound: unknown ? null : 0.8,
+    reason: null,
+    scorers: [{
+      scorer_id: exp.scorers[0].id,
+      cases: 5,
+      failures,
+      unresolved: unknown,
+      bound: unknown ? null : 0.8,
+    }],
+  };
+}
+
+function sliced(fiResult: "regression" | "no_clear_difference" = "regression"): SliceCompare {
+  const scorer = (verdict: string, improved: number, regressed: number, unchanged: number) => ({
+    scorer_id: SC1,
+    name: "States the value",
+    base_mean: 0.5,
+    candidate_mean: 0.5,
+    difference: (improved - regressed) / (improved + regressed + unchanged),
+    improved,
+    regressed,
+    unchanged,
+    excluded: 0,
+    verdict,
+    status: "compared",
+    interval: { lower: null, upper: null, method: "bonferroni-clopper-pearson-discordance", alpha: 0.025 },
+    alpha_improvement: 0.025,
+    alpha_regression: 0.05,
+  });
+  return {
+    dimensions: ["language"],
+    missing_dimensions: [],
+    tested: 2,
+    comparisons: 2,
+    alpha_improvement: 0.025,
+    alpha_regression: 0.05,
+    min_difference: null,
+    discordance: 0.3,
+    discordance_source: "default",
+    slice_metadata_status: "valid",
+    verdict: fiResult === "regression" ? "regression" : "improvement",
+    slices: [
+      {
+        dimension: "language",
+        value: "en",
+        rows: 100,
+        units: 100,
+        clusters: null,
+        min_difference: 0.185,
+        result: "improvement",
+        driven_by: [SC1],
+        scorers: [scorer("improvement", 60, 0, 40)],
+      },
+      {
+        dimension: "language",
+        value: "fi",
+        rows: 50,
+        units: 50,
+        clusters: null,
+        min_difference: 0.256,
+        result: fiResult,
+        driven_by: fiResult === "regression" ? [SC1] : [],
+        scorers: [
+          fiResult === "regression"
+            ? scorer("regression", 0, 25, 25)
+            : scorer("no_clear_difference", 2, 3, 45),
+        ],
+      },
+      {
+        dimension: "language",
+        value: "sv",
+        rows: 8,
+        units: 8,
+        clusters: null,
+        min_difference: null,
+        result: "undetectable",
+        driven_by: [],
+        scorers: [],
+      },
+    ],
+  };
+}
+
+describe("report development checks", () => {
+  it("passes on valid passing development check and leaves statistical outcome intact", () => {
+    const exp = devExperiment();
+    const check = devCheck(exp);
+    expect(report.developmentOutcome(exp, check)).toEqual({ code: report.OK, reason: null });
+    expect(report.outcome(exp, null, null, {
+      compareWanted: false,
+      failOn: null,
+      developmentWanted: true,
+      developmentCheck: check,
+    })).toEqual({ code: report.OK, reason: null });
+  });
+
+  it("blocks on failed must-pass rows even without failOn", () => {
+    const exp = devExperiment();
+    const check = devCheck(exp, { failures: 2 });
+    const res = report.outcome(exp, comparison("improvement"), null, {
+      compareWanted: true,
+      failOn: null,
+      developmentWanted: true,
+      developmentCheck: check,
+    });
+    expect(res).toEqual({
+      code: report.REGRESSION,
+      reason: "Development check failed: 2 of 5 must-pass cases failed.",
+    });
+  });
+
+  it("exits unjudged on unresolved cases", () => {
+    const exp = devExperiment();
+    const check = devCheck(exp, { unknown: 1 });
+    expect(report.developmentOutcome(exp, check)).toEqual({
+      code: report.UNJUDGED,
+      reason: "Development check unknown: 1 of 5 must-pass cases could not be scored.",
+    });
+  });
+
+  it.each([
+    ["null check", () => null],
+    ["missing version id", (c: DevelopmentCheck) => { c.dataset_version += 1; return c; }],
+    ["wrong run id", (c: DevelopmentCheck) => { c.experiment_id = "other"; return c; }],
+    ["boolean failures", (c: DevelopmentCheck) => { (c as Record<string, unknown>).failures = false; return c; }],
+    ["string unknown_rows", (c: DevelopmentCheck) => { (c as Record<string, unknown>).unknown_rows = ["private"]; return c; }],
+    ["release_acceptance true", (c: DevelopmentCheck) => { c.release_acceptance = true; return c; }],
+    ["empty scorers", (c: DevelopmentCheck) => { c.scorers = []; return c; }],
+    ["missing bound", (c: DevelopmentCheck) => { c.bound = null; return c; }],
+    ["non-null reason", (c: DevelopmentCheck) => { c.reason = "extra"; return c; }],
+    ["duplicate failed rows", (c: DevelopmentCheck) => {
+      c.failures = 2; c.status = "failed"; c.failed_rows = [1, 1]; c.scorers[0].failures = 2; return c;
+    }],
+  ])("refuses unverified development check: %s", (_name, mutate) => {
+    const exp = devExperiment();
+    const check = mutate(devCheck(exp));
+    expect(report.developmentOutcome(exp, check)).toEqual({
+      code: report.UNJUDGED,
+      reason: report.DEVELOPMENT_UNKNOWN,
+    });
+  });
+
+  it("refuses combining development check with signed task gate", () => {
+    const exp = devExperiment();
+    const check = devCheck(exp);
+    const res = report.outcome(exp, null, null, {
+      compareWanted: false,
+      failOn: null,
+      taskWanted: true,
+      developmentWanted: true,
+      developmentCheck: check,
+    });
+    expect(res).toEqual({
+      code: report.UNJUDGED,
+      reason: "Development checks cannot establish signed task acceptance.",
+    });
+  });
+
+  it("renders only approved projection in developmentLines and prSummary", () => {
+    const exp = devExperiment({ name: "private secret name" });
+    const cmp = comparison("regression");
+    cmp.base.name = "private base name";
+    (cmp as Record<string, unknown>).rows = [{ input: "private row input" }];
+    const check = devCheck(exp, { failures: 1 });
+    const text = report.prSummary({
+      exit_code: report.REGRESSION,
+      reason: "private diagnostic",
+      experiment: exp,
+      compare: cmp,
+      development_must_pass: true,
+      development_check: check,
+    });
+    expect(text).toContain("## Humax OS development check");
+    expect(text).toContain("Development only. Not release acceptance.");
+    expect(text).toContain("Failed must-pass rows: 1.");
+    expect(text).toContain("Must-pass failure-rate upper bound: 0.8.");
+    expect(text).toContain("Statistical result: Regression.");
+    expect(text).not.toContain("private secret name");
+    expect(text).not.toContain("private base name");
+    expect(text).not.toContain("private row input");
+    expect(text).not.toContain("private diagnostic");
+  });
+
+  it("notes when development check passes but other gate controls fail", () => {
+    const exp = devExperiment();
+    const check = devCheck(exp);
+    const lines = report.developmentLines({
+      exit_code: report.REGRESSION,
+      experiment: exp,
+      compare: comparison("regression"),
+      development_must_pass: true,
+      development_check: check,
+    });
+    expect(lines).toContain("Development must-pass condition passed: all 5 cases passed.");
+    expect(lines).toContain("Development check did not pass the other existing check controls.");
+  });
+});
+
+describe("report slice gate and rendering", () => {
+  it("fails on a slice regression and reports slice details", () => {
+    const cmp: Comparison = { ...comparison("improvement"), slice_compare: sliced("regression") };
+    const res = report.sliceOutcome(cmp, ["language"]);
+    expect(res).toEqual({
+      code: report.REGRESSION,
+      reason: "Regression in slice language=fi on States the value.",
+    });
+    const lines = report.sliceLines(cmp, ["language"]);
+    expect(lines[0]).toBe("Slice rule: a regression in any slice of language fails the check.");
+    expect(lines[1]).toContain("2 of 3 slices tested.");
+    expect(lines.join("\n")).toContain("language=en: Improvement. N=100 rows.");
+    expect(lines.join("\n")).toContain("language=fi: Regression on States the value. N=50 rows.");
+    expect(lines.join("\n")).toContain("language=sv: Too small to tell, cannot show a clear difference. N=8 rows.");
+  });
+
+  it("passes when no tested slice regressed and reports undetectable min_difference", () => {
+    const sc = sliced("no_clear_difference");
+    sc.min_difference = 0.2;
+    sc.slices[2].min_difference = 0.62;
+    const cmp: Comparison = { ...comparison("improvement"), slice_compare: sc };
+    expect(report.sliceOutcome(cmp, ["language"], 0.2)).toEqual({ code: report.OK, reason: null });
+    const text = report.sliceLines(cmp, ["language"]).join("\n");
+    expect(text).toContain("Slices that cannot show a difference of 0.2 are too small to tell.");
+    expect(text).toContain("language=sv: Too small to tell, can only show a difference of about 0.62 or more. N=8 rows.");
+  });
+
+  it.each([
+    ["missing slice_compare", (c: Comparison) => { c.slice_compare = null; }],
+    ["wrong dimensions", (c: Comparison) => { c.slice_compare!.dimensions = ["entity"]; }],
+    ["wrong min_difference", (c: Comparison) => { c.slice_compare!.min_difference = 0.3; }],
+    ["empty slices", (c: Comparison) => { c.slice_compare!.slices = []; }],
+    ["undetectable with scorers", (c: Comparison) => { c.slice_compare!.slices[2].scorers = [c.scorers[0]]; }],
+    ["mismatched slice verdict", (c: Comparison) => { c.slice_compare!.slices[1].result = "no_clear_difference"; }],
+    ["rows < 1", (c: Comparison) => { c.slice_compare!.slices[0].rows = 0; }],
+  ])("returns unjudged on inconsistent slice_compare: %s", (_name, mutate) => {
+    const cmp: Comparison = { ...comparison("improvement"), slice_compare: sliced("regression") };
+    mutate(cmp);
+    expect(report.sliceOutcome(cmp, ["language"])).toEqual({
+      code: report.UNJUDGED,
+      reason: report.SLICE_UNVERIFIED,
+    });
+  });
+
+  it("returns unjudged when slice_metadata_status is not valid", () => {
+    const cmp: Comparison = { ...comparison("improvement"), slice_compare: sliced("regression") };
+    cmp.slice_compare!.slice_metadata_status = "unknown";
+    expect(report.sliceOutcome(cmp, ["language"])).toEqual({
+      code: report.UNJUDGED,
+      reason: "Some compared rows have slice tags that are not valid, so the slice rule cannot be checked.",
+    });
+  });
+
+  it("returns unjudged with missing_dimensions message", () => {
+    const sc = sliced("no_clear_difference");
+    sc.dimensions = ["language", "entity"];
+    sc.missing_dimensions = ["entity"];
+    const cmp: Comparison = { ...comparison("improvement"), slice_compare: sc };
+    expect(report.sliceOutcome(cmp, ["language", "entity"])).toEqual({
+      code: report.UNJUDGED,
+      reason: "No compared row has a tag for entity, so the slice rule cannot be checked.",
+    });
+    expect(report.sliceLines(cmp, ["language", "entity"]).join("\n")).toContain("entity: no compared row has a tag.");
+  });
+});
+
+describe("report prSummary, bounds, and link hygiene", () => {
+  it("escapes markdown/HTML and drops invalid or credential-bearing links", () => {
+    const exp = experiment("e", "<script>@someone</script>");
+    const cmp = comparison();
+    (cmp as Record<string, unknown>).rows = [{ input: "private question", candidate_output_text: "private response" }];
+    for (const badLink of [
+      "javascript:bad",
+      "https://user:secret@ui.example.test",
+      "https:///no-host",
+      "https://ui.example.test:invalid",
+      "https://[broken",
+      "https://bad host.test",
+      "https://bad\\host.test",
+      "https://ui.example.test/?token=secret",
+    ]) {
+      const md = report.prSummary({ exit_code: report.OK, experiment: exp, compare: cmp, link: badLink });
+      expect(md).not.toContain("<script>");
+      expect(md).not.toContain("@someone");
+      expect(md).not.toContain("private question");
+      expect(md).not.toContain("Open evaluation");
+    }
+  });
+
+  it("percent-encodes markdown link destination characters and preserves hash links", () => {
+    const encoded = report.prSummary({
+      exit_code: report.UNJUDGED,
+      link: "https://ui.example.test/path) [bad](<x>)\\\n",
+    });
+    expect(encoded).toContain("[Open evaluation](https://ui.example.test/path%29%20[bad]%28%3Cx%3E%29%5C%0A)");
+
+    const cfg = new Config({ project: null, apiKey: "k", endpoint: "https://api.test", uiUrl: "https://ui.test" });
+    const normalUrl = report.link(cfg, experiment("cand", "cand"), "base");
+    expect(normalUrl).toBe(`https://ui.test/#/agents/${AGENT}/compare?base=base&candidate=cand`);
+    const md = report.prSummary({ exit_code: report.UNJUDGED, link: normalUrl });
+    expect(md).toContain(`[Open evaluation](https://ui.test/#/agents/${AGENT}/compare?base=base&candidate=cand)`);
+  });
+
+  it("omits link when configured uiUrl carries query or fragment", () => {
+    for (const suffix of ["?token=secret", "#token=secret"]) {
+      const cfg = new Config({ project: null, apiKey: "k", endpoint: "https://api.test", uiUrl: `https://ui.test/${suffix}` });
+      expect(report.link(cfg, experiment("cand", "cand"), "base")).toBeNull();
+    }
+  });
+
+  it("renders paired-difference bounds and handles malformed bounds safely", () => {
+    const cmp = comparison("improvement");
+    cmp.scorers[0].unchanged = 41;
+    cmp.scorers[0].excluded = 2;
+    cmp.scorers[0].interval = {
+      lower: -0.12,
+      upper: 0.34,
+      method: "bonferroni-clopper-pearson-discordance",
+      alpha: 0.025,
+    };
+    cmp.scorers[0].alpha_regression = 0.05;
+    const text = report.compareLines(cmp).join("\n");
+    expect(text).toContain("41 same, 2 excluded.");
+    expect(text).toContain("Paired-difference confidence bounds (candidate minus baseline): lower -0.12, upper +0.34");
+    expect(text).toContain("lower one-sided alpha 0.025, upper one-sided alpha 0.05.");
+
+    const malformed = comparison();
+    malformed.scorers[0].interval = {
+      lower: Number.NaN,
+      upper: Number.POSITIVE_INFINITY,
+      method: "PRIVATE_METHOD",
+      alpha: 1,
+    };
+    malformed.scorers[0].alpha_regression = 0;
+    const malText = report.compareLines(malformed).join("\n");
+    expect(malText).toContain("lower unknown, upper unknown, method unknown, lower one-sided alpha unknown, upper one-sided alpha unknown.");
+    expect(malText).not.toContain("PRIVATE_METHOD");
+  });
+
+  it("formats resource bounds in taskLines without rounding over/under bar", () => {
+    const lines = report.taskLines({ name: "Fictional task", id: "t" }, {
+      status: "meets",
+      bar_version: 1,
+      experiment_id: "e",
+      thresholds: [
+        {
+          metric: "cost_per_correct_task_usd",
+          value: 0.1,
+          observed: 0.07,
+          bound: 0.0904162470004,
+          status: "meets",
+          resource_bound: {
+            eligible: true,
+            cost_ceiling_usd: "0.2",
+            cost_runs_before_ceiling: 0,
+            cost_requests_before_ceiling: true,
+            cost_scopes: ["model_tokens"],
+          },
+        },
+        {
+          metric: "cost_per_correct_task_usd",
+          value: 0.1,
+          observed: 0.1000004,
+          bound: null,
+          status: "below",
+          cost_is_lower_bound: true,
+        },
+        {
+          metric: "cost_per_correct_task_usd",
+          value: 0.1,
+          observed: 0.0999999,
+          bound: null,
+          status: "unknown",
+          cost_is_lower_bound: true,
+        },
+      ],
+    });
+    expect(lines[1]).toBe("  Cost per fully correct task (USD): 0.070000 observed, upper bound 0.090417; bar: ≤ 0.1. meets.");
+    expect(lines[2]).toContain("holds only if no question can cost more than 0.2");
+    expect(lines[3]).toBe("  Cost per fully correct task (USD): 0.1000004 known lower bound; bar: ≤ 0.1. below.");
+    expect(lines[4]).toBe("  Cost per fully correct task (USD): 0.099999 known lower bound; bar: ≤ 0.1. unknown.");
+  });
+
+  it("matches Python slice-rule-off golden PR summary fixture when present", () => {
+    const monoFixture = new URL("../../aq-sdk/tests/fixtures/slice-rule-off.json", import.meta.url);
+    const pubFixture = new URL("../../python/tests/fixtures/slice-rule-off.json", import.meta.url);
+    const path = existsSync(monoFixture) ? monoFixture : existsSync(pubFixture) ? pubFixture : null;
+    if (!path) return;
+    const golden = JSON.parse(readFileSync(path, "utf8")) as {
+      json: { out: string; report: string };
+    };
+    const payload = JSON.parse(golden.json.out) as report.ReportResult;
+    expect(report.prSummary(payload)).toBe(golden.json.report);
+  });
+
+  it("escapes unknown cmp.verdict and avoids prototype lookup in prSummary", () => {
+    const cmp = comparison("<script>x</script> @someone [a](https://evil.test)");
+    const md = report.prSummary({ exit_code: report.OK, experiment: experiment("e", "clean"), compare: cmp });
+    expect(md).not.toContain("<script>");
+    expect(md).not.toContain("@someone");
+    expect(md).not.toContain("[a](https://evil.test)");
+    expect(md).toContain("&lt;script&gt;");
+    expect(md).toContain("&\\#64;someone");
+
+    const protoCmp = comparison("toString");
+    const protoMd = report.prSummary({ exit_code: report.OK, experiment: experiment("e", "clean"), compare: protoCmp });
+    expect(protoMd).toContain("Result: toString.");
+    expect(protoMd).not.toContain("native code");
+    expect(protoMd).not.toContain("function");
+  });
+});

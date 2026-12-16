@@ -1,0 +1,31 @@
+{
+  "format": "aq.signed-evidence/1",
+  "pack": {
+    "agent": {
+      "name": "Weather agent"
+    },
+    "decision": {
+      "outcome": "release"
+    },
+    "id": "fixture-1",
+    "note": "A fixed pack for the SDK tests.",
+    "schema": "aq.evidence-pack/1"
+  },
+  "pack_sha256": "3d51cf8a49d923e03c3fab7f5a5523d78ff5dd511046c4306c28c4ac6d43f269",
+  "signature": {
+    "algorithm": "ECDSA_SHA_256",
+    "key_id": "arn:aws:kms:eu-central-1:123456789012:key/fixture",
+    "public_key": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+SbAw0Kx+s4B9b6PvmXM0fAUcy3H\nZIjdfnAWAKiaY0tOVzuOeyEPj6I6I9NdT2H2TYC0LUcgw+MPLrb+jF3ENw==\n-----END PUBLIC KEY-----\n",
+    "public_key_sha256": "9c9e0a9c212973f63a43fca31d3045f910f3003d8101fe4df4c5071a6efd7fa4",
+    "signed_at": "2026-10-13T09:30:13+00:00",
+    "value": "MEUCIQC/5jMsjAZ7UvVsDGb1j9Ghfcu8bSFkDNS7yGfALlSpkgIgUBZOdntNxxmHR48NW+0lrCHWl5TgC0JgVKxz+41re4Y="
+  },
+  "timestamp": {
+    "tsa_url": "https://tsa.example.com",
+    "token": "MIIDQgYJKoZIhvcNAQcCoIIDMzCCAy8CAQMxDzANBglghkgBZQMEAgEFADBzBgsqhkiG9w0BCRABBKBkBGIwYAIBAQYJKwYBBAGGjR8BMDEwDQYJYIZIAWUDBAIBBQAEIFReJOIbOQsfltT/j+vjgd5aJqLGI8n+tINFfheZrLcRAgID6RgPMjAyNjEwMTMwOTMwMTVaAghVeKwJ2roK7qCCAXgwggF0MIIBGqADAgECAhRQx52WEUKj4VjCj4PIOhUOYNLdQTAKBggqhkjOPQQDAjAYMRYwFAYDVQQDDA1UZXN0IFRTQSBSb290MB4XDTI2MDEwMTAwMDAwMFoXDTM2MDEwMTAwMDAwMFowEzERMA8GA1UEAwwIVGVzdCBUU0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARNYodfb2IikmgetpmxBBO9UO5u+kAumeWZvHotLVXZy6fhQV5wBicuBrXu9KAR0wA14C8N4i3mFNvz36ASeaCFo0cwRTAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBSPqE6owrYaHucJviEIeLRP4vXsAjAWBgNVHSUBAf8EDDAKBggrBgEFBQcDCDAKBggqhkjOPQQDAgNIADBFAiEA33tRodx5/OvhRezppfwxuxI+7Tczi9xqJ7E5mAf/7H4CIHuxYydNvMw9hExCQxhYUI1vW0D/DKCfp7M/tCSCHMCKMYIBJjCCASICAQEwMDAYMRYwFAYDVQQDDA1UZXN0IFRTQSBSb290AhRQx52WEUKj4VjCj4PIOhUOYNLdQTANBglghkgBZQMEAgEFAKCBhjAaBgkqhkiG9w0BCQMxDQYLKoZIhvcNAQkQAQQwLwYJKoZIhvcNAQkEMSIEINJG7fI/853zGe6Z+ibO/JU29vhU+84hxPUsImxwAQNNMDcGCyqGSIb3DQEJEAIvMSgwJjAkMCIEIOy3QIEYGMfS3dpIUBlLNIvhlSiqdAr16sLXFfw8NAX2MAoGCCqGSM49BAMCBEcwRQIhAOm+kEAj0T4cU2ayA03sWJpFNcbrXMHMaJBDxGN5J0ALAiBDUngxLaWvWqnfFUkNhIuUPYOdyIQpxo79WVDVr19Vzg==",
+    "gen_time": "2026-10-13T09:30:15+00:00",
+    "serial": "1001",
+    "policy": "1.3.6.1.4.1.99999.1",
+    "imprint_sha256": "545e24e21b390b1f96d4ff8febe381de5a26a2c623c9feb483457e1799acb711"
+  }
+}

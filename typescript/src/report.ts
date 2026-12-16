@@ -1,0 +1,867 @@
+/**
+ * Words and exit codes for a finished run. The CLI and `Eval` share them.
+ *
+ * Exit codes of `humax-js eval run`:
+ *
+ * - 0: the run is fine. With `--fail-on regression` it is not a regression.
+ * - 1: the named task is below its bar, `--development-must-pass` failed, or the
+ *   requested comparison gate found a regression (overall or, with `--fail-on-slice`, in a slice).
+ * - 2: the command or the connection is wrong. Nothing was judged.
+ * - 3: the run cannot be judged. It did not finish, it had task errors, or no
+ *   rows could be compared. A run that cannot be judged never passes.
+ */
+import type { Config } from "./config.js";
+import type {
+  AgentTask, Comparison, DevelopmentCheck, Experiment, ScorerComparison,
+  SliceCompare, SliceComparisonItem, TaskThreshold, TaskVerdict,
+} from "./types.js";
+
+export const OK = 0;
+export const REGRESSION = 1;
+export const USAGE = 2;
+export const UNJUDGED = 3;
+
+export const DEVELOPMENT_UNKNOWN = "Development check unknown: frozen must-pass evidence could not be verified.";
+export const SLICE_RESULTS = ["improvement", "regression", "no_clear_difference", "undetectable"] as const;
+export const SLICE_UNVERIFIED = "The per-slice comparison could not be verified. The slice rule cannot pass the gate.";
+
+const VERDICT_WORDS: Record<string, string> = {
+  improvement: "Improvement", regression: "Regression", no_clear_difference: "No clear difference",
+};
+const DECISION_WORDS: Record<string, string> = { adopt_candidate: "Adopt candidate", keep_current: "Keep current" };
+
+function ownWord(table: Record<string, string>, key: unknown): string | undefined {
+  return typeof key === "string" && Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+function finite(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function formatG6(value: number, plus = false): string {
+  const neg = Object.is(value, -0) || value < 0;
+  const sign = neg ? "-" : plus ? "+" : "";
+  if (value === 0) return `${sign}0`;
+  const rounded = Number(Math.abs(value).toPrecision(6));
+  const [mant, expStr] = rounded.toExponential(5).split("e");
+  const exp = Number.parseInt(expStr, 10);
+  if (exp >= -4 && exp < 6) return `${sign}${rounded}`;
+  return `${sign}${mant.replace(/\.?0+$/, "")}e${exp >= 0 ? "+" : "-"}${String(Math.abs(exp)).padStart(2, "0")}`;
+}
+
+interface DecimalParts { neg: boolean; digits: string; point: number }
+
+function parseDec(raw: string): DecimalParts {
+  const m = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(raw.trim());
+  if (!m) return { neg: false, digits: "0", point: 1 };
+  const intPart = m[2] ?? "";
+  return { neg: m[1] === "-", digits: `${intPart}${m[3] ?? m[4] ?? ""}`, point: intPart.length + (m[5] ? Number.parseInt(m[5], 10) : 0) };
+}
+
+const decOf = (v: number): DecimalParts => parseDec(Object.is(v, -0) ? "0" : String(v));
+
+function cmpDec(a: DecimalParts, b: DecimalParts): number {
+  if (/^0+$/.test(a.digits) && /^0+$/.test(b.digits)) return 0;
+  if (a.neg !== b.neg) return a.neg ? -1 : 1;
+  const minRight = Math.min(a.point - a.digits.length, b.point - b.digits.length);
+  const val = (d: DecimalParts) => BigInt(d.digits + "0".repeat((d.point - d.digits.length) - minRight)) * (d.neg ? -1n : 1n);
+  const [va, vb] = [val(a), val(b)];
+  return va < vb ? -1 : va > vb ? 1 : 0;
+}
+
+function exactDec(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "unknown";
+  const { neg, digits, point } = decOf(value);
+  const body = point <= 0 ? `0.${"0".repeat(-point)}${digits}`
+    : point >= digits.length ? `${digits}${"0".repeat(point - digits.length)}`
+    : `${digits.slice(0, point)}.${digits.slice(point)}`;
+  const trimmed = body.replace(/^0+(?=\d)/, "");
+  return `${neg && !/^0+(?:\.0+)?$/.test(trimmed) ? "-" : ""}${trimmed}`;
+}
+
+function costDec(value: number | null | undefined, up = true): string {
+  if (value === null || value === undefined) return "unknown";
+  const { neg, digits, point } = decOf(value);
+  const shifted = point + 6;
+  let whole = shifted <= 0 ? 0n : shifted >= digits.length
+    ? BigInt(digits + "0".repeat(shifted - digits.length)) : BigInt(digits.slice(0, shifted));
+  const rem = shifted <= 0 ? /[1-9]/.test(digits) : shifted < digits.length && /[1-9]/.test(digits.slice(shifted));
+  if (rem && ((!neg && up) || (neg && !up))) whole += 1n;
+  const s = whole.toString().padStart(7, "0");
+  return `${neg && whole > 0n ? "-" : ""}${s.slice(0, -6)}.${s.slice(-6)}`;
+}
+
+function lowerDec(value: number, limit: number | null): string {
+  const shown = costDec(value, false);
+  if (limit === null || cmpDec(decOf(value), decOf(limit)) <= 0 || cmpDec(parseDec(shown), decOf(limit)) > 0) return shown;
+  return exactDec(value);
+}
+
+function parseSafeHttpUrl(rawUrl: string): { hasQuery: boolean; hasFragment: boolean } | null {
+  const m = /^(https?):\/\/([^/?#]*)([\s\S]*)$/i.exec(rawUrl);
+  if (!m || !m[2] || m[2].includes("@") || /[\s\u0000-\u001f\\]/.test(m[2])) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return null;
+    if (parsed.username !== "" || parsed.password !== "") return null;
+    const hashIdx = m[3].indexOf("#");
+    const pathAndQuery = hashIdx === -1 ? m[3] : m[3].slice(0, hashIdx);
+    return {
+      hasQuery: pathAndQuery.includes("?") || parsed.search !== "",
+      hasFragment: (hashIdx !== -1 && m[3].slice(hashIdx + 1).length > 0) || parsed.hash !== "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+const URL_SAFE = new Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-~:/?#[]@!$&'*,;=+%");
+function quoteMarkdownUrl(rawUrl: string): string {
+  const encoder = new TextEncoder();
+  return [...rawUrl].map((ch) => URL_SAFE.has(ch) ? ch
+    : [...encoder.encode(ch)].map((b) => `%${b.toString(16).toUpperCase().padStart(2, "0")}`).join("")).join("");
+}
+
+/** The comparison page in the Humax OS app, or the experiment page when there is no base. */
+export function link(config: Config, candidate: Experiment, baseId: string | null | undefined): string | null {
+  const info = parseSafeHttpUrl(config.uiUrl);
+  if (!info || info.hasQuery || info.hasFragment) return null;
+  const agent = candidate.agent_id;
+  if (!agent) return null;
+  if (baseId) return `${config.uiUrl}/#/agents/${agent}/compare?base=${baseId}&candidate=${candidate.id}`;
+  return `${config.uiUrl}/#/agents/${agent}/experiments/${candidate.id}`;
+}
+
+function rows(n: number): string {
+  return n === 1 ? `${n} row` : `${n} rows`;
+}
+
+function num(value: number | null | undefined): string {
+  return value === null || value === undefined ? "unknown" : value.toFixed(2);
+}
+
+function signed(value: number | null | undefined): string {
+  return value === null || value === undefined ? "unknown" : `${value >= 0 ? "+" : ""}${value.toFixed(2)}`;
+}
+
+function taskErrors(exp: Experiment): number {
+  const s = exp.summary ?? {};
+  return (s.target_errors || 0) + (s.timeouts || 0);
+}
+
+export function summaryLines(exp: Experiment): string[] {
+  if (exp.purpose === "judge_labels" || exp.pass_rate_hidden === true) {
+    return [`Uploaded judge-labels run ${exp.id} for labelling (pass rate hidden under D-035).`];
+  }
+  const s = exp.summary ?? {};
+  const lines = [`Experiment "${exp.name}" ${exp.status}. ${s.rows ?? "?"} rows, ` +
+    `${s.attempts ?? "?"} attempts, ${taskErrors(exp)} task errors.`];
+  const target = (exp.target as { kind?: string; budget_scope?: string; request_limit?: number } | undefined) ?? {};
+  if (target.kind === "http") {
+    if (target.budget_scope === "http_judges" || target.budget_scope === "judges") {
+      lines.push("The HTTP agent's own cost is not included. External task cost and billing remain unknown.");
+      const ledger = (exp.progress as { http_check?: { requests?: unknown[] } } | null | undefined)?.http_check;
+      lines.push(`HTTP resource sends: ${ledger?.requests?.length ?? 0} of ${target.request_limit ?? "unknown"}. Budget covers judge model calls only.`);
+    } else {
+      lines.push("HTTP task costs cover reported model-token subtotals only, when available. Complete task cost, hosting and billing remain unknown.");
+    }
+  } else if (target.budget_scope === "judges") {
+    lines.push("The remote agent's own cost is not included. External task cost and billing remain unknown.");
+    const ledger = (exp.progress as { http_check?: { requests?: unknown[] } } | null | undefined)?.http_check;
+    lines.push(`Remote requests: ${ledger?.requests?.length ?? 0} of ${target.request_limit ?? "unknown"}. Budget covers judge model calls only.`);
+  }
+  for (const sc of s.scorers ?? []) {
+    const rate = sc.pass_rate === null || sc.pass_rate === undefined ? "" : `, pass rate ${(sc.pass_rate * 100).toFixed(0)}%`;
+    const err = sc.errors ? `, ${sc.errors} scorer errors` : "";
+    const na = sc.not_applicable ? `, ${sc.not_applicable} not applicable` : "";
+    lines.push(`  ${sc.name}: mean ${num(sc.mean)}${rate}${err}${na}`);
+  }
+  const planning = (exp.progress as { planning?: { text?: string } } | null | undefined)?.planning;
+  if (planning?.text) lines.push(planning.text);
+  return lines;
+}
+
+const REPEAT_LABELS = { fixed: "Fixed", regressed: "Regressed", now_flaky: "Now flaky, read these", still_failing: "Still failing" } as const;
+type RepeatKey = keyof typeof REPEAT_LABELS;
+type RepeatRef = { row_id: string; scorer_id: string };
+const REPEAT_KEYS = Object.keys(REPEAT_LABELS) as RepeatKey[];
+
+function plainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The same ID forms as the Python SDK: braces, `urn:uuid:`, any hyphens, any case. Returns the canonical form. */
+function refId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const hex = value.replaceAll("urn:", "").replaceAll("uuid:", "").replace(/^[{}]+|[{}]+$/g, "").replaceAll("-", "");
+  if (!/^[0-9a-fA-F]{32}$/.test(hex)) return null;
+  const h = hex.toLowerCase();
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/** Content-free display metadata, as `repeat_metadata` in the Python SDK. It cannot affect any gate or publish private text. */
+function repeatMetadata(cmp: Comparison): { repeat_counts?: Record<RepeatKey, number>; repeat_changes?: Record<RepeatKey, RepeatRef[]> } {
+  const counts = cmp.repeat_counts;
+  if (!plainObject(counts) || REPEAT_KEYS.some((k) => !Number.isSafeInteger(counts[k]) || (counts[k] as number) < 0)) return {};
+  const safeCounts = Object.fromEntries(REPEAT_KEYS.map((k) => [k, counts[k] as number])) as Record<RepeatKey, number>;
+  const safe = { repeat_counts: safeCounts };
+  const lists = cmp.repeat_changes;
+  if (!plainObject(lists)) return safe;
+  const refs = {} as Record<RepeatKey, RepeatRef[]>;
+  for (const key of REPEAT_KEYS) {
+    const items = lists[key];
+    if (!Array.isArray(items) || items.length !== safeCounts[key]) return safe;
+    const projected: RepeatRef[] = [];
+    const seen = new Set<string>();
+    for (const item of items) {
+      if (!plainObject(item)) return safe;
+      const rowId = refId(item.row_id), scorerId = refId(item.scorer_id);
+      if (rowId === null || scorerId === null || seen.has(`${rowId} ${scorerId}`)) return safe;
+      seen.add(`${rowId} ${scorerId}`);
+      projected.push({ row_id: rowId, scorer_id: scorerId });
+    }
+    refs[key] = projected;
+  }
+  return { ...safe, repeat_changes: refs };
+}
+
+export function repeatLines(cmp: Comparison): string[] {
+  const value = repeatMetadata(cmp);
+  const counts = value.repeat_counts;
+  if (counts === undefined) return ["Repeat change lists unavailable for this report."];
+  const lines = ["Question/check changes (display only; lists can overlap):"];
+  for (const key of REPEAT_KEYS) {
+    lines.push(`${REPEAT_LABELS[key]}: ${counts[key]}.`);
+    for (const item of (value.repeat_changes?.[key] ?? []).slice(0, 10)) {
+      lines.push(`  Question ${item.row_id} · check ${item.scorer_id}.`);
+    }
+    if (counts[key] > 10 && value.repeat_changes !== undefined) {
+      lines.push("  First 10 shown; open the comparison for the full list.");
+    }
+  }
+  if (value.repeat_changes === undefined) lines.push("Question details unavailable.");
+  lines.push("One attempt cannot show flakiness. The check gate still uses the paired verdict.");
+  return lines;
+}
+
+const BOUND_METHODS: Record<string, string> = {
+  "bonferroni-clopper-pearson-discordance": "Paired-difference confidence bounds",
+  "bootstrap-percentile-paired-difference": "Descriptive paired-difference bounds",
+};
+
+function boundsLine(sc: ScorerComparison): string {
+  const interval = plainObject(sc.interval) ? sc.interval : {};
+  let lower = finite(interval.lower), upper = finite(interval.upper);
+  if (lower !== null && upper !== null && lower > upper) lower = upper = null;
+  const method = typeof interval.method === "string" && Object.hasOwn(BOUND_METHODS, interval.method)
+    ? interval.method : "unknown";
+  const fmtBound = (v: number | null): string => (v === null ? "unknown" : formatG6(v, true));
+  const fmtAlpha = (v: unknown): string => { const n = finite(v); return n !== null && n > 0 && n < 1 ? formatG6(n) : "unknown"; };
+  return `  ${sc.name}: ${ownWord(BOUND_METHODS, method) ?? "Paired-difference bounds"} (candidate minus baseline): `
+    + `lower ${fmtBound(lower)}, upper ${fmtBound(upper)}, method ${method}, `
+    + `lower one-sided alpha ${fmtAlpha(interval.alpha)}, upper one-sided alpha ${fmtAlpha(sc.alpha_regression)}.`;
+}
+
+export function compareLines(cmp: Comparison, options: { withRepeat?: boolean } = {}): string[] {
+  const lines = [`Compared with "${cmp.base.name}" on ${cmp.matched_rows} matched rows: ` +
+    `${ownWord(VERDICT_WORDS, cmp.verdict) ?? cmp.verdict}. ${ownWord(DECISION_WORDS, cmp.decision) ?? cmp.decision}.`];
+  if (options.withRepeat ?? true) lines.push(...repeatLines(cmp));
+  for (const side of ["base", "candidate"] as const) {
+    const scope = (cmp[side].target as { budget_scope?: string } | undefined)?.budget_scope;
+    if (scope === "http_judges") {
+      lines.push(`${side === "base" ? "Base" : "Candidate"} HTTP check: The HTTP agent's own cost is not included. ` +
+        "Its budget covers judge model calls only. External task billing remains unknown.");
+    } else if (scope === "judges") {
+      lines.push(`${side === "base" ? "Base" : "Candidate"} judge-only check: The remote agent's own cost is not included. ` +
+        "Its budget covers judge model calls only. External task billing remains unknown.");
+    }
+  }
+  if (cmp.note) lines.push(`  ${cmp.note}`);
+  for (const sc of cmp.scorers) {
+    if (sc.status !== "compared") {
+      lines.push(`  ${sc.name}: not compared. ${sc.note ?? ""}`.trimEnd());
+      continue;
+    }
+    lines.push(`  ${sc.name}: ${num(sc.base_mean)} to ${num(sc.candidate_mean)} ` +
+      `(${signed(sc.difference)}), better on ${rows(sc.improved)}, worse on ${sc.regressed}. ` +
+      `${ownWord(VERDICT_WORDS, sc.verdict) ?? sc.verdict}.`);
+    if ("unchanged" in sc && sc.unchanged !== undefined) {
+      lines.push(`  ${sc.name}: ${sc.unchanged} same, ${sc.excluded ?? 0} excluded.`);
+    }
+    lines.push(boundsLine(sc));
+  }
+  return lines;
+}
+
+export interface Outcome {
+  code: number;
+  reason: string | null;
+}
+
+/** Use the server's task verdict; never derive a second bar or confidence bound. */
+export function taskOutcome(exp: Experiment, verdict: TaskVerdict | null | undefined, error?: string | null): Outcome {
+  if (!plainObject(verdict) || verdict.experiment_id !== exp.id
+      || !Number.isSafeInteger(verdict.bar_version) || verdict.bar_version < 1
+      || !["meets", "below", "unknown", "not_evaluable"].includes(verdict.status)) {
+    return { code: UNJUDGED, reason: `The candidate's task verdict could not be verified. ${error ?? ""}`.trim() };
+  }
+  if (verdict.status === "below") {
+    return { code: REGRESSION, reason: `The candidate is below the task's signed bar version ${verdict.bar_version}.` };
+  }
+  if (Array.isArray(verdict.adopt_waits_for) && verdict.adopt_waits_for.length > 0) {
+    return { code: UNJUDGED, reason: "Judge validation is pending or failed; the task verdict cannot pass the gate." };
+  }
+  if (verdict.acceptance_reason === "held_out_required") {
+    return {
+      code: UNJUDGED,
+      reason: "This run did not use Final check (held-out) rows. An API key can run Practice rows to block a "
+        + "failing change, but cannot pass a task bar for a run it starts. Run a Final check in Humax OS "
+        + "and pass gate --experiment to gate on that run.",
+    };
+  }
+  if (verdict.adoptable === false) {
+    return { code: UNJUDGED, reason: "The candidate is not adoptable under the task's signed bar." };
+  }
+  const thresholds = verdict.thresholds;
+  const requirements = verdict.requirements ?? [];
+  const slices = verdict.slices ?? [];
+  const worst = verdict.worst_slice;
+  if (verdict.status !== "meets" || !Array.isArray(thresholds) || !thresholds.length
+      || thresholds.some((t) => !plainObject(t) || t.status !== "meets"
+        || (t.metric === "must_pass" && (t.failures !== 0 || t.must_pass_status !== "meets" || t.paired_quality_status !== "meets")))
+      || !Array.isArray(requirements) || requirements.some((r) => !plainObject(r) || r.status !== "meets")
+      || (verdict.slice_metadata_status ?? "valid") !== "valid"
+      || !Array.isArray(slices) || slices.some((s) => !plainObject(s) || s.status !== "meets")
+      || (worst !== undefined && worst !== null && (!plainObject(worst) || worst.status !== "meets"))
+      || Boolean(verdict.acceptance_reason)) {
+    return { code: UNJUDGED, reason: "The candidate's task acceptance is unresolved. Its task verdict cannot pass the gate." };
+  }
+  return { code: OK, reason: null };
+}
+
+function ceilingTiming(evidence: Record<string, unknown>): string {
+  const requests = evidence.cost_requests_before_ceiling;
+  if (!Number.isSafeInteger(evidence.cost_runs_before_ceiling)) return "";
+  if (requests === true) return "; set after cost was already stored for this agent in its requests";
+  if (requests === false) {
+    return "; no saved test and no stored request of this agent had shown a cost when it was set "
+      + "(Playground tries and removed tests or requests were not counted)";
+  }
+  return "; no saved test of this agent had shown a cost when it was set "
+    + "(Playground tries, live requests and removed tests were not counted)";
+}
+
+function resourceObservation(t: TaskThreshold): [string, string[]] {
+  const cost = t.metric !== "latency_p95_ms";
+  const evidence = plainObject(t.resource_bound) ? t.resource_bound : {};
+  const lower = cost && (t.cost_is_lower_bound === true || t.cost_status === "partial" || t.cost_status === "unknown");
+  const observed = finite(t.observed), limit = finite(t.value);
+  let shown = cost ? (lower && observed !== null ? lowerDec(observed, limit) : costDec(observed)) : exactDec(observed);
+  shown += lower && observed !== null ? " known lower bound" : " observed";
+  const bound = evidence.eligible === true ? finite(t.bound) : null;
+  if (bound !== null) shown += `, upper bound ${cost ? costDec(bound) : exactDec(bound)}`;
+  const notes: string[] = [];
+  const ceiling = evidence.cost_ceiling_usd;
+  if (cost && bound !== null && typeof ceiling === "string") {
+    const scopes = Array.isArray(evidence.cost_scopes) ? evidence.cost_scopes : [];
+    notes.push(
+      `holds only if no question can cost more than ${ceiling}; a declared ceiling, not checked by Humax OS`
+      + ceilingTiming(evidence)
+      + (scopes.includes("model_tokens") ? "; cost is the model usage the agent itself reported, with cache tokens not priced" : ""),
+    );
+  }
+  return [`${shown}; bar: ≤ ${exactDec(limit)}`, notes];
+}
+
+const THRESHOLD_METRIC_NAMES: Record<string, string> = {
+  quality: "Quality", completion: "Completion", must_pass: "Must-pass cases",
+  latency_p95_ms: "Latency p95 (ms)", cost_per_row_usd: "Historical cost per attempted row (USD)",
+  cost_per_correct_task_usd: "Cost per fully correct task (USD)",
+};
+
+function taskMeasurementLines(v: Partial<TaskVerdict>): string[] {
+  const lines: string[] = [];
+  const pct = (value: unknown): string => { const n = finite(value); return n === null ? "unknown" : `${(n * 100).toFixed(1)}%`; };
+  for (const t of v.thresholds ?? []) {
+    const baseName = THRESHOLD_METRIC_NAMES[t.metric];
+    if (!baseName) continue;
+    const label = `${baseName}${t.category ? ` · ${t.category}` : ""}${t.scorer ? ` · ${t.scorer}` : ""}`;
+    let observation: string;
+    let notes: string[] = [];
+    if (t.metric === "must_pass") {
+      observation = `${t.failures ?? "unknown"} failures in ${t.cases ?? "unknown"} cases, `
+        + `failure rate up to ${pct(t.bound)}; bar: 0 failures`
+        + (t.unresolved ? `; ${t.unresolved} unresolved` : "")
+        + (t.uncategorized_cases ? `; ${t.uncategorized_cases} uncategorized must-pass cases` : "")
+        + (t.undeclared_category_cases ? `; ${t.undeclared_category_cases} must-pass cases in undeclared categories` : "")
+        + `; must-pass half: ${t.must_pass_status ?? "unknown"}; paired answerable half: ${t.paired_quality_status ?? "unknown"}`;
+    } else if (t.metric === "quality" || t.metric === "completion") {
+      observation = `${pct(t.observed)} of ${t.cases ?? "unknown"} rows, ${pct(t.bound)} lower bound; bar: ≥ ${pct(t.value)}`;
+    } else {
+      [observation, notes] = resourceObservation(t);
+    }
+    lines.push(`  ${label}: ${observation}. ${t.status ?? "unknown"}.`);
+    if (t.metric === "latency_p95_ms" || t.metric === "cost_per_row_usd" || t.metric === "cost_per_correct_task_usd") {
+      for (const note of notes) lines.push(`    ${note}`);
+    }
+    if (t.reason) lines.push(`    ${String(t.reason).replaceAll("_", " ")}`);
+  }
+  if (v.acceptance_reason) lines.push(`  Acceptance unresolved: ${String(v.acceptance_reason).replaceAll("_", " ")}.`);
+  for (const r of v.requirements ?? []) {
+    if (r.status !== "meets") lines.push(`  Acceptance requirement ${r.code ?? "unknown"}: ${r.status ?? "unknown"}.`);
+  }
+  for (const w of v.adopt_waits_for ?? []) {
+    if (plainObject(w)) {
+      lines.push(`  Judge validation hold (${w.name ?? w.scorer_name ?? w.scorer_id ?? "judge"}): `
+        + `${w.reason ?? w.status ?? w.stage ?? "validation required"}.`);
+    }
+  }
+  return lines;
+}
+
+export function taskLines(task: Pick<AgentTask, "id" | "name">, verdict: TaskVerdict | null | undefined): string[] {
+  const v = plainObject(verdict) ? verdict : ({} as Partial<TaskVerdict>);
+  const lines = [
+    `Task "${task.name}" (${task.id}): ${v.status ?? "unknown"}. Signed bar version ${v.bar_version ?? "unknown"}.`,
+    ...taskMeasurementLines(v),
+  ];
+  if ("slice_metadata_status" in v && v.slice_metadata_status !== undefined) lines.push(`  Slice metadata: ${v.slice_metadata_status}.`);
+  if (plainObject(v.worst_slice)) {
+    const w = v.worst_slice;
+    lines.push(`  Worst required slice: ${w.dimension ?? "unknown"}=${w.value ?? "unknown"} (${w.status ?? "unknown"}).`);
+  }
+  for (const s of v.slices ?? []) {
+    if (!plainObject(s) || s.status === "meets") continue;
+    lines.push(`  Required slice ${s.dimension ?? "unknown"}=${s.value ?? "unknown"}: ${s.status ?? "unknown"}, ${s.cases ?? "unknown"} cases.`);
+    for (const line of taskMeasurementLines(s as Partial<TaskVerdict>)) lines.push(`  ${line}`);
+    if (s.reason) lines.push(`    ${String(s.reason).replaceAll("_", " ")}.`);
+  }
+  return lines;
+}
+
+const sliceName = (s: SliceComparisonItem): string => `${s.dimension ?? "unknown"}=${s.value ?? "(no tag)"}`;
+
+function sliceVerdict(scorers: unknown[]): string | null {
+  if (scorers.some((sc) => !plainObject(sc) || typeof sc.verdict !== "string" || !Object.hasOwn(VERDICT_WORDS, sc.verdict))) return null;
+  const verdicts = new Set((scorers as ScorerComparison[]).filter((sc) => sc.status === "compared").map((sc) => sc.verdict));
+  return verdicts.has("regression") ? "regression" : verdicts.has("improvement") ? "improvement" : "no_clear_difference";
+}
+
+function drivenByNames(names: Map<unknown, unknown>, drivenBy: unknown): string {
+  return Array.isArray(drivenBy) && drivenBy.length
+    ? drivenBy.map((id) => String(names.get(id) ?? id)).join(", ") : "a scorer";
+}
+
+/**
+ * The per-slice rule from the server's per-slice compare. Never derive a second bound.
+ *
+ * A regression in a slice the compare could test exits 1. A slice too small to tell is never a pass or a fail.
+ * A missing, malformed or inconsistent result, or a dimension no compared row is tagged with, exits 3.
+ */
+export function sliceOutcome(cmp: Comparison | null | undefined, dimensions: readonly string[], minDifference: number | null = null): Outcome {
+  const unverified: Outcome = { code: UNJUDGED, reason: SLICE_UNVERIFIED };
+  const sc = plainObject(cmp) ? cmp.slice_compare : null;
+  if (!plainObject(sc) || !Array.isArray(sc.dimensions) || sc.dimensions.length !== dimensions.length
+      || sc.dimensions.some((d, i) => d !== dimensions[i]) || (sc.min_difference ?? null) !== (minDifference ?? null)) {
+    return unverified;
+  }
+  const missing = "missing_dimensions" in sc ? sc.missing_dimensions : [];
+  const slices = sc.slices;
+  if (!Array.isArray(missing) || missing.some((d) => typeof d !== "string" || !dimensions.includes(d))
+      || !Array.isArray(slices) || (!slices.length && missing.length !== dimensions.length)) {
+    return unverified;
+  }
+  for (const s of slices) {
+    const drivenBy = plainObject(s) && "driven_by" in s ? s.driven_by : [];
+    if (!plainObject(s) || typeof s.dimension !== "string" || !dimensions.includes(s.dimension)
+        || (missing as unknown[]).includes(s.dimension) || typeof s.result !== "string"
+        || !(SLICE_RESULTS as readonly string[]).includes(s.result)
+        || !Number.isSafeInteger(s.rows) || (s.rows as number) < 1 || !Array.isArray(s.scorers) || !Array.isArray(drivenBy)
+        || (s.result === "undetectable") !== (s.scorers.length === 0)
+        || (s.result !== "undetectable" && sliceVerdict(s.scorers) !== s.result)) {
+      return unverified;
+    }
+  }
+  const typedSlices = slices as SliceComparisonItem[];
+  if (dimensions.some((d) => !(missing as unknown[]).includes(d) && !typedSlices.some((s) => s.dimension === d))) return unverified;
+  if (missing.length) {
+    return { code: UNJUDGED, reason: `No compared row has a tag for ${missing.join(", ")}, so the slice rule cannot be checked.` };
+  }
+  if (sc.slice_metadata_status !== "valid") {
+    return { code: UNJUDGED, reason: "Some compared rows have slice tags that are not valid, so the slice rule cannot be checked." };
+  }
+  const regressed = typedSlices.filter((s) => s.result === "regression");
+  if (regressed.length) {
+    const names = new Map((cmp?.scorers ?? []).filter((x) => plainObject(x)).map((x) => [x.scorer_id, x.name]));
+    const parts = regressed.map((s) => `${sliceName(s)} on ${drivenByNames(names, s.driven_by)}`);
+    return { code: REGRESSION, reason: `Regression in slice ${parts.join(" and in slice ")}.` };
+  }
+  return { code: OK, reason: null };
+}
+
+/** Each slice with its result and N, from the server's per-slice compare. */
+export function sliceLines(cmp: Comparison | null | undefined, dimensions: readonly string[]): string[] {
+  const lines = [`Slice rule: a regression in any slice of ${dimensions.join(", ")} fails the check.`];
+  const sc = plainObject(cmp) ? (cmp.slice_compare as SliceCompare | null | undefined) : null;
+  const slices = plainObject(sc) ? sc.slices : null;
+  if (!Array.isArray(slices)) return [...lines, "Slice results unavailable."];
+  const fmt = (value: unknown): string => { const n = finite(value); return n === null ? "unknown" : formatG6(n); };
+  lines.push(
+    `${sc!.tested ?? "unknown"} of ${slices.length} slices tested. An improvement in a slice needs each `
+    + `scorer's evidence at ${fmt(sc!.alpha_improvement)} per side (the alpha split over `
+    + `${sc!.comparisons ?? "unknown"} comparisons: scorers times tested slices). `
+    + `A regression needs ${fmt(sc!.alpha_regression)} per side.`,
+  );
+  const wanted = finite(sc!.min_difference);
+  const share = finite(sc!.discordance);
+  const where = sc!.discordance_source === "last_compare" ? "as in the last compare of the current version" : "the default";
+  lines.push(
+    `Slices that cannot show ${wanted !== null ? `a difference of ${formatG6(wanted)}` : "a clear difference"} are too small to tell. `
+    + `They are never a pass or a fail. The limits assume that the two versions disagree on `
+    + `${share === null ? "an unknown share" : `${(share * 100).toFixed(0)}%`} of rows, ${where}.`,
+  );
+  const names = new Map((cmp?.scorers ?? []).filter((x) => plainObject(x)).map((x) => [x.scorer_id, x.name]));
+  for (const s of slices) {
+    if (!plainObject(s)) continue;
+    const item = s as SliceComparisonItem;
+    const n = `N=${item.rows ?? "unknown"} rows${item.clusters ? ` in ${item.clusters} clusters` : ""}`;
+    let words: string;
+    if (item.result === "undetectable") {
+      const visible = finite(item.min_difference);
+      words = visible === null ? "Too small to tell, cannot show a clear difference"
+        : `Too small to tell, can only show a difference of about ${visible.toFixed(2)} or more`;
+    } else if (item.result === "regression") {
+      words = `Regression on ${drivenByNames(names, item.driven_by)}`;
+    } else {
+      words = ownWord(VERDICT_WORDS, item.result) ?? "unknown";
+    }
+    lines.push(`  ${sliceName(item)}: ${words}. ${n}.`);
+    for (const x of item.scorers ?? []) {
+      if (plainObject(x) && x.status === "compared") {
+        lines.push(`    ${x.name ?? "unknown"}: better on ${rows(x.improved ?? 0)}, worse on ${x.regressed ?? 0}, ${x.unchanged ?? 0} same.`);
+      }
+    }
+  }
+  for (const d of sc!.missing_dimensions ?? []) lines.push(`  ${d}: no compared row has a tag.`);
+  return lines;
+}
+
+/** Validate server observations. Never derive a second release bar or confidence bound. */
+export function developmentOutcome(exp: Experiment, check: DevelopmentCheck | null | undefined): Outcome {
+  const unverified: Outcome = { code: UNJUDGED, reason: DEVELOPMENT_UNKNOWN };
+  const nonNegInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+  if (!plainObject(check) || check.kind !== "development_must_pass" || check.release_acceptance !== false
+      || check.row_scope !== "development" || exp.progress?.row_scope !== "development" || check.experiment_id !== exp.id
+      || (["dataset_id", "dataset_version_id", "dataset_version", "repeats"] as const).some(
+        (k) => exp[k] === undefined || exp[k] === null || check[k] !== exp[k],
+      )
+      || !Number.isSafeInteger(check.dataset_version) || check.dataset_version < 1
+      || !Number.isSafeInteger(check.repeats) || check.repeats < 1
+      || (check.reason !== undefined && check.reason !== null)
+      || !(["dataset_rows", "cases", "failures", "unresolved"] as const).every((k) => nonNegInt(check[k]))) {
+    return unverified;
+  }
+  const { dataset_rows: dsRows, cases: n, failures: failed, unresolved: unknown } = check;
+  if (!n || n > dsRows || failed > n || unknown > n) return unverified;
+  for (const [key, count] of [["failed_rows", failed], ["unknown_rows", unknown]] as const) {
+    const values = check[key];
+    if (!Array.isArray(values) || values.length !== count
+        || values.some((v) => !Number.isSafeInteger(v) || v <= 0 || v > dsRows) || new Set(values).size !== count) {
+      return unverified;
+    }
+  }
+  const expected = failed ? "failed" : unknown ? "unknown" : "passed";
+  const specs = exp.scorers, obs = check.scorers;
+  if (check.status !== expected || !Array.isArray(specs) || !specs.length || !Array.isArray(obs) || obs.length !== specs.length
+      || specs.some((s) => !plainObject(s) || typeof s.id !== "string")) return unverified;
+  const specIds = new Set(specs.map((s) => s.id));
+  if (specIds.size !== specs.length || obs.some((s) => !plainObject(s) || typeof s.scorer_id !== "string"
+      || !Number.isSafeInteger(s.cases) || s.cases !== n || !nonNegInt(s.failures) || s.failures > n
+      || !nonNegInt(s.unresolved) || s.unresolved > n)) return unverified;
+  const obsIds = new Set(obs.map((s) => s.scorer_id));
+  if (obsIds.size !== obs.length || [...obsIds].some((id) => !specIds.has(id))) return unverified;
+  const sum = (fn: (s: typeof obs[number]) => number) => obs.reduce((acc, s) => acc + fn(s), 0);
+  if (failed < Math.max(...obs.map((s) => s.failures)) || failed > sum((s) => s.failures)
+      || unknown < Math.max(...obs.map((s) => s.unresolved)) || unknown > sum((s) => s.unresolved)) return unverified;
+  for (const observed of [check, ...obs]) {
+    const bound = finite(observed.bound);
+    if (observed.unresolved ? bound !== null : (bound === null || bound < 0 || bound > 1)) return unverified;
+  }
+  if (failed) return { code: REGRESSION, reason: `Development check failed: ${failed} of ${n} must-pass cases failed.` };
+  if (unknown) return { code: UNJUDGED, reason: `Development check unknown: ${unknown} of ${n} must-pass cases could not be scored.` };
+  return { code: OK, reason: null };
+}
+
+export interface ReportResult {
+  exit_code: number;
+  reason?: string | null;
+  verdict?: string | null;
+  experiment?: Experiment | null;
+  compare?: Comparison | null;
+  link?: string | null;
+  task?: (Pick<AgentTask, "id" | "name"> & { agent_id?: string | null; dataset_id?: string | null }) | null;
+  task_verdict?: TaskVerdict | null;
+  development_must_pass?: boolean;
+  development_check?: DevelopmentCheck | null;
+  slice_rule?: { dimensions: string[]; min_difference: number | null } | null;
+  cost_note?: string;
+}
+
+/** Fixed wording and numeric ordinals only. Never render case content or private labels. */
+export function developmentLines(result: ReportResult): string[] {
+  const check = result.development_check;
+  const { code: checked, reason } = developmentOutcome((result.experiment ?? {}) as Experiment, check);
+  const lines = ["## Humax OS development check", "Development only. Not release acceptance."];
+  if (checked !== OK) {
+    lines.push(reason ?? DEVELOPMENT_UNKNOWN);
+  } else {
+    lines.push(`Development must-pass condition passed: all ${check!.cases} cases passed.`);
+    if (result.exit_code !== OK) lines.push("Development check did not pass the other existing check controls.");
+  }
+  if (plainObject(check) && reason !== DEVELOPMENT_UNKNOWN) {
+    for (const [key, label] of [["failed_rows", "Failed must-pass rows"], ["unknown_rows", "Unknown must-pass rows"]] as const) {
+      const values = Array.isArray(check[key]) ? check[key] : [];
+      lines.push(`${label}: ${values.length ? values.map(String).join(", ") : "none"}.`);
+    }
+    lines.push(`Row numbers refer to frozen dataset version ${check.dataset_version}.`);
+    const bound = finite(check.bound);
+    lines.push(`Must-pass failure-rate upper bound: ${bound !== null ? `${formatG6(bound)}.` : "unknown."}`);
+  }
+  const cmp = result.compare;
+  const verdict = plainObject(cmp) ? ownWord(VERDICT_WORDS, cmp.verdict) ?? "unknown" : "unknown";
+  lines.push(`Statistical result: ${verdict}.`);
+  return lines;
+}
+
+function escapeMarkdown(text: string): string {
+  const htmlEscaped = text
+    .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;").replaceAll("'", "&#x27;").replaceAll("@", "&#64;");
+  return htmlEscaped.replace(/([\\`*_{}\[\]<>#|])/g, "\\$1").replaceAll("\n", " ");
+}
+
+/** Render only aggregate report fields. Never include row inputs, outputs, keys or target settings. */
+export function prSummary(result: ReportResult): string {
+  if (result.development_must_pass === true) return `${developmentLines(result).join("\n\n")}\n`;
+  const code = result.exit_code, exp = result.experiment ?? null, cmp = result.compare ?? null, task = result.task ?? null;
+  const lines = ["## Humax OS evaluation"];
+  if (code === REGRESSION) {
+    lines.push(result.task_verdict?.status === "below" ? "Result: below the task bar." : "Result: regression.");
+  } else if (code !== OK) {
+    lines.push("Result: not judged.");
+  } else if (task !== null) {
+    lines.push("Result: meets the task bar.");
+  } else if (cmp !== null) {
+    const verdict = ownWord(VERDICT_WORDS, cmp.verdict) ?? escapeMarkdown(String(cmp.verdict));
+    lines.push(`Result: ${verdict}.`);
+  } else {
+    lines.push("Evaluation completed; no comparison verdict.");
+  }
+  if (cmp) for (const l of repeatLines(cmp)) lines.push(escapeMarkdown(l));
+  if (exp) {
+    for (const l of summaryLines(exp)) lines.push(escapeMarkdown(l));
+    const commit = (exp.target as { commit_sha?: string } | undefined)?.commit_sha;
+    if (commit) lines.push(`Caller-declared commit: ${escapeMarkdown(commit)}. Deployment identity is not attested.`);
+  }
+  if (cmp) for (const l of compareLines(cmp, { withRepeat: false })) lines.push(escapeMarkdown(l));
+  if (task) for (const l of taskLines(task, result.task_verdict)) lines.push(escapeMarkdown(l));
+  if (result.slice_rule && Array.isArray(result.slice_rule.dimensions)) {
+    for (const l of sliceLines(cmp, result.slice_rule.dimensions)) lines.push(escapeMarkdown(l));
+  }
+  if (result.reason) lines.push(escapeMarkdown(result.reason));
+  if (typeof result.link === "string") {
+    const info = parseSafeHttpUrl(result.link);
+    if (info && !info.hasQuery) lines.push(`[Open evaluation](${quoteMarkdownUrl(result.link)})`);
+  }
+  return `${lines.join("\n\n")}\n`;
+}
+
+function xmlEscape(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+/** Render a clean, valid JUnit XML report with per-threshold testcases for CI systems. */
+export function junitXml(result: {
+  exit_code: number;
+  reason?: string | null;
+  experiment?: Experiment | null;
+  task?: (Pick<AgentTask, "id" | "name"> & { agent_id?: string | null; dataset_id?: string | null }) | null;
+  task_verdict?: TaskVerdict | null;
+}): string {
+  const task = result.task;
+  const verdict = result.task_verdict;
+  const exp = result.experiment;
+  const taskName = task?.name ?? exp?.name ?? "humax-gate";
+  const barVer = verdict?.bar_version;
+  const suiteName = barVer !== undefined && barVer !== null ? `${taskName} (bar v${barVer})` : taskName;
+  const classname = `humax.task.${task?.id ?? exp?.id ?? "gate"}`;
+
+  type Case = { name: string; kind?: "failure" | "error"; type?: string; message?: string };
+  const cases: Case[] = [];
+
+  for (const [idx, t] of (verdict?.thresholds ?? []).entries()) {
+    const parts = [t.metric || `threshold_${idx + 1}`];
+    if (t.category) parts.push(String(t.category));
+    if (t.scorer) parts.push(String(t.scorer));
+    else if (t.scorer_id) parts.push(String(t.scorer_id));
+    const name = parts.join(" · ");
+    const detail = `status=${t.status}, observed=${t.observed ?? "unknown"}, bound=${t.bound ?? "unknown"}, bar=${t.value ?? "unknown"}`
+      + (t.reason ? `, reason=${t.reason}` : "");
+    const mustPassFailed = t.metric === "must_pass"
+      && (t.failures !== 0 || t.must_pass_status !== "meets" || t.paired_quality_status !== "meets");
+    if (t.status === "meets" && !mustPassFailed) {
+      cases.push({ name });
+    } else if (t.status === "below") {
+      cases.push({ name, kind: "failure", type: "below_bar", message: detail });
+    } else {
+      cases.push({ name, kind: "error", type: "unresolved", message: detail });
+    }
+  }
+
+  for (const r of verdict?.requirements ?? []) {
+    const reqName = `requirement · ${r.code ?? "unknown"}`;
+    if (r.status === "meets") cases.push({ name: reqName });
+    else cases.push({ name: reqName, kind: "error", type: "requirement_unmet", message: String(r.issue ?? `status=${r.status}`) });
+  }
+
+  for (const w of verdict?.adopt_waits_for ?? []) {
+    const label = String(w.name ?? w.scorer_name ?? w.scorer_id ?? "judge");
+    const why = String(w.reason ?? w.status ?? w.stage ?? "judge validation required");
+    cases.push({ name: `judge_validation · ${label}`, kind: "error", type: "judge_validation_hold", message: why });
+  }
+
+  if (verdict?.acceptance_reason) {
+    cases.push({ name: "acceptance", kind: "error", type: "acceptance_unresolved", message: String(verdict.acceptance_reason) });
+  }
+
+  for (const s of verdict?.slices ?? []) {
+    if (s.status === "meets") continue;
+    const sName = `slice · ${s.dimension ?? "unknown"}=${String(s.value ?? "unknown")}`;
+    const kind = s.status === "below" ? "failure" : "error";
+    cases.push({ name: sName, kind, type: `slice_${s.status ?? "unknown"}`, message: String(s.reason ?? `status=${s.status}, cases=${s.cases ?? "unknown"}`) });
+  }
+
+  if (!cases.length) {
+    if (result.exit_code === OK) cases.push({ name: "gate" });
+    else if (result.exit_code === REGRESSION) cases.push({ name: "gate", kind: "failure", type: "below_bar", message: result.reason ?? "Below bar." });
+    else cases.push({ name: "gate", kind: "error", type: "unjudged", message: result.reason ?? "Gate could not be judged." });
+  } else if (result.exit_code !== OK && cases.every((c) => !c.kind)) {
+    const kind = result.exit_code === REGRESSION ? "failure" : "error";
+    cases.push({ name: "gate", kind, type: "gate_failed", message: result.reason ?? "Gate failed." });
+  }
+
+  const failures = cases.filter((c) => c.kind === "failure").length;
+  const errors = cases.filter((c) => c.kind === "error").length;
+  const body = cases.map((c) => {
+    const attrs = `classname="${xmlEscape(classname)}" name="${xmlEscape(c.name)}"`;
+    if (!c.kind) return `      <testcase ${attrs} />`;
+    const msg = xmlEscape(c.message ?? "");
+    const typ = xmlEscape(c.type ?? c.kind);
+    return `      <testcase ${attrs}>\n        <${c.kind} message="${msg}" type="${typ}">${msg}</${c.kind}>\n      </testcase>`;
+  }).join("\n");
+
+  return `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<testsuites name="humax-gate" tests="${cases.length}" failures="${failures}" errors="${errors}">\n` +
+    `  <testsuite name="${xmlEscape(suiteName)}" tests="${cases.length}" failures="${failures}" errors="${errors}">\n` +
+    `${body}\n` +
+    `  </testsuite>\n` +
+    `</testsuites>\n`;
+}
+
+/** The exit code and the reason. See the notes at the top for what each code means. */
+export function outcome(exp: Experiment, cmp: Comparison | null, compareError: string | null,
+                        options: {
+                          compareWanted: boolean;
+                          failOn: string | null | undefined;
+                          allowErrors?: number;
+                          taskWanted?: boolean;
+                          taskVerdict?: TaskVerdict | null;
+                          taskError?: string | null;
+                          developmentWanted?: boolean;
+                          developmentCheck?: DevelopmentCheck | null;
+                          sliceDimensions?: readonly string[] | null;
+                          sliceMinDifference?: number | null;
+                        }): Outcome {
+  if (options.developmentWanted) {
+    if (options.taskWanted) {
+      return { code: UNJUDGED, reason: "Development checks cannot establish signed task acceptance." };
+    }
+    const devRes = developmentOutcome(exp, options.developmentCheck);
+    if (devRes.code !== OK) return devRes;
+  }
+  if (exp.status !== "completed") {
+    const why = exp.stop_reason || "No reason was given.";
+    return { code: UNJUDGED, reason: `The experiment ended as ${exp.status}. ${why}` };
+  }
+  if (options.taskWanted) {
+    const taskRes = taskOutcome(exp, options.taskVerdict, options.taskError);
+    if (taskRes.code !== OK) return taskRes;
+  }
+  const pending = (exp.summary?.scorers ?? []).filter((sc) => sc.pending).map((sc) => sc.name);
+  if (pending.length) {
+    return { code: UNJUDGED, reason: `Scoring is incomplete. Still waiting for: ${pending.join(", ")}.` };
+  }
+  if (!options.failOn) return { code: OK, reason: null };
+  const allowed = options.allowErrors ?? 0;
+  const errors = taskErrors(exp);
+  if (errors > allowed) {
+    return { code: UNJUDGED, reason: `${errors} rows had task errors, and ${allowed} are allowed. ` +
+      "Fix the task or raise the allowed errors." };
+  }
+  if (options.compareWanted && cmp === null) {
+    return { code: UNJUDGED, reason: `The comparison could not be made. ${compareError ?? ""}`.trim() };
+  }
+  if (cmp !== null && cmp.matched_rows === 0) {
+    return { code: UNJUDGED,
+      reason: "No rows could be compared, so nothing was judged. Check that both runs scored the same rows." };
+  }
+  if (cmp !== null && !cmp.scorers.some((sc) => sc.status === "compared")) {
+    return { code: UNJUDGED, reason: "No scorer could be compared, so nothing was judged." };
+  }
+  const required = new Map(exp.scorers.map((sc) => [sc.id, sc.name]));
+  if (!required.size) {
+    return { code: UNJUDGED,
+      reason: "The experiment did not report its requested scorers, so the gate cannot be checked." };
+  }
+  for (const side of cmp !== null ? [exp, cmp.base] : [exp]) {
+    const summaries = new Map((side.summary?.scorers ?? []).map((sc) => [sc.scorer_id, sc]));
+    const missing = [...required].filter(([id]) => !summaries.has(id)).map(([, name]) => name);
+    if (missing.length) {
+      return { code: UNJUDGED, reason: `Scoring is incomplete. No result was reported for: ${missing.join(", ")}.` };
+    }
+    const incomplete = [...required].filter(([id]) => {
+      const sc = summaries.get(id)!;
+      return sc.errors !== 0 || sc.pending !== 0 || !sc.scored;
+    }).map(([, name]) => name);
+    if (incomplete.length) {
+      return { code: UNJUDGED, reason: `Scoring is incomplete or errored for: ${incomplete.join(", ")}.` };
+    }
+  }
+  if (cmp !== null) {
+    const compared = new Set(cmp.scorers.filter((sc) => sc.status === "compared").map((sc) => sc.scorer_id));
+    const unavailable = [...required].filter(([id]) => !compared.has(id)).map(([, name]) => name);
+    if (unavailable.length) {
+      return { code: UNJUDGED, reason: `Requested scorers are not all comparable: ${unavailable.join(", ")}.` };
+    }
+    const unpaired = cmp.scorers.filter((sc) => required.has(sc.scorer_id) && sc.status === "compared"
+      && (sc.base_mean == null || sc.candidate_mean == null || sc.difference == null)).map((sc) => sc.name);
+    if (unpaired.length) {
+      return { code: UNJUDGED, reason: `No scored rows could be paired for: ${unpaired.join(", ")}. ` +
+        "Check that both runs scored the same rows." };
+    }
+  }
+  if (cmp !== null && cmp.verdict === "regression") {
+    const byId = new Map(cmp.scorers.map((sc) => [sc.scorer_id, sc.name]));
+    const names = (cmp.driven_by ?? []).map((id) => byId.get(id) ?? id).join(", ") || "a scorer";
+    return { code: REGRESSION, reason: `Regression on ${names}.` };
+  }
+  if (options.sliceDimensions && options.sliceDimensions.length) {
+    return sliceOutcome(cmp, options.sliceDimensions, options.sliceMinDifference ?? null);
+  }
+  return { code: OK, reason: null };
+}

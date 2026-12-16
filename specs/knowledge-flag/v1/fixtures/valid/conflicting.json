@@ -1,0 +1,22 @@
+{
+  "schema_version": "knowledge-flag/v1",
+  "flag_id": "44444444-4444-4444-8444-444444444444",
+  "recorded_at": "2026-11-23T14:22:45Z",
+  "kind": "conflicting",
+  "item_ref": "concepts/sla-response-tiers.md",
+  "observed": "concepts/sla-response-tiers.md specifies a 2-hour first response SLA for Enterprise accounts, whereas skills/support-escalation/SKILL.md states 1 hour.",
+  "suggested_fix": null,
+  "agent_id": "support-triage-agent",
+  "session_id": "sess-20261123-004",
+  "trace_id": null,
+  "taint": {
+    "tainted": true,
+    "sources": ["tool:get_knowledge_page", "tool:crm_account_lookup"]
+  },
+  "acl_scope": {
+    "visibility": "restricted",
+    "principal_id": "svc-support-triage",
+    "on_behalf_of": "case-owner@example.com",
+    "scopes": ["tier:enterprise-restricted"]
+  }
+}

@@ -1,0 +1,1087 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://humax-os.github.io/humax-sdk/specs/evidence-pack/v1/schema.json",
+  "title": "Humax OS Signed Evidence Pack Envelope (v1)",
+  "description": "Signed, RFC 3161 time-stamped evidence pack envelope (format aq.signed-evidence/1) wrapping an aq.evidence-pack/1 payload.",
+  "$ref": "#/$defs/signedEnvelope",
+  "$defs": {
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "nullableSha256Hex": {
+      "oneOf": [
+        { "$ref": "#/$defs/sha256Hex" },
+        { "type": "null" }
+      ]
+    },
+    "base64String": {
+      "type": "string",
+      "minLength": 4,
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$"
+    },
+    "evidenceOrigin": {
+      "type": "string",
+      "enum": ["real", "simulated", "mixed", "unknown"]
+    },
+    "comparisonVerdict": {
+      "type": "string",
+      "enum": ["improvement", "regression", "no_clear_difference"]
+    },
+    "comparisonDecision": {
+      "type": "string",
+      "enum": ["adopt_candidate", "keep_current"]
+    },
+    "scorerStatus": {
+      "type": "string",
+      "enum": ["compared", "not_compared", "waiting_for_traces"]
+    },
+    "signedEnvelope": {
+      "type": "object",
+      "required": ["format", "pack", "pack_sha256", "signature", "timestamp"],
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "type": "string",
+          "const": "aq.signed-evidence/1"
+        },
+        "pack": {
+          "$ref": "#/$defs/evidencePack"
+        },
+        "pack_sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "signature": {
+          "$ref": "#/$defs/signature"
+        },
+        "timestamp": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "signature": {
+      "type": "object",
+      "required": ["algorithm", "key_id", "public_key", "value"],
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {
+          "type": "string",
+          "enum": [
+            "ECDSA_SHA_256",
+            "ECDSA_SHA_384",
+            "RSASSA_PSS_SHA_256",
+            "RSASSA_PKCS1_V1_5_SHA_256"
+          ]
+        },
+        "backend": {
+          "type": "string",
+          "enum": ["aws_kms", "azure_key_vault", "gcp_cloud_kms", "local"]
+        },
+        "key_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "public_key": {
+          "type": "string",
+          "pattern": "^-----BEGIN PUBLIC KEY-----[\\s\\S]+-----END PUBLIC KEY-----\\r?\\n?$"
+        },
+        "public_key_sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "signed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "value": {
+          "$ref": "#/$defs/base64String"
+        }
+      }
+    },
+    "timestamp": {
+      "type": "object",
+      "required": ["token"],
+      "additionalProperties": false,
+      "properties": {
+        "token": {
+          "$ref": "#/$defs/base64String"
+        },
+        "tsa_url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gen_time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "serial": {
+          "type": "string",
+          "minLength": 1
+        },
+        "policy": {
+          "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+)+$"
+        },
+        "imprint_sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        }
+      }
+    },
+    "evidencePack": {
+      "type": "object",
+      "required": ["schema", "id", "decision"],
+      "properties": {
+        "schema": {
+          "type": "string",
+          "const": "aq.evidence-pack/1"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "wording": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence_origin": {
+          "$ref": "#/$defs/evidenceOrigin"
+        },
+        "decision": {
+          "$ref": "#/$defs/decision"
+        },
+        "agent": {
+          "oneOf": [
+            { "$ref": "#/$defs/agent" },
+            { "type": "null" }
+          ]
+        },
+        "versions": {
+          "type": "object",
+          "required": ["base", "candidate"],
+          "additionalProperties": false,
+          "properties": {
+            "base": { "$ref": "#/$defs/sideVersion" },
+            "candidate": { "$ref": "#/$defs/sideVersion" }
+          }
+        },
+        "dataset": {
+          "$ref": "#/$defs/dataset"
+        },
+        "judges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/judgeEntry" }
+        },
+        "scores": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/scoreEntry" }
+        },
+        "regression": {
+          "$ref": "#/$defs/regression"
+        },
+        "review": {
+          "$ref": "#/$defs/review"
+        },
+        "monitoring": {
+          "type": "object"
+        },
+        "retention": {
+          "type": "object"
+        },
+        "register": {
+          "type": "object"
+        },
+        "adversarial": {
+          "type": ["object", "null"]
+        },
+        "fallback": {
+          "oneOf": [
+            { "$ref": "#/$defs/fallback" },
+            { "type": "null" }
+          ]
+        },
+        "must_pass": {
+          "oneOf": [
+            { "$ref": "#/$defs/mustPass" },
+            { "type": "null" }
+          ]
+        },
+        "slice_observations": {
+          "oneOf": [
+            { "$ref": "#/$defs/sliceObservations" },
+            { "type": "null" }
+          ]
+        },
+        "bar_judges": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "task_bars": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/taskBarRecord" }
+        },
+        "data_handling": {
+          "type": "object"
+        },
+        "limitations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/limitation" }
+        },
+        "controls": {
+          "description": "Legacy draft control mappings only. Omitted from all new packs pending legal review.",
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
+    "releaseEvidencePack": {
+      "description": "Strict schema for a complete release decision pack produced by build_pack().",
+      "allOf": [
+        { "$ref": "#/$defs/evidencePack" },
+        {
+          "required": [
+            "schema",
+            "id",
+            "created_at",
+            "wording",
+            "evidence_origin",
+            "decision",
+            "agent",
+            "versions",
+            "dataset",
+            "judges",
+            "scores",
+            "regression",
+            "review",
+            "monitoring",
+            "retention",
+            "register",
+            "adversarial",
+            "fallback",
+            "must_pass",
+            "slice_observations",
+            "bar_judges",
+            "limitations"
+          ],
+          "properties": {
+            "decision": {
+              "required": [
+                "outcome",
+                "reason",
+                "comparison_verdict",
+                "comparison_decision",
+                "follows_comparison"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "decision": {
+      "type": "object",
+      "required": ["outcome"],
+      "additionalProperties": false,
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "enum": ["release", "do_not_release"]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "comparison_verdict": {
+          "$ref": "#/$defs/comparisonVerdict"
+        },
+        "comparison_decision": {
+          "$ref": "#/$defs/comparisonDecision"
+        },
+        "follows_comparison": {
+          "type": "boolean"
+        }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": ["string", "null"] },
+        "name": { "type": ["string", "null"] },
+        "kind": { "type": ["string", "null"] },
+        "region": { "type": ["string", "null"] },
+        "resource_id": { "type": ["string", "null"] },
+        "resource_arn": { "type": ["string", "null"] },
+        "endpoint_name": { "type": ["string", "null"] },
+        "alias_id": { "type": ["string", "null"] },
+        "non_production": { "type": ["boolean", "null"] }
+      }
+    },
+    "sideVersion": {
+      "type": "object",
+      "required": [
+        "experiment_id",
+        "experiment_name",
+        "status",
+        "role",
+        "target_kind",
+        "evidence_origin",
+        "model_id",
+        "model_overridden",
+        "prompt_sha256",
+        "prompt_overridden",
+        "runs_as_is",
+        "config_sha256",
+        "config_version",
+        "declared_retrieval_versions",
+        "region",
+        "temperature",
+        "max_tokens",
+        "reasoning_effort",
+        "repeats",
+        "started_by",
+        "started_at",
+        "finished_at",
+        "cost_usd",
+        "cost_status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "experiment_id": { "type": ["string", "null"] },
+        "experiment_name": { "type": ["string", "null"] },
+        "status": { "type": ["string", "null"] },
+        "role": { "type": ["string", "null"] },
+        "target_kind": { "type": ["string", "null"] },
+        "evidence_origin": { "$ref": "#/$defs/evidenceOrigin" },
+        "model_id": { "type": ["string", "null"] },
+        "model_overridden": { "type": "boolean" },
+        "prompt_sha256": { "$ref": "#/$defs/nullableSha256Hex" },
+        "prompt_overridden": { "type": "boolean" },
+        "runs_as_is": { "type": ["boolean", "null"] },
+        "config_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "config_version": { "type": ["string", "integer", "null"] },
+        "declared_retrieval_versions": {
+          "type": "object",
+          "required": ["corpus_version", "index_version"],
+          "additionalProperties": false,
+          "properties": {
+            "corpus_version": { "type": ["string", "null"] },
+            "index_version": { "type": ["string", "null"] }
+          }
+        },
+        "observed_retrieval": { "type": "object" },
+        "region": { "type": ["string", "null"] },
+        "temperature": { "type": ["number", "null"] },
+        "max_tokens": { "type": ["integer", "null"] },
+        "reasoning_effort": { "type": ["string", "null"] },
+        "repeats": { "type": ["integer", "null"] },
+        "started_by": { "type": ["string", "null"] },
+        "started_at": { "type": ["string", "null"] },
+        "finished_at": { "type": ["string", "null"] },
+        "cost_usd": { "type": ["string", "number", "null"] },
+        "cost_status": { "type": ["string", "null"] }
+      }
+    },
+    "dataset": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "version",
+        "version_id",
+        "content_sha256",
+        "row_count",
+        "split",
+        "rows_compared",
+        "includes_rejected_rows"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": ["string", "null"] },
+        "version": { "type": "integer", "minimum": 0 },
+        "version_id": { "type": ["string", "null"] },
+        "content_sha256": { "$ref": "#/$defs/nullableSha256Hex" },
+        "row_count": { "type": ["integer", "null"], "minimum": 0 },
+        "split": { "type": "string", "minLength": 1 },
+        "rows_compared": { "type": "integer", "minimum": 0 },
+        "includes_rejected_rows": { "type": "boolean" }
+      }
+    },
+    "judgeValidation": {
+      "type": "object",
+      "required": ["status", "reasons"],
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["not_checked", "checked", "out_of_date", "incomplete"]
+        },
+        "reasons": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "check_id": { "type": ["string", "null"] },
+        "checked_at": { "type": ["string", "null"] },
+        "second_model_id": { "type": ["string", "null"] },
+        "rows_checked": { "type": ["integer", "null"] },
+        "errors": { "type": ["integer", "null"] },
+        "swap_changed": { "type": ["integer", "null"] },
+        "swap_checked": { "type": ["integer", "null"] },
+        "repeat_changed": { "type": ["integer", "null"] },
+        "repeat_checked": { "type": ["integer", "null"] },
+        "second_disagreed": { "type": ["integer", "null"] },
+        "second_checked": { "type": ["integer", "null"] },
+        "summary": { "type": ["string", "null"] }
+      }
+    },
+    "judgeEntry": {
+      "type": "object",
+      "required": ["scorer_id", "name", "kind", "uses_model", "threshold", "config_sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "scorer_id": { "type": "string", "minLength": 1 },
+        "name": { "type": ["string", "null"] },
+        "kind": { "type": ["string", "null"] },
+        "uses_model": { "type": "boolean" },
+        "threshold": { "type": ["number", "null"] },
+        "config_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "model_id": { "type": ["string", "null"] },
+        "region": { "type": ["string", "null"] },
+        "provider": { "type": ["object", "null"] },
+        "rubric_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "validation": { "$ref": "#/$defs/judgeValidation" }
+      },
+      "if": {
+        "properties": { "uses_model": { "const": true } },
+        "required": ["uses_model"]
+      },
+      "then": {
+        "required": ["model_id", "region", "provider", "rubric_sha256", "validation"]
+      }
+    },
+    "sideScore": {
+      "type": "object",
+      "required": [
+        "scorer_kind",
+        "scorer_config_sha256",
+        "threshold",
+        "n",
+        "left_out",
+        "mean",
+        "lower",
+        "upper",
+        "confidence",
+        "method"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scorer_kind": { "type": ["string", "null"] },
+        "scorer_config_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "threshold": { "type": ["number", "null"] },
+        "n": { "type": "integer", "minimum": 0 },
+        "left_out": { "type": "integer", "minimum": 0 },
+        "mean": { "type": ["number", "null"] },
+        "lower": { "type": ["number", "null"] },
+        "upper": { "type": ["number", "null"] },
+        "confidence": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 },
+        "method": {
+          "type": ["string", "null"],
+          "enum": ["wilson", "bootstrap-percentile", null]
+        }
+      }
+    },
+    "scoreEntry": {
+      "type": "object",
+      "required": ["scorer_id", "name", "comparison_status", "base", "candidate"],
+      "additionalProperties": false,
+      "properties": {
+        "scorer_id": { "type": "string", "minLength": 1 },
+        "name": { "type": ["string", "null"] },
+        "comparison_status": { "$ref": "#/$defs/scorerStatus" },
+        "base": { "$ref": "#/$defs/sideScore" },
+        "candidate": { "$ref": "#/$defs/sideScore" }
+      }
+    },
+    "regressionScorer": {
+      "type": "object",
+      "required": [
+        "scorer_id",
+        "name",
+        "status",
+        "verdict",
+        "base_mean",
+        "candidate_mean",
+        "difference",
+        "interval",
+        "improved",
+        "regressed",
+        "unchanged",
+        "excluded",
+        "sign_test_p",
+        "note"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scorer_id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "status": { "$ref": "#/$defs/scorerStatus" },
+        "verdict": { "$ref": "#/$defs/comparisonVerdict" },
+        "base_mean": { "type": ["number", "null"] },
+        "candidate_mean": { "type": ["number", "null"] },
+        "difference": { "type": ["number", "null"] },
+        "interval": {
+          "type": "object",
+          "required": ["lower", "upper", "method", "alpha_improvement", "alpha_regression"],
+          "additionalProperties": false,
+          "properties": {
+            "lower": { "type": ["number", "null"] },
+            "upper": { "type": ["number", "null"] },
+            "method": { "type": "string" },
+            "alpha_improvement": { "type": ["number", "null"] },
+            "alpha_regression": { "type": ["number", "null"] }
+          }
+        },
+        "improved": { "type": "integer", "minimum": 0 },
+        "regressed": { "type": "integer", "minimum": 0 },
+        "unchanged": { "type": "integer", "minimum": 0 },
+        "excluded": { "type": "integer", "minimum": 0 },
+        "not_applicable": { "type": "integer", "minimum": 1 },
+        "sign_test_p": { "type": ["number", "null"] },
+        "note": { "type": ["string", "null"] }
+      }
+    },
+    "regression": {
+      "type": "object",
+      "required": [
+        "verdict",
+        "decision",
+        "driven_by",
+        "matched_rows",
+        "attempts",
+        "same_dataset_version",
+        "rows_with_errors",
+        "rows_not_run",
+        "note",
+        "scorers"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "verdict": { "$ref": "#/$defs/comparisonVerdict" },
+        "decision": { "$ref": "#/$defs/comparisonDecision" },
+        "driven_by": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "matched_rows": { "type": "integer", "minimum": 0 },
+        "attempts": { "type": "integer", "minimum": 0 },
+        "same_dataset_version": { "type": "boolean" },
+        "rows_with_errors": { "type": "integer", "minimum": 0 },
+        "rows_not_run": { "type": "integer", "minimum": 0 },
+        "note": { "type": ["string", "null"] },
+        "scorers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/regressionScorer" }
+        }
+      }
+    },
+    "review": {
+      "type": "object",
+      "required": ["approver", "approver_role", "approved_at", "reviewers", "labels"],
+      "additionalProperties": false,
+      "properties": {
+        "approver": { "type": "string", "minLength": 1 },
+        "approver_role": { "type": "string", "minLength": 1 },
+        "approved_at": { "type": "string", "format": "date-time" },
+        "reviewers": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "labels": { "type": ["object", "array", "null"] }
+      }
+    },
+    "fallback": {
+      "type": "object",
+      "required": [
+        "experiment_id",
+        "model_id",
+        "versions",
+        "compared_with",
+        "margin",
+        "matched_rows",
+        "rows_with_errors",
+        "rows_not_run",
+        "outcome",
+        "outcome_text",
+        "scorers",
+        "note"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "experiment_id": { "type": ["string", "null"] },
+        "model_id": { "type": ["string", "null"] },
+        "versions": { "$ref": "#/$defs/sideVersion" },
+        "compared_with": { "type": ["string", "null"] },
+        "margin": { "type": "number", "minimum": 0, "maximum": 0.5 },
+        "matched_rows": { "type": "integer", "minimum": 0 },
+        "rows_with_errors": { "type": "integer", "minimum": 0 },
+        "rows_not_run": { "type": "integer", "minimum": 0 },
+        "outcome": {
+          "type": "string",
+          "enum": ["meets_bar", "below_bar", "not_shown"]
+        },
+        "outcome_text": { "type": "string" },
+        "scorers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "scorer_id",
+              "name",
+              "state",
+              "status",
+              "candidate_mean",
+              "fallback_mean",
+              "difference",
+              "lower",
+              "upper",
+              "method",
+              "note"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "scorer_id": { "type": "string" },
+              "name": { "type": "string" },
+              "state": {
+                "type": "string",
+                "enum": ["meets_bar", "below_bar", "not_shown", "not_compared"]
+              },
+              "status": { "$ref": "#/$defs/scorerStatus" },
+              "candidate_mean": { "type": ["number", "null"] },
+              "fallback_mean": { "type": ["number", "null"] },
+              "difference": { "type": ["number", "null"] },
+              "lower": { "type": ["number", "null"] },
+              "upper": { "type": ["number", "null"] },
+              "method": { "type": ["string", "null"] },
+              "note": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "note": { "type": ["string", "null"] }
+      }
+    },
+    "mustPassSide": {
+      "type": "object",
+      "required": [
+        "dataset_version_id",
+        "planned_repeats",
+        "includes_rejected_rows",
+        "scope",
+        "count_note",
+        "bound_method",
+        "confidence",
+        "paired_quality_status",
+        "paired_quality_reason",
+        "scorers"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "dataset_version_id": { "type": ["string", "null"] },
+        "planned_repeats": { "type": ["integer", "null"] },
+        "includes_rejected_rows": { "type": "boolean" },
+        "scope": { "type": "string" },
+        "count_note": { "type": "string" },
+        "bound_method": { "type": "string", "const": "clopper_pearson_one_sided" },
+        "confidence": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 },
+        "paired_quality_status": { "type": "string" },
+        "paired_quality_reason": { "type": "string" },
+        "scorers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "scorer_id",
+              "name",
+              "cases",
+              "failures",
+              "unresolved",
+              "missing_attempts",
+              "execution_errors",
+              "scorer_errors",
+              "delivery_unresolved",
+              "bound"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "scorer_id": { "type": "string" },
+              "name": { "type": ["string", "null"] },
+              "cases": { "type": ["integer", "null"], "minimum": 0 },
+              "failures": { "type": ["integer", "null"], "minimum": 0 },
+              "unresolved": { "type": ["integer", "null"], "minimum": 0 },
+              "missing_attempts": { "type": ["integer", "null"], "minimum": 0 },
+              "execution_errors": { "type": ["integer", "null"], "minimum": 0 },
+              "scorer_errors": { "type": ["integer", "null"], "minimum": 0 },
+              "delivery_unresolved": { "type": ["integer", "null"], "minimum": 0 },
+              "bound": { "type": ["number", "null"], "minimum": 0, "maximum": 1 }
+            }
+          }
+        }
+      }
+    },
+    "mustPass": {
+      "type": "object",
+      "required": ["base", "candidate"],
+      "additionalProperties": false,
+      "properties": {
+        "base": { "oneOf": [{ "$ref": "#/$defs/mustPassSide" }, { "type": "null" }] },
+        "candidate": { "oneOf": [{ "$ref": "#/$defs/mustPassSide" }, { "type": "null" }] }
+      }
+    },
+    "sliceObservationsSide": {
+      "type": "object",
+      "required": [
+        "availability",
+        "slice_metadata_status",
+        "dataset_version_id",
+        "scheduled_cases",
+        "planned_repeats",
+        "includes_rejected_rows",
+        "groups"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "availability": { "type": "string", "enum": ["available", "unavailable"] },
+        "slice_metadata_status": { "type": "string" },
+        "dataset_version_id": { "type": ["string", "null"] },
+        "scheduled_cases": { "type": "integer", "minimum": 0 },
+        "planned_repeats": { "type": ["integer", "null"] },
+        "includes_rejected_rows": { "type": "boolean" },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["dimension", "ordinal", "membership", "scheduled_cases", "completion", "scorers"],
+            "additionalProperties": false,
+            "properties": {
+              "dimension": { "type": "string" },
+              "ordinal": { "type": "integer", "minimum": 1 },
+              "membership": { "type": "string", "enum": ["label_withheld", "missing_or_invalid"] },
+              "scheduled_cases": { "type": "integer", "minimum": 0 },
+              "completion": { "type": "object" },
+              "scorers": { "type": "array", "items": { "type": "object" } }
+            }
+          }
+        }
+      }
+    },
+    "sliceObservations": {
+      "type": "object",
+      "required": ["base", "candidate"],
+      "additionalProperties": false,
+      "properties": {
+        "base": { "oneOf": [{ "$ref": "#/$defs/sliceObservationsSide" }, { "type": "null" }] },
+        "candidate": { "oneOf": [{ "$ref": "#/$defs/sliceObservationsSide" }, { "type": "null" }] }
+      }
+    },
+    "limitation": {
+      "type": "object",
+      "required": ["source", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": ["aq", "approver"]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "taskBarPassMark": {
+      "type": "object",
+      "required": ["metric", "scorer_id", "scorer", "pass_mark", "category"],
+      "additionalProperties": false,
+      "properties": {
+        "metric": { "type": ["string", "null"] },
+        "scorer_id": { "type": ["string", "null"] },
+        "scorer": { "type": ["string", "null"] },
+        "pass_mark": { "type": ["number", "null"] },
+        "category": { "type": ["string", "null"] },
+        "check": { "type": "string" },
+        "within_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "taskBarCorrectedRate": {
+      "type": "object",
+      "required": [
+        "status",
+        "reason",
+        "estimate",
+        "raw_estimate",
+        "interval_low",
+        "interval_high",
+        "one_sided_low",
+        "one_sided_high",
+        "clamped",
+        "clamp_direction",
+        "corrected_status",
+        "verdict_disagrees",
+        "evidence_only",
+        "assumptions"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["measured", "clamped", "degenerate", "unavailable"]
+        },
+        "reason": { "type": ["string", "null"] },
+        "estimate": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "raw_estimate": { "type": ["number", "null"] },
+        "interval_low": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "interval_high": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "one_sided_low": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "one_sided_high": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "clamped": { "type": "boolean" },
+        "clamp_direction": {
+          "type": ["string", "null"],
+          "enum": ["lower", "upper", null]
+        },
+        "corrected_status": {
+          "type": ["string", "null"],
+          "enum": ["meets", "below", null]
+        },
+        "verdict_disagrees": { "type": "boolean" },
+        "evidence_only": { "type": "boolean", "const": true },
+        "assumptions": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "judge_state": { "type": "string" },
+        "passes_passed_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+        "failures_caught_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+        "human_passed": { "type": "integer", "minimum": 0 },
+        "human_failed": { "type": "integer", "minimum": 0 },
+        "cases": { "type": "integer", "minimum": 0 },
+        "observed_pass_rate": { "type": "number", "minimum": 0, "maximum": 1 },
+        "design_effect": { "type": "number", "minimum": 1 },
+        "delivery_failed": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "taskBarCorrectedRateSummary": {
+      "type": "object",
+      "required": [
+        "evaluated",
+        "measured",
+        "clamped",
+        "degenerate",
+        "unavailable",
+        "disagreements"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "evaluated": { "type": "integer", "minimum": 0 },
+        "measured": { "type": "integer", "minimum": 0 },
+        "clamped": { "type": "integer", "minimum": 0 },
+        "degenerate": { "type": "integer", "minimum": 0 },
+        "unavailable": { "type": "integer", "minimum": 0 },
+        "disagreements": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "taskBarThresholdResult": {
+      "type": "object",
+      "required": [
+        "metric",
+        "scorer_id",
+        "scorer",
+        "category",
+        "pass_mark",
+        "observed",
+        "bound",
+        "cases",
+        "failures",
+        "unresolved",
+        "status",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "metric": { "type": ["string", "null"] },
+        "scorer_id": { "type": ["string", "null"] },
+        "scorer": { "type": ["string", "null"] },
+        "category": { "type": ["string", "null"] },
+        "pass_mark": { "type": ["number", "null"] },
+        "observed": { "type": ["number", "null"] },
+        "bound": { "type": ["number", "null"] },
+        "cases": { "type": ["integer", "null"], "minimum": 0 },
+        "failures": { "type": ["integer", "null"], "minimum": 0 },
+        "unresolved": { "type": ["integer", "null"], "minimum": 0 },
+        "status": { "type": ["string", "null"] },
+        "reason": { "type": ["string", "null"] },
+        "check": { "type": "string" },
+        "within_ms": { "type": "integer", "minimum": 0 },
+        "not_scored": { "type": "integer", "minimum": 0 },
+        "delivery_failed": { "type": "integer", "minimum": 0 },
+        "scored_cases": { "type": "integer", "minimum": 0 },
+        "corrected_rate": { "$ref": "#/$defs/taskBarCorrectedRate" }
+      }
+    },
+    "taskBarAdoptWait": {
+      "type": "object",
+      "required": ["scorer_id", "name", "status", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "scorer_id": { "type": ["string", "null"] },
+        "name": { "type": ["string", "null"] },
+        "status": { "type": ["string", "null"] },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "taskBarResult": {
+      "type": "object",
+      "required": [
+        "experiment_id",
+        "status",
+        "adoptable",
+        "acceptance_reason",
+        "thresholds",
+        "adopt_waits_for"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "experiment_id": { "type": ["string", "null"] },
+        "status": { "type": ["string", "null"] },
+        "adoptable": { "type": ["boolean", "null"] },
+        "acceptance_reason": { "type": ["string", "null"] },
+        "thresholds": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/taskBarThresholdResult" }
+        },
+        "adopt_waits_for": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/taskBarAdoptWait" }
+        },
+        "cost_ceiling_usd": { "type": "string" },
+        "corrected_rate_summary": { "$ref": "#/$defs/taskBarCorrectedRateSummary" }
+      }
+    },
+    "taskBarLiveDelivery": {
+      "type": "object",
+      "required": [
+        "status",
+        "reason",
+        "pass_mark",
+        "within_ms",
+        "observed",
+        "possible_rate",
+        "answers",
+        "successful",
+        "unresolved",
+        "window_days",
+        "window_from",
+        "window_to"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "status": { "type": ["string", "null"] },
+        "reason": { "type": ["string", "null"] },
+        "pass_mark": { "type": ["number", "null"] },
+        "within_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "observed": { "type": ["number", "null"] },
+        "possible_rate": { "type": ["number", "null"] },
+        "answers": { "type": ["integer", "null"], "minimum": 0 },
+        "successful": { "type": ["integer", "null"], "minimum": 0 },
+        "unresolved": { "type": ["integer", "null"], "minimum": 0 },
+        "window_days": { "type": ["integer", "null"], "minimum": 0 },
+        "window_from": { "type": ["string", "null"] },
+        "window_to": { "type": ["string", "null"] }
+      }
+    },
+    "taskBarNewerDecision": {
+      "type": "object",
+      "required": ["id", "decision", "experiment_id", "bar_version", "decided_at"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": ["string", "null"] },
+        "decision": { "type": ["string", "null"] },
+        "experiment_id": { "type": ["string", "null"] },
+        "bar_version": { "type": ["integer", "null"], "minimum": 0 },
+        "decided_at": { "type": ["string", "null"] }
+      }
+    },
+    "taskBarDecision": {
+      "type": "object",
+      "required": [
+        "id",
+        "decision",
+        "bar_version",
+        "experiment_id",
+        "matches_candidate",
+        "matches_bar_version",
+        "decided_by",
+        "decided_at",
+        "evidence_pack_id",
+        "binding_status",
+        "recorded_status",
+        "adopted_below_bar",
+        "latest_for_task"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": ["string", "null"] },
+        "decision": { "type": ["string", "null"] },
+        "bar_version": { "type": ["integer", "null"], "minimum": 0 },
+        "experiment_id": { "type": ["string", "null"] },
+        "matches_candidate": { "type": ["boolean", "null"] },
+        "matches_bar_version": { "type": ["boolean", "null"] },
+        "decided_by": { "type": ["string", "null"] },
+        "decided_at": { "type": ["string", "null"] },
+        "evidence_pack_id": { "type": ["string", "null"] },
+        "binding_status": { "type": ["string", "null"] },
+        "recorded_status": { "type": ["string", "null"] },
+        "adopted_below_bar": { "type": ["boolean", "null"] },
+        "latest_for_task": { "type": ["boolean", "null"] },
+        "newer_decision": { "$ref": "#/$defs/taskBarNewerDecision" }
+      }
+    },
+    "taskBarRecord": {
+      "type": "object",
+      "required": [
+        "task_id",
+        "task_name",
+        "bar_version",
+        "bar_signed_at",
+        "bar_signed_by",
+        "pass_marks",
+        "result",
+        "recorded_decision"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "task_id": { "type": ["string", "null"] },
+        "task_name": { "type": ["string", "null"] },
+        "bar_version": { "type": ["integer", "null"], "minimum": 0 },
+        "bar_signed_at": { "type": ["string", "null"] },
+        "bar_signed_by": { "type": ["string", "null"] },
+        "pass_marks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/taskBarPassMark" }
+        },
+        "result": {
+          "oneOf": [
+            { "$ref": "#/$defs/taskBarResult" },
+            { "type": "null" }
+          ]
+        },
+        "live_delivery": { "$ref": "#/$defs/taskBarLiveDelivery" },
+        "recorded_decision": {
+          "oneOf": [
+            { "$ref": "#/$defs/taskBarDecision" },
+            { "type": "null" }
+          ]
+        }
+      }
+    }
+  }
+}

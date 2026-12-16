@@ -1,0 +1,49 @@
+{
+  "fixtures": [
+    {
+      "file": "bad_kind.json",
+      "expected_error_path": "kind",
+      "description": "Unsupported kind outside missing | wrong | stale | conflicting."
+    },
+    {
+      "file": "missing_observed.json",
+      "expected_error_path": "<root>",
+      "description": "Missing required observed description."
+    },
+    {
+      "file": "empty_observed.json",
+      "expected_error_path": "observed",
+      "description": "Empty observed string violates minLength: 1."
+    },
+    {
+      "file": "missing_acl_scope.json",
+      "expected_error_path": "<root>",
+      "description": "Missing required acl_scope object."
+    },
+    {
+      "file": "bad_acl_visibility.json",
+      "expected_error_path": "acl_scope.visibility",
+      "description": "Unsupported acl_scope.visibility outside shared | team | user | restricted."
+    },
+    {
+      "file": "missing_taint.json",
+      "expected_error_path": "<root>",
+      "description": "Missing required taint object."
+    },
+    {
+      "file": "bad_schema_version.json",
+      "expected_error_path": "schema_version",
+      "description": "Unsupported schema_version value."
+    },
+    {
+      "file": "bad_recorded_at.json",
+      "expected_error_path": "recorded_at",
+      "description": "Non-RFC 3339 recorded_at timestamp."
+    },
+    {
+      "file": "extra_property.json",
+      "expected_error_path": "<root>",
+      "description": "Undeclared top-level property rejected by additionalProperties: false."
+    }
+  ]
+}

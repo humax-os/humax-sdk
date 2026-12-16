@@ -1,0 +1,163 @@
+{
+  "format": "aq.workspace-export",
+  "format_version": 1,
+  "workspace": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "name": "Example Workspace"
+  },
+  "exported_at": "2026-03-15T09:30:13+00:00",
+  "exported_by": "e8333bf4fe06670db67d3016f53ce9459b07417e627db3d7bc6bb6df4d94682a",
+  "humax_os": {
+    "version": "0.1.0",
+    "build": null
+  },
+  "people": "sha256 of the workspace ID, a zero byte and the member ID",
+  "parts": [
+    {
+      "name": "slice_settings",
+      "file": "slice_settings.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 108,
+      "sha256": "2ad89a32480f383b84e179992f056e54a96cd7ca108e398a35f56e4ddc6c430a"
+    },
+    {
+      "name": "agents",
+      "file": "agents.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 320,
+      "sha256": "17409f5714f085af2e05243d5892db267f00f94f578e9a915ff3a25ad313b685"
+    },
+    {
+      "name": "configurations",
+      "file": "configurations.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 558,
+      "sha256": "bbd4c0147195a4db543098527410665d967b1b51c3076b34c9c51cbed2bc2cd2"
+    },
+    {
+      "name": "configuration_labels",
+      "file": "configuration_labels.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 296,
+      "sha256": "696488f6c0d502624bc31b925dc71d6f38dc262f3baba4d01e30a88c4de99a7b"
+    },
+    {
+      "name": "test_sets",
+      "file": "test_sets.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 349,
+      "sha256": "17b40c6c56814c1579d857f2d4e0b0dffa7cc72852135cd4f294bffaf17ca7ea"
+    },
+    {
+      "name": "test_set_rows",
+      "file": "test_set_rows.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 750,
+      "sha256": "20919a8253c5f6d04c33f9ba5582a1fa0909645831173317d477d70d8a4bc0c1"
+    },
+    {
+      "name": "test_set_versions",
+      "file": "test_set_versions.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 1216,
+      "sha256": "a644742ab4e3f424278a0a9fa6eeca99303f62764ff25c164573be5e98938083"
+    },
+    {
+      "name": "checks",
+      "file": "checks.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 380,
+      "sha256": "b754257a8a61406f041e4fcec4ac368dcadb4d5e0959de71b5d88b6c03be7f6e"
+    },
+    {
+      "name": "experiments",
+      "file": "experiments.jsonl",
+      "schema_version": 1,
+      "rows": 2,
+      "bytes": 2211,
+      "sha256": "6b5cffb8a40675f441b4bc9c368fef51c0afb577622409d9039736ec7384938b"
+    },
+    {
+      "name": "upload_prompts",
+      "file": "upload_prompts.jsonl",
+      "schema_version": 1,
+      "rows": 0,
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "experiment_results",
+      "file": "experiment_results.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 703,
+      "sha256": "2cf5bb1ef444c2e2f43cd747b0fd4365dba516545595c2401a935421993fa620"
+    },
+    {
+      "name": "experiment_scores",
+      "file": "experiment_scores.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 342,
+      "sha256": "b797c0a39ad43ab7c713f481bf40c142453335c26ca211f628554e1a1b9d0480"
+    },
+    {
+      "name": "tasks",
+      "file": "tasks.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 947,
+      "sha256": "1b87661f7dfdf304b70010ee85326d58d540b62291b2eeec839d5805c896c8f6"
+    },
+    {
+      "name": "bars",
+      "file": "bars.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 448,
+      "sha256": "c103ceb552fcd56e9a284739eed459897c526ca4907b12e5f496db32203cbf08"
+    },
+    {
+      "name": "evidence_packs",
+      "file": "evidence_packs.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 14792,
+      "sha256": "c732710df7d9fd5c2a8ef7d4e0c1f9dc80c06de209611ac06854a8ea20dadfc7"
+    },
+    {
+      "name": "decisions",
+      "file": "decisions.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 744,
+      "sha256": "e73e3dad71935e8e8345713e2593847b4baff4879bcc8f22b2aee3d4bb2847a9"
+    },
+    {
+      "name": "verdicts",
+      "file": "verdicts.jsonl",
+      "schema_version": 1,
+      "rows": 1,
+      "bytes": 377,
+      "sha256": "6df49c8a71a10eec71beb5061e9c8307702ac2f6500e1680e169dad2a036a071"
+    }
+  ],
+  "left_out": [
+    "Connections, secrets, API keys, sign-in data, the signing settings and the model provider settings.",
+    "Route and credential settings at the paths where Humax OS writes them: agent and run routes, judge and simulation providers, check connections and regions, knowledge base and replay provider receipts.",
+    "The advice text of a failed answer's receipt, and the names of stored secrets inside the error text of an answer or of a run that could not start.",
+    "Recorded requests (traces) and their spans, and everything made only from them.",
+    "Fine-tuned weights.",
+    "Review queues, labels, failure types and their assignments, judge checks, monitoring, insights and the audit log.",
+    "Evidence packs that a person erasure superseded, and the envelope of a pack that waits for legal review.",
+    "Kept as signed: an evidence envelope holds the signing key ID, the time-stamp service URL, the agent's route and the reviewers' and approver's emails. The pack download route gives the same bytes."
+  ]
+}

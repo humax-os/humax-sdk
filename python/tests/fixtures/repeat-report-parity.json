@@ -1,0 +1,1559 @@
+{
+ "_comment": "Shared by the Python SDK (test_repeat_report_parity.py) and the TypeScript SDK (report-repeat.test.ts). Both must print these lines for each comparison.",
+ "cases": [
+  {
+   "name": "more than ten in a list, private fields dropped",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 0,
+     "regressed": 12,
+     "now_flaky": 10,
+     "still_failing": 11,
+     "private": "PRIVATE_COUNT"
+    },
+    "repeat_changes": {
+     "fixed": [],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001",
+       "input": "PRIVATE_INPUT",
+       "output": "PRIVATE_OUTPUT",
+       "answer_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "note": "PRIVATE_NOTE"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001",
+       "input": "PRIVATE_INPUT",
+       "output": "PRIVATE_OUTPUT",
+       "answer_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "note": "PRIVATE_NOTE"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001",
+       "input": "PRIVATE_INPUT",
+       "output": "PRIVATE_OUTPUT",
+       "answer_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "note": "PRIVATE_NOTE"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001",
+       "input": "PRIVATE_INPUT",
+       "output": "PRIVATE_OUTPUT",
+       "answer_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "note": "PRIVATE_NOTE"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000005",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001",
+       "input": "PRIVATE_INPUT",
+       "output": "PRIVATE_OUTPUT",
+       "answer_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "note": "PRIVATE_NOTE"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000006",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001",
+       "input": "PRIVATE_INPUT",
+       "output": "PRIVATE_OUTPUT",
+       "answer_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "note": "PRIVATE_NOTE"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000007",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001",
+       "input": "PRIVATE_INPUT",
+       "output": "PRIVATE_OUTPUT",
+       "answer_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "note": "PRIVATE_NOTE"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000008",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001",
+       "input": "PRIVATE_INPUT",
+       "output": "PRIVATE_OUTPUT",
+       "answer_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "note": "PRIVATE_NOTE"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000009",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001",
+       "input": "PRIVATE_INPUT",
+       "output": "PRIVATE_OUTPUT",
+       "answer_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "note": "PRIVATE_NOTE"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000010",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001",
+       "input": "PRIVATE_INPUT",
+       "output": "PRIVATE_OUTPUT",
+       "answer_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "note": "PRIVATE_NOTE"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000011",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001",
+       "input": "PRIVATE_INPUT",
+       "output": "PRIVATE_OUTPUT",
+       "answer_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "note": "PRIVATE_NOTE"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000012",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001",
+       "input": "PRIVATE_INPUT",
+       "output": "PRIVATE_OUTPUT",
+       "answer_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       "note": "PRIVATE_NOTE"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000020",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000021",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000022",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000023",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000024",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000025",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000026",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000027",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000028",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000029",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "still_failing": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000040",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000041",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000042",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000043",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000044",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000045",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000046",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000047",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000048",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000049",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000050",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "private": "PRIVATE_CATEGORY"
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 0.",
+    "Regressed: 12.",
+    "  Question a0000000-0000-0000-0000-000000000001 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000002 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000003 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000004 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000005 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000006 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000007 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000008 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000009 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000010 · check c0000000-0000-0000-0000-000000000001.",
+    "  First 10 shown; open the comparison for the full list.",
+    "Now flaky, read these: 10.",
+    "  Question a0000000-0000-0000-0000-000000000020 · check c0000000-0000-0000-0000-000000000002.",
+    "  Question a0000000-0000-0000-0000-000000000021 · check c0000000-0000-0000-0000-000000000002.",
+    "  Question a0000000-0000-0000-0000-000000000022 · check c0000000-0000-0000-0000-000000000002.",
+    "  Question a0000000-0000-0000-0000-000000000023 · check c0000000-0000-0000-0000-000000000002.",
+    "  Question a0000000-0000-0000-0000-000000000024 · check c0000000-0000-0000-0000-000000000002.",
+    "  Question a0000000-0000-0000-0000-000000000025 · check c0000000-0000-0000-0000-000000000002.",
+    "  Question a0000000-0000-0000-0000-000000000026 · check c0000000-0000-0000-0000-000000000002.",
+    "  Question a0000000-0000-0000-0000-000000000027 · check c0000000-0000-0000-0000-000000000002.",
+    "  Question a0000000-0000-0000-0000-000000000028 · check c0000000-0000-0000-0000-000000000002.",
+    "  Question a0000000-0000-0000-0000-000000000029 · check c0000000-0000-0000-0000-000000000002.",
+    "Still failing: 11.",
+    "  Question a0000000-0000-0000-0000-000000000040 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000041 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000042 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000043 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000044 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000045 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000046 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000047 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000048 · check c0000000-0000-0000-0000-000000000001.",
+    "  Question a0000000-0000-0000-0000-000000000049 · check c0000000-0000-0000-0000-000000000001.",
+    "  First 10 shown; open the comparison for the full list.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "small lists",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "  Question a0000000-0000-0000-0000-000000000001 · check c0000000-0000-0000-0000-000000000001.",
+    "Regressed: 2.",
+    "  Question a0000000-0000-0000-0000-000000000002 · check c0000000-0000-0000-0000-000000000002.",
+    "  Question a0000000-0000-0000-0000-000000000003 · check c0000000-0000-0000-0000-000000000002.",
+    "Now flaky, read these: 1.",
+    "  Question a0000000-0000-0000-0000-000000000004 · check c0000000-0000-0000-0000-000000000001.",
+    "Still failing: 0.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "all zero with empty lists",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 0,
+     "regressed": 0,
+     "now_flaky": 0,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [],
+     "regressed": [],
+     "now_flaky": [],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 0.",
+    "Regressed: 0.",
+    "Now flaky, read these: 0.",
+    "Still failing: 0.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "ID forms are shown in canonical form",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "{A0000000-0000-0000-0000-0000000000AA}",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "urn:uuid:a0000000-0000-0000-0000-0000000000bb",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a00000000000000000000000000000cc",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "C0000000-0000-0000-0000-000000000003"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "  Question a0000000-0000-0000-0000-0000000000aa · check c0000000-0000-0000-0000-000000000001.",
+    "Regressed: 2.",
+    "  Question a0000000-0000-0000-0000-0000000000bb · check c0000000-0000-0000-0000-000000000002.",
+    "  Question a0000000-0000-0000-0000-0000000000cc · check c0000000-0000-0000-0000-000000000002.",
+    "Now flaky, read these: 1.",
+    "  Question a0000000-0000-0000-0000-000000000004 · check c0000000-0000-0000-0000-000000000003.",
+    "Still failing: 0.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "legacy comparison without counts",
+   "comparison": {},
+   "lines": [
+    "Repeat change lists unavailable for this report."
+   ]
+  },
+  {
+   "name": "counts without lists",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "count does not match its list",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 3,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 3.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "duplicate question and check",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 2,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 2.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "duplicate after canonical form",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 2,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      },
+      {
+       "row_id": "A0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 2.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "missing list",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "missing count",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Repeat change lists unavailable for this report."
+   ]
+  },
+  {
+   "name": "boolean count",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": true,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Repeat change lists unavailable for this report."
+   ]
+  },
+  {
+   "name": "negative count",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": -1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Repeat change lists unavailable for this report."
+   ]
+  },
+  {
+   "name": "fractional count",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1.5,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Repeat change lists unavailable for this report."
+   ]
+  },
+  {
+   "name": "text count",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": "1",
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Repeat change lists unavailable for this report."
+   ]
+  },
+  {
+   "name": "null count",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": null,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Repeat change lists unavailable for this report."
+   ]
+  },
+  {
+   "name": "counts are a list",
+   "comparison": {
+    "repeat_counts": [
+     1,
+     2,
+     1,
+     0
+    ],
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Repeat change lists unavailable for this report."
+   ]
+  },
+  {
+   "name": "lists are text",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": "PRIVATE_LIST_PAYLOAD"
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "lists are a list",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": [
+     [],
+     [],
+     [],
+     []
+    ]
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "one list is text",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": "PRIVATE_LIST",
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "item is text",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      "PRIVATE_REF"
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "item is null",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      null
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "item is a list",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      [
+       "a0000000-0000-0000-0000-000000000001",
+       "c0000000-0000-0000-0000-000000000001"
+      ]
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "question ID is private text",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "PRIVATE_QUESTION",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "question ID is a number",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": 1,
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "question ID is null",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": null,
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "question ID with 0x",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "question ID with a leading space",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "question ID with a sign",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "question ID with an underscore",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "question ID with non-ASCII digits",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣٣",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "question ID too short",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "check ID missing",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  },
+  {
+   "name": "check ID is private text",
+   "comparison": {
+    "repeat_counts": {
+     "fixed": 1,
+     "regressed": 2,
+     "now_flaky": 1,
+     "still_failing": 0
+    },
+    "repeat_changes": {
+     "fixed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000001",
+       "scorer_id": "PRIVATE_SCORER"
+      }
+     ],
+     "regressed": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000002",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      },
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000003",
+       "scorer_id": "c0000000-0000-0000-0000-000000000002"
+      }
+     ],
+     "now_flaky": [
+      {
+       "row_id": "a0000000-0000-0000-0000-000000000004",
+       "scorer_id": "c0000000-0000-0000-0000-000000000001"
+      }
+     ],
+     "still_failing": []
+    }
+   },
+   "lines": [
+    "Question/check changes (display only; lists can overlap):",
+    "Fixed: 1.",
+    "Regressed: 2.",
+    "Now flaky, read these: 1.",
+    "Still failing: 0.",
+    "Question details unavailable.",
+    "One attempt cannot show flakiness. The check gate still uses the paired verdict."
+   ]
+  }
+ ]
+}

@@ -1,0 +1,19 @@
+{
+  "schema_version": "knowledge-flag/v1",
+  "flag_id": "99999999-1111-4111-8111-111111111111",
+  "recorded_at": "2026-11-23T12:00:00Z",
+  "kind": "outdated",
+  "item_ref": "concepts/revenue-metrics.md",
+  "observed": "Column name changed in warehouse.",
+  "suggested_fix": null,
+  "agent_id": "finance-analyst-agent",
+  "session_id": "sess-bad-001",
+  "trace_id": null,
+  "taint": {
+    "tainted": false,
+    "sources": []
+  },
+  "acl_scope": {
+    "visibility": "shared"
+  }
+}

@@ -1,0 +1,142 @@
+name: Release
+
+# Manual-only release workflow for PyPI packages using Trusted Publishing (OIDC).
+# No PyPI tokens or passwords are stored or passed.
+#
+# Initial PyPI bootstrap (two-step, required because PyPI allows only one
+# pending trusted publisher at a time per (owner, repo, workflow, environment)):
+#   1. On https://pypi.org/manage/account/publishing/ add a pending publisher for
+#      "humax-sdk" (Owner: humax-os, Repository: humax-sdk, Workflow: release.yml,
+#      Environment: release), then run this workflow with package = humax-sdk.
+#   2. Once "humax-sdk" is published (reifying the publisher), add a pending
+#      publisher for "humax-overrides" with the same four fields, then run this
+#      workflow with package = humax-overrides.
+#   3. On later releases, both projects share that trusted publisher, so
+#      package = all works in a single run (or pick one package to publish alone).
+#
+# @humax-os/sdk is intentionally excluded here for the initial release: npm
+# Trusted Publishing requires the package to exist on npmjs.com first, so the
+# first version must be published manually before adding a trusted publisher.
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package(s) to build and publish to PyPI
+        required: true
+        type: choice
+        default: humax-sdk
+        options:
+          - humax-sdk
+          - humax-overrides
+          - all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build-python-sdk:
+    name: Build humax-sdk distributions
+    if: ${{ inputs.package == 'all' || inputs.package == 'humax-sdk' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install build and check tools
+        run: python -m pip install --upgrade pip build twine
+      - name: Build sdist and wheel
+        working-directory: python
+        run: python -m build --outdir dist
+      - name: Check distribution metadata
+        working-directory: python
+        run: twine check --strict dist/*
+      - name: Upload humax-sdk distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: humax-sdk-dist
+          path: python/dist/
+          if-no-files-found: error
+
+  build-overrides:
+    name: Build humax-overrides distributions
+    if: ${{ inputs.package == 'all' || inputs.package == 'humax-overrides' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install build and check tools
+        run: python -m pip install --upgrade pip build twine
+      - name: Build sdist and wheel
+        working-directory: overrides
+        run: python -m build --outdir dist
+      - name: Check distribution metadata
+        working-directory: overrides
+        run: twine check --strict dist/*
+      - name: Upload humax-overrides distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: humax-overrides-dist
+          path: overrides/dist/
+          if-no-files-found: error
+
+  publish-python-sdk:
+    name: Publish humax-sdk to PyPI
+    needs: build-python-sdk
+    if: ${{ success() && (inputs.package == 'all' || inputs.package == 'humax-sdk') }}
+    runs-on: ubuntu-latest
+    environment:
+      name: release
+      url: https://pypi.org/p/humax-sdk
+    permissions:
+      id-token: write
+    steps:
+      - name: Download humax-sdk distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: humax-sdk-dist
+          path: dist/
+      - name: Publish humax-sdk via PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+
+  publish-overrides:
+    name: Publish humax-overrides to PyPI
+    needs: build-overrides
+    if: ${{ success() && (inputs.package == 'all' || inputs.package == 'humax-overrides') }}
+    runs-on: ubuntu-latest
+    environment:
+      name: release
+      url: https://pypi.org/p/humax-overrides
+    permissions:
+      id-token: write
+    steps:
+      - name: Download humax-overrides distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: humax-overrides-dist
+          path: dist/
+      - name: Publish humax-overrides via PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/

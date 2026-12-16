@@ -1,0 +1,31 @@
+{
+  "format": "aq.signed-evidence/1",
+  "pack": {
+    "agent": {
+      "name": "Weather agent"
+    },
+    "decision": {
+      "outcome": "release"
+    },
+    "id": "fixture-1",
+    "note": "A fixed pack for the SDK tests.",
+    "schema": "aq.evidence-pack/1"
+  },
+  "pack_sha256": "3d51cf8a49d923e03c3fab7f5a5523d78ff5dd511046c4306c28c4ac6d43f269",
+  "signature": {
+    "algorithm": "ECDSA_SHA_256",
+    "key_id": "arn:aws:kms:eu-central-1:123456789012:key/fixture",
+    "public_key": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+SbAw0Kx+s4B9b6PvmXM0fAUcy3H\nZIjdfnAWAKiaY0tOVzuOeyEPj6I6I9NdT2H2TYC0LUcgw+MPLrb+jF3ENw==\n-----END PUBLIC KEY-----\n",
+    "public_key_sha256": "9c9e0a9c212973f63a43fca31d3045f910f3003d8101fe4df4c5071a6efd7fa4",
+    "signed_at": "2026-10-13T09:30:13+00:00",
+    "value": "MEUCIQC/5jMsjAZ7UvVsDGb1j9Ghfcu8bSFkDNS7yGfALlSpkgIgUBZOdntNxxmHR48NW+0lrCHWl5TgC0JgVKxz+41re4Y="
+  },
+  "timestamp": {
+    "gen_time": "2026-10-13T09:30:15+00:00",
+    "imprint_sha256": "545e24e21b390b1f96d4ff8febe381de5a26a2c623c9feb483457e1799acb711",
+    "policy": "1.3.6.1.4.1.99999.1",
+    "serial": "1001",
+    "token": "MIIDBQYJKoZIhvcNAQcCoIIC9jCCAvICAQMxDzANBglghkgBZQMEAgEFADBzBgsqhkiG9w0BCRABBKBkBGIwYAIBAQYJKwYBBAGGjR8BMDEwDQYJYIZIAWUDBAIBBQAEIFReJOIbOQsfltT/j+vjgd5aJqLGI8n+tINFfheZrLcRAgID6RgPMjAyNjEwMTMwOTMwMTVaAggbQK5Eq9EcBqCCAXgwggF0MIIBGqADAgECAhQ8raeB92QE/0u2PZ5d9/imdnnRwTAKBggqhkjOPQQDAjAYMRYwFAYDVQQDDA1UZXN0IFRTQSBSb290MB4XDTI2MDEwMTAwMDAwMFoXDTM2MDEwMTAwMDAwMFowEzERMA8GA1UEAwwIVGVzdCBUU0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATSY4V1NkjAobGG1+08FOZhJJjniRilxmmKsoBPYI5kKiOgkLTYS5zX4cbvVkNSKJnko+C3y9ShsbuWNI8K0njwo0cwRTAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBQi5oTjWvvSnzyG/L7JsvRl4ilgSzAWBgNVHSUBAf8EDDAKBggrBgEFBQcDCDAKBggqhkjOPQQDAgNIADBFAiAaVdESAVjMDyiMPXSVqBZ72ol6/I0MPnvuiscsb1Ey2wIhAOL91m1X6pHK58R+2XOcwSRTtoCklrX9XXPSorVcB+9vMYHqMIHnAgEBMDAwGDEWMBQGA1UEAwwNVGVzdCBUU0EgUm9vdAIUPK2ngfdkBP9Ltj2eXff4pnZ50cEwDQYJYIZIAWUDBAIBBQCgTTAaBgkqhkiG9w0BCQMxDQYLKoZIhvcNAQkQAQQwLwYJKoZIhvcNAQkEMSIEIDT8YmMV4RHWQtEJ0Ld0rpABlb59M2Bgj9GWCVvzbhFeMAoGCCqGSM49BAMCBEYwRAIgTAililSpCRgx49YxC6RH/9En5rgpHBk9xdHTNbarNpQCIBOiLekUuLaSKu8gvtUuluCxeye3gKeGk6JpNT3mHqqb",
+    "tsa_url": "https://tsa.example.com"
+  }
+}

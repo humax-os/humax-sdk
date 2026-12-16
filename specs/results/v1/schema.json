@@ -1,0 +1,287 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://humax-os.github.io/humax-sdk/specs/results/v1/schema.json",
+  "title": "Humax OS Inbound Evaluation Results (v1)",
+  "description": "Per-case evaluation results with immutable run identity for Bring Your Own Evals ingestion (humax.results/1).",
+  "type": "object",
+  "required": ["schema", "run", "cases"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "type": "string",
+      "enum": ["humax.results/1", "aq.results/1"]
+    },
+    "run": {
+      "$ref": "#/$defs/runIdentity"
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/caseResult"
+      }
+    }
+  },
+  "$defs": {
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "nullableSha256Hex": {
+      "oneOf": [
+        { "$ref": "#/$defs/sha256Hex" },
+        { "type": "null" }
+      ]
+    },
+    "splitName": {
+      "type": "string",
+      "oneOf": [
+        {
+          "enum": [
+            "train",
+            "selection",
+            "validation",
+            "development",
+            "held_out",
+            "locked_test",
+            "confirm"
+          ]
+        },
+        {
+          "pattern": "^confirm-[0-9]+$"
+        }
+      ]
+    },
+    "evidenceClass": {
+      "type": "string",
+      "enum": [
+        "development",
+        "formal",
+        "live",
+        "historical",
+        "synthetic",
+        "fixture",
+        "unattested"
+      ]
+    },
+    "runIdentity": {
+      "type": "object",
+      "required": ["agent_key", "split", "evidence_class"],
+      "additionalProperties": false,
+      "properties": {
+        "agent_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "split": {
+          "$ref": "#/$defs/splitName"
+        },
+        "evidence_class": {
+          "$ref": "#/$defs/evidenceClass"
+        },
+        "k": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1
+        },
+        "role": {
+          "type": ["string", "null"],
+          "enum": ["baseline", "candidate", null]
+        },
+        "configuration_id": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "campaign_id": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "candidate_id": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "model_id": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "instruction_sha256": {
+          "$ref": "#/$defs/nullableSha256Hex"
+        },
+        "corpus_manifest_sha256": {
+          "$ref": "#/$defs/nullableSha256Hex"
+        },
+        "grader_set_sha256": {
+          "$ref": "#/$defs/nullableSha256Hex"
+        }
+      }
+    },
+    "runtimeIdentity": {
+      "type": "object",
+      "properties": {
+        "instruction_sha256": { "type": "string", "minLength": 1 },
+        "image_digest": { "type": "string", "minLength": 1 },
+        "config_hash": { "type": "string", "minLength": 1 },
+        "candidate_id": { "type": "string", "minLength": 1 },
+        "model_id": { "type": "string", "minLength": 1 },
+        "lane": { "type": "string", "minLength": 1 },
+        "django_bedrockAgentId": { "type": "string", "minLength": 1 },
+        "bedrockAgentId": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": {
+        "type": ["string", "number", "boolean", "null"]
+      }
+    },
+    "caseResult": {
+      "type": "object",
+      "required": ["case_id", "passed", "score"],
+      "additionalProperties": false,
+      "properties": {
+        "case_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "score": {
+          "type": ["number", "null"],
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "evaluable": {
+          "type": "boolean",
+          "default": true
+        },
+        "execution_status": {
+          "type": ["string", "null"],
+          "enum": ["completed", "failed", "cancelled", "uncertain", "incomplete", null]
+        },
+        "decision": {
+          "type": ["string", "null"],
+          "enum": ["pass", "fail", "blocked", null]
+        },
+        "reason_code": {
+          "type": ["string", "null"]
+        },
+        "diagnosis": {
+          "type": ["string", "null"]
+        },
+        "error": {
+          "type": ["string", "null"]
+        },
+        "split": {
+          "oneOf": [
+            { "$ref": "#/$defs/splitName" },
+            { "type": "null" }
+          ]
+        },
+        "capability": {
+          "type": ["string", "null"]
+        },
+        "trace_ref": {
+          "type": ["string", "null"]
+        },
+        "cost_usd": {
+          "type": ["number", "null"],
+          "minimum": 0.0
+        },
+        "latency_ms": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "runtime": {
+          "$ref": "#/$defs/runtimeIdentity"
+        },
+        "run_id": {
+          "type": ["string", "null"]
+        },
+        "created_at": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        }
+      },
+      "allOf": [
+        {
+          "description": "A non-evaluable case attempt must have passed=false and cannot have decision pass or fail.",
+          "if": {
+            "required": ["evaluable"],
+            "properties": { "evaluable": { "const": false } }
+          },
+          "then": {
+            "properties": {
+              "passed": { "const": false },
+              "decision": { "enum": ["blocked", null] }
+            }
+          }
+        },
+        {
+          "description": "decision=pass requires passed=true and evaluable!=false.",
+          "if": {
+            "required": ["decision"],
+            "properties": { "decision": { "const": "pass" } }
+          },
+          "then": {
+            "properties": {
+              "passed": { "const": true },
+              "evaluable": { "const": true }
+            }
+          }
+        },
+        {
+          "description": "decision=fail requires passed=false and evaluable!=false.",
+          "if": {
+            "required": ["decision"],
+            "properties": { "decision": { "const": "fail" } }
+          },
+          "then": {
+            "properties": {
+              "passed": { "const": false },
+              "evaluable": { "const": true }
+            }
+          }
+        },
+        {
+          "description": "Non-completed execution_status (failed, cancelled, uncertain, incomplete) requires evaluable=false.",
+          "if": {
+            "required": ["execution_status"],
+            "properties": {
+              "execution_status": {
+                "enum": ["failed", "cancelled", "uncertain", "incomplete"]
+              }
+            }
+          },
+          "then": {
+            "required": ["evaluable"],
+            "properties": {
+              "evaluable": { "const": false },
+              "passed": { "const": false }
+            }
+          }
+        },
+        {
+          "description": "A non-empty execution error cannot pass or fabricate a numeric score; it must be marked non-evaluable and blocked.",
+          "if": {
+            "required": ["error"],
+            "properties": {
+              "error": { "type": "string", "minLength": 1 }
+            }
+          },
+          "then": {
+            "required": ["evaluable"],
+            "properties": {
+              "evaluable": { "const": false },
+              "passed": { "const": false },
+              "score": { "type": "null" },
+              "decision": { "enum": ["blocked", null] }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

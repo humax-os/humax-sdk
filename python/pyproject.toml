@@ -1,0 +1,52 @@
+[project]
+name = "humax-sdk"
+version = "0.1.0"
+description = "Send traces to Humax OS and run evaluations from your code and your CI."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+keywords = ["agents", "evaluation", "opentelemetry", "tracing", "llm", "humax"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Operating System :: OS Independent",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = [
+  "httpx>=0.27,<1",
+  "opentelemetry-sdk>=1.27,<2",
+  "opentelemetry-exporter-otlp-proto-http>=1.27,<2",
+]
+
+[project.optional-dependencies]
+langgraph = ["openinference-instrumentation-langchain>=0.1.29", "langchain-core>=0.3"]
+openai-agents = ["openinference-instrumentation-openai-agents>=1.0", "openai-agents>=0.11"]
+evidence = ["cryptography>=42"]
+test = ["pytest>=8", "cryptography>=42", "jsonschema>=4.20"]
+
+[project.scripts]
+humax = "humax_sdk.cli:main"
+# The earlier command name. Warns on stderr, then runs the same CLI.
+aq = "humax_sdk.cli:aq_main"
+
+[project.urls]
+Homepage = "https://github.com/humax-os/humax-sdk"
+Repository = "https://github.com/humax-os/humax-sdk"
+Issues = "https://github.com/humax-os/humax-sdk/issues"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+# humax_sdk is the SDK. aq_sdk is the earlier import name and only loads humax_sdk.
+packages = ["humax_sdk", "aq_sdk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

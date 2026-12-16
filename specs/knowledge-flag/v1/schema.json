@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://humax-os.github.io/humax-sdk/specs/knowledge-flag/v1/schema.json",
+  "title": "Knowledge Gap Flag (v1)",
+  "description": "Neutral, write-only record emitted by an agent turn via report_knowledge_gap to flag missing, wrong, stale, or conflicting curated knowledge with turn taint and ACL scope.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "flag_id",
+    "recorded_at",
+    "kind",
+    "observed",
+    "agent_id",
+    "session_id",
+    "taint",
+    "acl_scope"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "knowledge-flag/v1",
+      "description": "Fixed wire identifier for this contract version."
+    },
+    "flag_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Opaque unique identifier for this flag record (for example, a UUID)."
+    },
+    "recorded_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}[Tt]\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?([Zz]|[+-]\\d{2}:\\d{2})$",
+      "description": "RFC 3339 timestamp when the flag was recorded."
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["missing", "wrong", "stale", "conflicting"],
+      "description": "Category of curated knowledge gap observed during the turn."
+    },
+    "item_ref": {
+      "type": ["string", "null"],
+      "maxLength": 500,
+      "description": "Optional identifier of the affected knowledge page, skill, or source reference."
+    },
+    "observed": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "description": "Non-empty description of the gap, error, staleness, or conflict observed."
+    },
+    "suggested_fix": {
+      "type": ["string", "null"],
+      "maxLength": 4000,
+      "description": "Optional suggested fix or pointer to an authoritative source."
+    },
+    "agent_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Stable identifier of the agent that raised the flag."
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Identifier of the runtime session in which the flag was raised."
+    },
+    "trace_id": {
+      "type": ["string", "null"],
+      "maxLength": 256,
+      "description": "Optional pointer to the trace covering the originating turn."
+    },
+    "taint": {
+      "$ref": "#/$defs/taint"
+    },
+    "acl_scope": {
+      "$ref": "#/$defs/aclScope"
+    }
+  },
+  "$defs": {
+    "taint": {
+      "type": "object",
+      "required": ["tainted", "sources"],
+      "additionalProperties": false,
+      "description": "Turn taint metadata recording whether untrusted inputs influenced the turn.",
+      "properties": {
+        "tainted": {
+          "type": "boolean",
+          "description": "True if the turn observed untrusted or external tool inputs."
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "description": "Identifiers of taint sources observed prior to raising the flag."
+        }
+      }
+    },
+    "aclScope": {
+      "type": "object",
+      "required": ["visibility"],
+      "additionalProperties": false,
+      "description": "Access-control scope of the originating turn so restricted user data cannot be laundered into wider knowledge.",
+      "properties": {
+        "visibility": {
+          "type": "string",
+          "enum": ["shared", "team", "user", "restricted"],
+          "description": "Narrowest read audience applicable to the turn."
+        },
+        "principal_id": {
+          "type": ["string", "null"],
+          "maxLength": 256,
+          "description": "Optional caller or runtime principal identifier."
+        },
+        "on_behalf_of": {
+          "type": ["string", "null"],
+          "maxLength": 256,
+          "description": "Optional end-user identity when acting on behalf of a specific user."
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "description": "Optional list of group, tenant, or resource ACL scopes active in the turn."
+        }
+      }
+    }
+  }
+}
