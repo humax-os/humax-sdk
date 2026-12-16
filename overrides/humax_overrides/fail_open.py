@@ -426,10 +426,18 @@ class _FailOpenCore:
         return event
 
 
+class _FallbackSyncStream:
+    pass
+
+
+class _FallbackAsyncStream:
+    pass
+
+
 _SyncTransportBase = httpx.BaseTransport if httpx is not None else object
 _AsyncTransportBase = httpx.AsyncBaseTransport if httpx is not None else object
-_SyncStreamBase = httpx.SyncByteStream if httpx is not None else object
-_AsyncStreamBase = httpx.AsyncByteStream if httpx is not None else object
+_SyncStreamBase = httpx.SyncByteStream if httpx is not None else _FallbackSyncStream
+_AsyncStreamBase = httpx.AsyncByteStream if httpx is not None else _FallbackAsyncStream
 
 
 class _PrefixedStream(_SyncStreamBase, _AsyncStreamBase):
