@@ -94,7 +94,7 @@ def normalize_proxy_origin(url: str) -> tuple[str, str, int | None]:
 
 def _resolve_urls(request_url: str, *, proxy_base_url: str | None, direct_base_url: str | None) -> tuple[str | None, str]:
     """Return ``(proxy_url, direct_url)`` for ``request_url`` preserving path and query."""
-    if not proxy_base_url:
+    if not proxy_base_url or not (direct_base_url and direct_base_url.strip()):
         return None, request_url
     req, origin = urlsplit(request_url), normalize_proxy_origin(request_url)
     p_parsed = urlsplit(proxy_base_url.strip())
@@ -103,13 +103,11 @@ def _resolve_urls(request_url: str, *, proxy_base_url: str | None, direct_base_u
         return origin == orig and (not bp or req.path == bp or req.path.startswith(f"{bp}/"))
     def _swap(fp: str, dst: Any) -> str:
         return urlunsplit((dst.scheme, dst.netloc, f"{dst.path.rstrip('/')}{req.path[len(fp):]}" or "/", req.query, req.fragment))
-    if direct_base_url:
-        d_parsed = urlsplit(direct_base_url.strip())
-        d_orig, d_path = normalize_proxy_origin(direct_base_url), d_parsed.path.rstrip("/")
-        if _matches(d_orig, d_path):
-            return _swap(d_path, p_parsed), request_url
-        return (request_url, _swap(p_path, d_parsed)) if _matches(p_orig, p_path) else (None, request_url)
-    return (request_url, request_url) if _matches(p_orig, p_path) else (_swap("", p_parsed), request_url)
+    d_parsed = urlsplit(direct_base_url.strip())
+    d_orig, d_path = normalize_proxy_origin(direct_base_url), d_parsed.path.rstrip("/")
+    if _matches(d_orig, d_path):
+        return _swap(d_path, p_parsed), request_url
+    return (request_url, _swap(p_path, d_parsed)) if _matches(p_orig, p_path) else (None, request_url)
 
 
 def _header_value(headers: Any, name: str) -> str | None:
@@ -305,6 +303,31 @@ class _ProxyFallback(Exception):
         self.reason = reason
 
 
+def _resolve_proxy_config(proxy_base_url: str | None, env: Mapping[str, str] | None) -> tuple[str | None, bool]:
+    src = os.environ if env is None else env
+    local_off = (raw_r := src.get(ENV_ROUTING)) is not None and raw_r.strip().lower() in _FALSY
+    resolved = (src.get(ENV_PROXY_URL, "") if proxy_base_url is None else proxy_base_url).strip() or None
+    return resolved, local_off
+
+
+def _snapshot_proxy_config(proxy_base_url: str | None, env: Mapping[str, str] | None) -> tuple[str | None, bool, dict[str, str]]:
+    resolved, local_off = _resolve_proxy_config(proxy_base_url, env)
+    return resolved, local_off, ({ENV_ROUTING: "off"} if local_off else {})
+
+
+def _require_direct_base_url(direct_base_url: str | None, *, include_client: bool = False) -> str:
+    subject = "direct_base_url or client.base_url" if include_client else "direct_base_url"
+    if direct_base_url is not None and not isinstance(direct_base_url, str):
+        raise ValueError(f"{subject} must be an absolute HTTP(S) URL string.")
+    cleaned = direct_base_url.strip() if direct_base_url else ""
+    if not cleaned:
+        raise ValueError(f"{subject} is required when a proxy is set, so requests to unrelated hosts are not sent to the proxy.")
+    scheme, _, _ = normalize_proxy_origin(cleaned)
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Expected an absolute HTTP(S) URL, got {cleaned!r}.")
+    return cleaned
+
+
 class _FailOpenCore:
     """Shared routing state, breaker coordination, URL/header logic, and OTel emission."""
 
@@ -320,9 +343,7 @@ class _FailOpenCore:
             raise ValueError("connect_timeout_s must be > 0.")
         if header_timeout_s is not None and (isinstance(header_timeout_s, bool) or header_timeout_s <= 0):
             raise ValueError("header_timeout_s must be > 0 when provided.")
-        src = os.environ if env is None else env
-        self.local_off = (raw_r := src.get(ENV_ROUTING)) is not None and raw_r.strip().lower() in _FALSY
-        self.proxy_base_url = (src.get(ENV_PROXY_URL, "") if proxy_base_url is None else proxy_base_url).strip() or None
+        self.proxy_base_url, self.local_off = _resolve_proxy_config(proxy_base_url, env)
         self.direct_base_url = direct_base_url.strip() if isinstance(direct_base_url, str) and direct_base_url.strip() else None
         self.connect_timeout_s, self.header_timeout_s = float(connect_timeout_s), (float(header_timeout_s) if header_timeout_s is not None else None)
         self.proxy_headers, self.on_route, self.span, self.last_route = (dict(proxy_headers) if proxy_headers else {}), on_route, span, None
@@ -564,7 +585,11 @@ class _BaseFailOpenTransport:
     def __init__(self, *, proxy_transport: Any = None, direct_transport: Any = None, transport: Any = None, **core_kwargs: Any) -> None:
         if httpx is None:
             raise ImportError(f"httpx is required to use {type(self).__name__}.")
-        self.core = _FailOpenCore(**core_kwargs)
+        resolved_proxy, local_off, snap_env = _snapshot_proxy_config(core_kwargs.get("proxy_base_url"), core_kwargs.get("env"))
+        snapped = {**core_kwargs, "proxy_base_url": resolved_proxy, "env": snap_env}
+        if resolved_proxy is not None and not local_off:
+            snapped["direct_base_url"] = _require_direct_base_url(core_kwargs.get("direct_base_url"))
+        self.core = _FailOpenCore(**snapped)
         cls = httpx.AsyncHTTPTransport if isinstance(self, AsyncFailOpenTransport) else httpx.HTTPTransport
         self.proxy_transport, self.direct_transport = proxy_transport or transport or cls(), direct_transport or transport or cls()
         self._close_proxy, self._close_direct = True, True
@@ -677,9 +702,8 @@ async def acall_with_fail_open(call: Callable[[str], Awaitable[_T]], *, direct_b
 
 
 def _resolve_client_proxy_transport(client: Any, proxy_base_url: str | None, cls: type[Any], env: Mapping[str, str] | None) -> Any:
-    src = os.environ if env is None else env
-    raw_url = (src.get(ENV_PROXY_URL, "") if proxy_base_url is None else proxy_base_url).strip()
-    if not raw_url:
+    raw_url, local_off = _resolve_proxy_config(proxy_base_url, env)
+    if not raw_url or local_off:
         return None
     try:
         transport = client._transport_for_url(httpx.URL(raw_url))
@@ -695,7 +719,11 @@ def wrap_fail_open(target: Any, proxy_base_url: str | None = None, direct_base_u
     if httpx is not None and isinstance(target, (httpx.Client, httpx.AsyncClient)):
         cls = AsyncFailOpenTransport if isinstance(target, httpx.AsyncClient) else FailOpenTransport
         base = direct_base_url if direct_base_url is not None else (str(target.base_url) or None)
-        resolved_proxy_tr = proxy_transport or _resolve_client_proxy_transport(target, proxy_base_url, cls, core_kwargs.get("env"))
+        resolved_proxy, local_off, snap_env = _snapshot_proxy_config(proxy_base_url, core_kwargs.get("env"))
+        if resolved_proxy is not None and not local_off:
+            base = _require_direct_base_url(base, include_client=True)
+        wrap_opts = {**opts, "proxy_base_url": resolved_proxy, "env": snap_env}
+        resolved_proxy_tr = proxy_transport or _resolve_client_proxy_transport(target, resolved_proxy, cls, snap_env)
         owned: set[int] = set()
 
         def _register_existing(tr: Any) -> None:
@@ -709,7 +737,7 @@ def wrap_fail_open(target: Any, proxy_base_url: str | None = None, direct_base_u
             owned.add(id(p_tr))
             close_d = id(d_tr) not in owned
             owned.add(id(d_tr))
-            wrapped = cls(direct_base_url=base, proxy_transport=p_tr, direct_transport=d_tr, **opts)
+            wrapped = cls(direct_base_url=base, proxy_transport=p_tr, direct_transport=d_tr, **wrap_opts)
             wrapped._close_proxy, wrapped._close_direct = close_p, close_d
             return wrapped
 
@@ -730,7 +758,7 @@ def wrap_fail_open(target: Any, proxy_base_url: str | None = None, direct_base_u
                     mounts[pattern] = _wrap_transport(mounted)
         return target
     if httpx is not None and isinstance(inner := getattr(target, "_client", None), (httpx.Client, httpx.AsyncClient)):
-        base = direct_base_url or str(getattr(target, "base_url", "") or inner.base_url or "") or None
+        base = direct_base_url if direct_base_url is not None else (str(getattr(target, "base_url", "") or inner.base_url or "") or None)
         wrap_fail_open(inner, direct_base_url=base, proxy_transport=proxy_transport, direct_transport=direct_transport, **opts)
         return target
     if callable(target):

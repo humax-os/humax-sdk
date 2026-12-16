@@ -47,6 +47,7 @@ from . import (
     RoutedAnswer,
     Routing,
     _count,
+    _current_otel_context,
     provider_of,
     stepdown_allowed,
 )
@@ -341,7 +342,7 @@ class _StreamState:
     def __init__(self, start_fn: Callable[[_StreamState], Any]) -> None:
         self._start_fn = start_fn
         self._stream: Any = None
-        self._finish_fn: Callable[[bool, tuple[Any, Any]], None] | None = None
+        self._finish_fn: Callable[..., None] | None = None
         self._usage: tuple[Any, Any] = (None, None)
         self._cached_input = False
         self._started = False
@@ -365,25 +366,29 @@ class _StreamState:
 
     def complete(self) -> None:
         self._completed = True
+        self._stream = None
         self.record_once()
 
     def close_sync(self) -> None:
-        close = getattr(self._stream, "close", None)
+        stream, self._stream = self._stream, None
+        close = getattr(stream, "close", None)
         if callable(close):
             close()
 
     async def aclose(self) -> None:
-        aclose = getattr(self._stream, "aclose", None)
+        stream, self._stream = self._stream, None
+        aclose = getattr(stream, "aclose", None)
         if callable(aclose):
             await aclose()
 
-    def record_once(self) -> None:
+    def record_once(self, *, defer: bool = False, close_sync: bool = False) -> None:
         if self._recorded:
             return
         self._recorded = True
-        if self._finish_fn is not None:
+        finish_fn, self._finish_fn = self._finish_fn, None
+        if finish_fn is not None:
             usage = (None, self._usage[1]) if self._cached_input else self._usage
-            self._finish_fn(self._completed or self._yielded, usage)
+            finish_fn(self._completed or self._yielded, usage, defer=defer, close_sync=close_sync)
 
 
 class _SyncStream:
@@ -397,7 +402,10 @@ class _SyncStream:
 
     def __next__(self) -> Any:
         try:
-            chunk = next(self._state.start(is_async=False))
+            stream = self._state.start(is_async=False)
+            if stream is None:
+                raise StopIteration
+            chunk = next(stream)
         except StopIteration:
             self._state.complete()
             raise
@@ -423,7 +431,7 @@ class _SyncStream:
 
     def __del__(self) -> None:
         try:
-            self.close()
+            self._state.record_once(defer=True, close_sync=self._state._stream is not None)
         except Exception:
             pass
 
@@ -439,7 +447,10 @@ class _AsyncStream:
 
     async def __anext__(self) -> Any:
         try:
-            chunk = await self._state.start(is_async=True).__anext__()
+            stream = self._state.start(is_async=True)
+            if stream is None:
+                raise StopAsyncIteration
+            chunk = await stream.__anext__()
         except StopAsyncIteration:
             self._state.complete()
             raise
@@ -465,7 +476,7 @@ class _AsyncStream:
 
     def __del__(self) -> None:
         try:
-            self._state.record_once()
+            self._state.record_once(defer=True)
         except Exception:
             pass
 
@@ -491,18 +502,18 @@ def _proxy_base() -> type[Any]:
             raise NotImplementedError
 
         def _record_call(self, settings: Resolved | NodeSettings, *, tokens_in: int | None,
-                         tokens_out: int | None, extra: Mapping[str, Any]) -> None:
+                         tokens_out: int | None, extra: Mapping[str, Any], context: Any = None) -> None:
             self._receipts._record_settings(settings, self._node, tokens_in=tokens_in,
-                                            tokens_out=tokens_out, extra=extra)
+                                            tokens_out=tokens_out, extra=extra, context=context)
 
         def _record_after_call(self, settings: Resolved | NodeSettings, extra: Mapping[str, Any],
                                captured: list[tuple[Any, Any]] | None,
-                               fallback: tuple[Any, Any]) -> None:
+                               fallback: tuple[Any, Any], *, context: Any = None) -> None:
             if captured:
                 for tin, tout in captured:
-                    self._record_call(settings, tokens_in=tin, tokens_out=tout, extra=extra)
+                    self._record_call(settings, tokens_in=tin, tokens_out=tout, extra=extra, context=context)
                 return
-            self._record_call(settings, tokens_in=fallback[0], tokens_out=fallback[1], extra=extra)
+            self._record_call(settings, tokens_in=fallback[0], tokens_out=fallback[1], extra=extra, context=context)
 
         def bind_tools(self, *args: Any, **kwargs: Any) -> Any:
             return self._derive("bind_tools", args, kwargs)
@@ -518,11 +529,23 @@ def _proxy_base() -> type[Any]:
         def _stream_state(self, method: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> _StreamState:
             def start(state: _StreamState) -> Any:
                 inner, settings, receipt_extra = self._target()
+                otel_context = _current_otel_context()
                 call_args, call_kwargs, captured = _with_capture_callback(inner, args, kwargs)
 
-                def finish(ran: bool, usage: tuple[Any, Any]) -> None:
-                    if ran or captured:
-                        self._record_after_call(settings, receipt_extra, captured, usage)
+                def finish(ran: bool, usage: tuple[Any, Any], *, defer: bool = False, close_sync: bool = False) -> None:
+                    def commit() -> None:
+                        try:
+                            if close_sync:
+                                state.close_sync()
+                        finally:
+                            if ran or captured:
+                                self._record_after_call(settings, receipt_extra, captured, usage, context=otel_context)
+
+                    if defer:
+                        if ran or captured or close_sync:
+                            self._receipts._defer(commit)
+                    else:
+                        commit()
 
                 state._finish_fn = finish
                 return getattr(inner, method)(*call_args, **call_kwargs)
@@ -656,6 +679,7 @@ def _stepdown_model(resolved: Resolved, receipts: CallReceipts, routing: Routing
 
         @property
         def stepdown_turn(self) -> int | None:
+            self._receipts._drain()
             with self._lock:
                 return self._state.stepdown_turn
 
@@ -675,42 +699,47 @@ def _stepdown_model(resolved: Resolved, receipts: CallReceipts, routing: Routing
             return derived
 
         def _record_call(self, settings: Resolved | NodeSettings, *, tokens_in: int | None,
-                         tokens_out: int | None, extra: Mapping[str, Any]) -> None:
+                         tokens_out: int | None, extra: Mapping[str, Any], context: Any = None) -> None:
             if extra.get("routing_step") == "cheap_stepdown":
+                self._receipts._drain()
                 with self._lock:
                     self._receipts._record_settings(
                         settings, self._node, tokens_in=tokens_in, tokens_out=tokens_out,
-                        on_index=self._set_turn, extra=extra,
+                        on_index=self._set_turn, extra=extra, context=context, drain=False,
                     )
                 return
             self._receipts._record_settings(
-                settings, self._node, tokens_in=tokens_in, tokens_out=tokens_out, extra=extra,
+                settings, self._node, tokens_in=tokens_in, tokens_out=tokens_out, extra=extra, context=context,
             )
 
         def _target(self) -> tuple[Any, Resolved | NodeSettings, dict[str, Any]]:
-            with self._lock:
-                if self._state.stepdown_turn is not None:
+            while True:
+                self._receipts._drain()
+                with self._lock:
+                    if self._state.stepdown_turn is not None:
+                        return (
+                            self._model_for(False),
+                            state.cheap_settings,
+                            {"routing_mode": routing.mode, "routing_step": "cheap_stepdown"},
+                        )
+                    existing, has_pending = self._receipts._snapshot()
+                    if has_pending and not self._receipts._is_draining():
+                        continue
+                    index = len(existing)
+                    prev_tokens = 0 if index == 0 else _receipt_tokens(existing[-1])
+                    decision = stepdown_allowed(index, prev_tokens, routing)
+                    if decision.allowed:
+                        return (
+                            self._model_for(False),
+                            state.cheap_settings,
+                            {"routing_mode": routing.mode, "routing_step": decision.routing_step},
+                        )
                     return (
-                        self._model_for(False),
-                        state.cheap_settings,
-                        {"routing_mode": routing.mode, "routing_step": "cheap_stepdown"},
+                        self._model_for(True),
+                        state.strong_settings,
+                        {"routing_mode": routing.mode, "routing_step": decision.routing_step,
+                         "stepdown_reason": decision.reason},
                     )
-                existing = receipts.receipts()
-                index = len(existing)
-                prev_tokens = 0 if index == 0 else _receipt_tokens(existing[-1])
-                decision = stepdown_allowed(index, prev_tokens, routing)
-                if decision.allowed:
-                    return (
-                        self._model_for(False),
-                        state.cheap_settings,
-                        {"routing_mode": routing.mode, "routing_step": decision.routing_step},
-                    )
-                return (
-                    self._model_for(True),
-                    state.strong_settings,
-                    {"routing_mode": routing.mode, "routing_step": decision.routing_step,
-                     "stepdown_reason": decision.reason},
-                )
 
     return StepdownModel()
 

@@ -30,7 +30,7 @@ pip install "humax-overrides[anthropic]"      # Anthropic SDK wrapper
 If you are building from source or installing in an air-gapped environment:
 
 ```bash
-pip install ./humax_overrides-0.1.0-py3-none-any.whl
+pip install ./humax_overrides-0.1.1-py3-none-any.whl
 ```
 
 The package has no required dependencies and works completely offline without
@@ -825,6 +825,38 @@ ignored or mismatched context receipt is an error, never an ordinary-context
 score. Stored comparisons and task acceptance also verify the original receipt
 and its experiment/case/attempt binding; historical scores remain intact while
 unverified context evidence cannot establish acceptance.
+
+## Fail-open proxy routing (`wrap_fail_open`)
+
+Use `wrap_fail_open` to route an `httpx` client, an SDK client wrapping `httpx`,
+or a callable through a proxy and fall back directly to the provider before the
+first response byte on connect errors, timeouts, or gateway failures:
+
+```python
+import httpx
+from humax_overrides import wrap_fail_open
+
+client = wrap_fail_open(
+    httpx.Client(base_url="https://provider.example/v1"),
+    proxy_base_url="http://proxy.example:4000/v1",
+)
+```
+
+- When `proxy_base_url` is omitted, `wrap_fail_open` reads
+  `AQ_ROUTING_PROXY_URL`. Setting `AQ_ROUTING=off` disables proxy routing and
+  sends requests directly.
+- When a proxy is active, either `client.base_url` or `direct_base_url` must be
+  set to an absolute `http://` or `https://` URL (the same check applies to
+  `FailOpenTransport` and `AsyncFailOpenTransport`). Otherwise `wrap_fail_open`
+  raises `ValueError` so requests to unrelated hosts (and their authorization
+  headers) are not sent to the proxy. When no proxy is set, clients without a
+  base URL keep working unchanged.
+- Wrapping `httpx` clients requires the optional `httpx` `v0.x` package
+  (`pip install "httpx<1"`). Wrapping callables works without `httpx`.
+- **Known limitation (`httpx2`):** Recent releases of the `anthropic` and
+  `openai` Python SDKs use `httpx2` instead of `httpx` `v0.x`. Passing one of
+  those clients directly to `wrap_fail_open` currently raises `TypeError`, even
+  when `httpx` is also installed.
 
 ## Earlier names
 

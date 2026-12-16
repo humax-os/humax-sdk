@@ -187,7 +187,8 @@ _RUN: contextvars.ContextVar[Run | None] = contextvars.ContextVar("aq_overrides_
 
 @contextmanager
 def run(payload: Any = None, *, run_id: str | None = None, agent_name: str | None = None,
-        tracer_provider: Any = None, fingerprint: Mapping[str, Any] | None = None) -> Iterator[Run]:
+        tracer_provider: Any = None, fingerprint: Mapping[str, Any] | None = None,
+        redact: Callable[[str], str | None] | None = None) -> Iterator[Run]:
     """One request of the agent, as an agent span around its model calls.
 
     ``payload`` is the request body. Its ``aq_overrides`` object applies to
@@ -196,7 +197,9 @@ def run(payload: Any = None, *, run_id: str | None = None, agent_name: str | Non
     Cloud Run job. ``agent_name`` defaults to ``AQ_AGENT_NAME``, then to the
     Cloud Run service or job name. ``fingerprint`` is the dict returned by
     ``humax_sdk.fingerprint(...)`` and sets ``aq.fingerprint.*`` on the agent
-    span.
+    span. When an exception escapes the block, only its exception type is
+    recorded by default. Pass ``redact`` to also record the redacted message
+    and stack trace.
 
         with run(payload) as request:
             answer = await handle(payload)          # calls client.messages.create(...)
@@ -214,10 +217,26 @@ def run(payload: Any = None, *, run_id: str | None = None, agent_name: str | Non
             yield current
             return
         from opentelemetry import trace
-        with tracer.start_as_current_span(f"invoke_agent {name}" if name else "invoke_agent",
-                                          kind=trace.SpanKind.INTERNAL, attributes=attributes) as span:
+        from opentelemetry.trace import Status, StatusCode
+        with tracer.start_as_current_span(
+            f"invoke_agent {name}" if name else "invoke_agent",
+            kind=trace.SpanKind.INTERNAL,
+            attributes=attributes,
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
             current.trace_id = _trace_id(span)
-            yield current
+            try:
+                yield current
+            except BaseException as exc:
+                if isinstance(exc, GeneratorExit) or (isinstance(exc, SystemExit) and exc.code in (None, 0)):
+                    raise
+                try:
+                    _record_exception(span, exc, redact, type_only=redact is None, escaped=True)
+                    span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
+                except Exception:
+                    log.warning("aq_overrides could not record the exception on an agent span", exc_info=True)
+                raise
     finally:
         _RUN.reset(token)
 
@@ -283,10 +302,12 @@ def _env_overrides(env: Mapping[str, str]) -> Any:
 
 
 def _system_text(system: Any) -> str:
-    if system is None:
+    if not system:
         return ""
     if isinstance(system, str):
         return system
+    if not isinstance(system, Iterable):
+        return ""
     return "".join(str(_get(b, "text") or "") for b in system if _get(b, "type", "text") == "text")
 
 
@@ -402,6 +423,8 @@ def _parts(content: Any, redact: Callable[[str], str | None]) -> list[dict[str, 
     if isinstance(content, str):
         text = redact(content)
         return [{"type": "text", "content": text}] if text is not None else []
+    if not content or not isinstance(content, Iterable):
+        return []
     out: list[dict[str, Any]] = []
     for block in content:
         kind = _get(block, "type")
@@ -504,7 +527,7 @@ def _content(cfg: _Config, *, system: Any = None, messages: Any = None, output: 
             parts = _parts(system, redact)
             if parts:
                 out["gen_ai.system_instructions"] = parts
-        if messages is not None:
+        if messages is not None and bool(messages) and isinstance(messages, Iterable) and not isinstance(messages, (str, bytes, bytearray)):
             items = [{"role": str(_get(m, "role") or "user"), "parts": _parts(_get(m, "content"), redact)}
                      for m in messages]
             items = [m for m in items if m["parts"]]
@@ -555,13 +578,13 @@ def _not_recorded(params: Mapping[str, Any], tools_recorded: bool = False) -> di
         seen[name] = seen.get(name, 0) + count
 
     def blocks(content: Any) -> None:
-        if content is None or isinstance(content, str):
+        if not content or isinstance(content, str) or not isinstance(content, Iterable):
             return
         for block in content:
             kind = _get(block, "type")
             if kind == "tool_result":
                 inner = _get(block, "content")
-                for part in ([] if inner is None or isinstance(inner, str) else inner):
+                for part in (inner if inner and not isinstance(inner, str) and isinstance(inner, Iterable) else ()):
                     if _get(part, "type") != "text":
                         add(_get(part, "type"))
             elif kind not in _RECORDED_BLOCKS:
@@ -707,6 +730,27 @@ def _receipt_usage(usage: Any) -> tuple[int | None, int | None]:
     return tokens_in, _count(_get(usage, "output_tokens"))
 
 
+def _materialize_iterable(value: Any) -> Any:
+    if not value or isinstance(value, (str, bytes, bytearray, list, tuple, Mapping)):
+        return value
+    return list(value) if isinstance(value, Iterable) else value
+
+
+def _materialize_params(params: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    out = params
+    changed = False
+    for key in ("messages", "system"):
+        if key in params:
+            value = params[key]
+            materialized = _materialize_iterable(value)
+            if materialized is not value:
+                if not changed:
+                    out = dict(params)
+                    changed = True
+                out[key] = materialized
+    return out, changed
+
+
 class _Call:
     """The span of one model call, from the request to the end of its response."""
 
@@ -715,9 +759,8 @@ class _Call:
                  record_fn: Callable[..., None] | None = None,
                  receipt_extra: Mapping[str, Any] | None = None) -> None:
         self.cfg = cfg
-        messages = params.get("messages")
-        if messages is not None and not isinstance(messages, (list, tuple)):
-            params = {**params, "messages": list(messages)}  # read once, for the span and for the call
+        self._run = _RUN.get()
+        params, _ = _materialize_params(params)  # read once, for overrides, the span and the call
         self.resolved = resolved if resolved is not None else _resolve(cfg, params)
         self.params = _apply(params, self.resolved, routed=routed)
         self._record_fn = record_fn
@@ -753,7 +796,7 @@ class _Call:
             self._record_fn(settings, tokens_in=tokens_in, tokens_out=tokens_out, span=span,
                             extra=self._receipt_extra or {})
         else:
-            current = _RUN.get()
+            current = self._run
             if current is not None:
                 current.last = self.resolved
                 tokens_in, tokens_out = _receipt_usage(usage)
@@ -784,17 +827,21 @@ def _current(span: Any) -> Iterator[None]:
         yield
 
 
-def _record_exception(span: Any, exc: BaseException, redact: Callable[[str], str | None] | None) -> None:
+def _record_exception(span: Any, exc: BaseException, redact: Callable[[str], str | None] | None, *,
+                      type_only: bool = False, escaped: bool = False) -> None:
     """Record ``exc`` on ``span``, running ``exception.message`` and ``exception.stacktrace`` through ``redact``."""
-    if redact is None:
+    if redact is None and not type_only:
         span.record_exception(exc)
         return
     module = type(exc).__module__
     qualname = type(exc).__qualname__
     attributes: dict[str, str] = {
         "exception.type": f"{module}.{qualname}" if module and module != "builtins" else qualname,
-        "exception.escaped": "False",
+        "exception.escaped": "True" if escaped else "False",
     }
+    if type_only:
+        span.add_event("exception", attributes=attributes)
+        return
     try:
         raw_message = str(exc)
         raw_stacktrace = "".join(traceback.format_exception(type(exc), value=exc, tb=exc.__traceback__))
@@ -1184,16 +1231,19 @@ class _Batches:
         is_raw = raw or _response_mark(kwargs) in ("raw", "true")
         requests = list(requests)
         planned = []
-        changed = False
+        changed = []
         for request in requests:
-            params = dict(_get(request, "params") or {})
+            raw_params = dict(_get(request, "params") or {})
+            params, materialized = _materialize_params(raw_params)
             resolved = _resolve(self._cfg, params)
             sent = _apply(params, resolved)
-            changed = changed or sent is not params
+            changed.append(materialized or sent is not params)
             planned.append((str(_get(request, "custom_id")), sent, resolved))
-        if changed:
-            requests = [{**(dict(r) if isinstance(r, Mapping) else {"custom_id": custom_id}), "params": sent}
-                        for r, (custom_id, sent, _) in zip(requests, planned, strict=True)]
+        if any(changed):
+            requests = [
+                ({**(dict(r) if isinstance(r, Mapping) else {"custom_id": custom_id}), "params": sent} if mod else r)
+                for r, (custom_id, sent, _), mod in zip(requests, planned, changed, strict=True)
+            ]
         target = self._inner.with_raw_response if raw else self._inner
         started = time.time_ns()
         try:
@@ -1907,6 +1957,7 @@ def wrap(client: Any, *, agent_name: str | None = None, allowed_models: Iterable
     cfg = _config(agent_name=agent_name, allowed_models=allowed_models, redact=redact,
                   provider=provider or kind_provider, region=region or kind_region, task_id=task_id, env=env,
                   tracer_provider=tracer_provider, fingerprint=fingerprint)
+    snapshot_fp = {k.removeprefix(_FP_PREFIX): v for k, v in cfg.fingerprint_attributes.items()} or None
     if not hasattr(client, "messages"):
         raise TypeError("wrap needs an Anthropic SDK client, or a wrapper with a messages attribute.")
     try:
@@ -1919,9 +1970,9 @@ def wrap(client: Any, *, agent_name: str | None = None, allowed_models: Iterable
     if found is client and callable(copy):
         # A client made with with_options or copy keeps the wrapper and its settings.
         def copied(*args: Any, **kwargs: Any) -> Any:
-            return wrap(copy(*args, **kwargs), agent_name=agent_name, allowed_models=allowed_models, redact=redact,
+            return wrap(copy(*args, **kwargs), agent_name=agent_name, allowed_models=cfg.allowed_models, redact=redact,
                         provider=provider, region=region, task_id=task_id, env=env,
-                        tracer_provider=tracer_provider, fingerprint=fingerprint)
+                        tracer_provider=tracer_provider, fingerprint=snapshot_fp)
         client.copy = copied
         client.with_options = copied
     return client
@@ -2523,6 +2574,17 @@ def _unwrap_client(client: Any, base_cfg: _Config) -> tuple[Any, _Config]:
     return raw, cfg
 
 
+def _derive_cfg(parent_raw: Any, parent_cfg: _Config, base_cfg: _Config) -> _Config:
+    """Keep the parent's merged config across ``with_options``/``copy`` while letting auto-detected provider/region refresh."""
+    found = _find_client(parent_raw)
+    old_provider, old_region = _kind(found) if found is not None else (None, None)
+    return replace(
+        parent_cfg,
+        provider=None if base_cfg.provider is None and parent_cfg.provider == old_provider else parent_cfg.provider,
+        region=None if base_cfg.region is None and parent_cfg.region == old_region else parent_cfg.region,
+    )
+
+
 def _messages_of(raw_client: Any, beta: bool) -> Any:
     target = raw_client.beta if beta else raw_client
     msgs = target.messages
@@ -2593,13 +2655,14 @@ class _RoutedClient:
     def __getattr__(self, name: str) -> Any:
         if name == "inner" or name.startswith("_"):
             raise AttributeError(name)
-        raw_client = self._ensure()[0]
+        raw_client, parent_cfg = self._ensure()
         attr = getattr(raw_client, name)
         if name in ("with_options", "copy") and callable(attr):
             def derived(*args: Any, **kwargs: Any) -> _RoutedClient:
                 copied = attr(*args, **kwargs)
+                derived_base = _derive_cfg(raw_client, parent_cfg, self._base_cfg)
                 return _RoutedClient(
-                    lambda: _unwrap_client(copied, self._base_cfg),
+                    lambda: _unwrap_client(copied, derived_base),
                     self._base_cfg, self._settings, self._receipts, self._receipt_extra,
                 )
 
@@ -2666,10 +2729,11 @@ def _stepdown_client(resolved: Resolved, receipts: CallReceipts, client: Any = N
             if pair is not None:
                 return pair
             if self._root is not self:
-                derived, _ = self._root._client_for(strong)
+                parent_raw, root_cfg = self._root._client_for(strong)
+                derived = parent_raw
                 for method, args, kwargs in self._transforms:
                     derived = getattr(derived, method)(*args, **kwargs)
-                pair = _unwrap_client(derived, base_cfg)
+                pair = _unwrap_client(derived, _derive_cfg(parent_raw, root_cfg, base_cfg))
             else:
                 settings = strong_settings if strong else cheap_settings
                 built = _make_client(settings, client, client_factory, factory_extra, default_async=default_async)
@@ -2714,14 +2778,15 @@ def _stepdown_client(resolved: Resolved, receipts: CallReceipts, client: Any = N
                     call_extra["stepdown_reason"] = decision.reason
                 return raw, cfg, step_settings, call_extra
 
-        def _active_pair(self) -> tuple[bool, Any]:
+        def _active_entry(self) -> tuple[bool, Any, _Config]:
             with self._lock:
                 decision = self._decision()
                 strong = decision is not None and not decision.allowed
-                return strong, self._client_for(strong)[0]
+                raw, cfg = self._client_for(strong)
+                return strong, raw, cfg
 
         def _active(self) -> Any:
-            return self._active_pair()[1]
+            return self._active_entry()[1]
 
         def _plan(self, beta: bool) -> tuple[Any, _Config, Resolved, Callable[..., None], dict[str, Any]]:
             raw, cfg, settings, call_extra = self._target()
@@ -2730,7 +2795,7 @@ def _stepdown_client(resolved: Resolved, receipts: CallReceipts, client: Any = N
         def __getattr__(self, name: str) -> Any:
             if name == "inner" or name.startswith("_"):
                 raise AttributeError(name)
-            strong, raw = self._active_pair()
+            strong, raw, parent_cfg = self._active_entry()
             attr = getattr(raw, name)
             if name in ("with_options", "copy") and callable(attr):
                 def derived(*args: Any, **kwargs: Any) -> StepdownClient:
@@ -2738,7 +2803,7 @@ def _stepdown_client(resolved: Resolved, receipts: CallReceipts, client: Any = N
                     return StepdownClient(
                         _root=self._root,
                         _transforms=(*self._transforms, (name, args, kwargs)),
-                        _initial=(strong, _unwrap_client(copied, base_cfg)),
+                        _initial=(strong, _unwrap_client(copied, _derive_cfg(raw, parent_cfg, base_cfg))),
                     )
 
                 return derived

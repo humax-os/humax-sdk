@@ -1550,3 +1550,211 @@ def test_wrap_fail_open_wraps_httpx_client_mounts_sync_and_async():
         assert all_mount.close_count == 1
 
     asyncio.run(run_async())
+
+
+def test_wrap_fail_open_requires_base_url_when_proxy_set_sync_and_async(monkeypatch):
+    from collections.abc import Mapping
+
+    from humax_overrides import fail_open
+
+    other_url = "https://other.example/secret"
+    reset_circuit_breakers()
+
+    def make_client(is_async: bool, handler, *, base_url: str = "", mounts: dict | None = None):
+        cls = httpx.AsyncClient if is_async else httpx.Client
+        tr = httpx.MockTransport(handler)
+        kw = {"transport": tr, "mounts": mounts} if mounts is not None else {"transport": tr}
+        if base_url:
+            kw["base_url"] = base_url
+        return cls(**kw), tr
+
+    # 1. Sync & async clients without base_url/direct_base_url must fail closed without mutating the client.
+    for is_async in (False, True):
+        mount_tr = httpx.MockTransport(lambda req: httpx.Response(200))
+        client, orig_tr = make_client(is_async, lambda req: httpx.Response(200), mounts={"https://": mount_tr})
+        try:
+            with pytest.raises(ValueError, match="direct_base_url or client.base_url"):
+                wrap_fail_open(client, PROXY_URL, env={})
+            assert client._transport is orig_tr
+            assert list(client._mounts.values()) == [mount_tr]
+
+            with pytest.raises(ValueError, match="direct_base_url or client.base_url"):
+                wrap_fail_open(client, env={ENV_PROXY_URL: PROXY_URL})
+            assert client._transport is orig_tr
+
+            for blank in ("", "   "):
+                with pytest.raises(ValueError, match="direct_base_url or client.base_url"):
+                    wrap_fail_open(client, PROXY_URL, direct_base_url=blank, env={})
+
+            sdk = SimpleNamespace(_client=client)
+            with pytest.raises(ValueError, match="direct_base_url or client.base_url"):
+                wrap_fail_open(sdk, PROXY_URL, env={})
+            assert client._transport is orig_tr
+            assert list(client._mounts.values()) == [mount_tr]
+
+            monkeypatch.setenv(ENV_PROXY_URL, PROXY_URL)
+            monkeypatch.delenv(ENV_ROUTING, raising=False)
+            with pytest.raises(ValueError, match="direct_base_url or client.base_url"):
+                wrap_fail_open(client)
+            assert client._transport is orig_tr
+            monkeypatch.delenv(ENV_PROXY_URL, raising=False)
+        finally:
+            asyncio.run(client.aclose()) if is_async else client.close()
+
+        # Blank direct_base_url also rejected even when client (or SDK wrapper) has base_url.
+        c_with_base, orig_b = make_client(is_async, lambda req: httpx.Response(200), base_url=DIRECT_URL)
+        try:
+            with pytest.raises(ValueError, match="direct_base_url or client.base_url"):
+                wrap_fail_open(c_with_base, PROXY_URL, direct_base_url="   ", env={})
+            assert c_with_base._transport is orig_b
+
+            sdk_with_base = SimpleNamespace(_client=c_with_base, base_url=DIRECT_URL)
+            with pytest.raises(ValueError, match="direct_base_url or client.base_url"):
+                wrap_fail_open(sdk_with_base, PROXY_URL, direct_base_url="", env={})
+            assert c_with_base._transport is orig_b
+
+            for bad in ("/v1", "//provider.example/v1", "http://", "https://", "ftp://provider.example/v1"):
+                with pytest.raises(ValueError, match="absolute HTTP"):
+                    wrap_fail_open(c_with_base, PROXY_URL, direct_base_url=bad, env={})
+            with pytest.raises(ValueError, match="absolute HTTP\\(S\\) URL string"):
+                wrap_fail_open(c_with_base, PROXY_URL, direct_base_url=httpx.URL(DIRECT_URL), env={})  # type: ignore[arg-type]
+            assert c_with_base._transport is orig_b
+        finally:
+            asyncio.run(c_with_base.aclose()) if is_async else c_with_base.close()
+
+        # Relative client.base_url rejected at wrap time.
+        c_rel, orig_rel = make_client(is_async, lambda req: httpx.Response(200), base_url="/v1")
+        try:
+            with pytest.raises(ValueError, match="absolute HTTP"):
+                wrap_fail_open(c_rel, PROXY_URL, env={})
+            assert c_rel._transport is orig_rel
+        finally:
+            asyncio.run(c_rel.aclose()) if is_async else c_rel.close()
+
+    # Direct transport construction with a proxy and no/invalid direct_base_url also fails closed without registering a breaker.
+    with pytest.raises(ValueError, match="direct_base_url"):
+        FailOpenTransport(proxy_base_url=PROXY_URL, env={})
+    with pytest.raises(ValueError, match="direct_base_url"):
+        AsyncFailOpenTransport(env={ENV_PROXY_URL: PROXY_URL})
+    with pytest.raises(ValueError, match="absolute HTTP"):
+        FailOpenTransport(proxy_base_url=PROXY_URL, direct_base_url="ftp://provider.example", env={})
+    assert fail_open._BREAKERS == {}
+
+    # Defense in depth: _resolve_urls never rewrites arbitrary hosts when direct_base_url is missing/blank.
+    assert fail_open._resolve_urls(other_url, proxy_base_url=PROXY_URL, direct_base_url=None) == (None, other_url)
+    assert fail_open._resolve_urls(other_url, proxy_base_url=PROXY_URL, direct_base_url="   ") == (None, other_url)
+
+    # Dynamic/mutating env is snapshotted once (no TOCTOU bypass or partial mount mutation).
+    class FlipEnv(Mapping[str, str]):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __getitem__(self, key: str) -> str:
+            self.calls += 1
+            if key == ENV_PROXY_URL and self.calls >= 3:
+                return PROXY_URL
+            raise KeyError(key)
+
+        def __iter__(self):
+            return iter(())
+
+        def __len__(self) -> int:
+            return 0
+
+    ft = FailOpenTransport(env=FlipEnv())
+    try:
+        assert ft.core.proxy_base_url is None
+        assert ft.core.breaker is None
+    finally:
+        ft.close()
+
+    c_flip, _ = make_client(False, lambda req: httpx.Response(200), mounts={"https://": httpx.MockTransport(lambda req: httpx.Response(200))})
+    try:
+        wrap_fail_open(c_flip, env=FlipEnv())
+        assert c_flip._transport.core.proxy_base_url is None
+        assert all(m.core.proxy_base_url is None for m in c_flip._mounts.values())
+    finally:
+        c_flip.close()
+    assert fail_open._BREAKERS == {}
+
+    # 2. With base_url or direct_base_url set, unrelated hosts and their auth headers never hit proxy_transport.
+    for use_client_base in (True, False):
+        proxy_seen_sync: list[tuple[str, str | None, str | None]] = []
+        direct_seen_sync: list[tuple[str, str | None, str | None]] = []
+
+        def _rec(bucket, req: httpx.Request) -> httpx.Response:
+            bucket.append((str(req.url), req.headers.get("authorization"), req.headers.get("x-proxy-only")))
+            return httpx.Response(200, json={"host": req.url.host})
+
+        cs = httpx.Client(base_url=DIRECT_URL) if use_client_base else httpx.Client()
+        try:
+            wrap_fail_open(
+                cs, PROXY_URL, direct_base_url=None if use_client_base else DIRECT_URL,
+                proxy_transport=httpx.MockTransport(lambda req, b=proxy_seen_sync: _rec(b, req)),
+                direct_transport=httpx.MockTransport(lambda req, b=direct_seen_sync: _rec(b, req)),
+                proxy_headers={"X-Proxy-Only": "1"}, env={},
+            )
+            cs.post(f"{DIRECT_URL}/messages", headers={"Authorization": "Bearer provider-key"})
+            r_other = cs.get(other_url, headers={"Authorization": "Bearer unrelated-secret"})
+            assert proxy_seen_sync == [(f"{PROXY_URL}/messages", "Bearer provider-key", "1")]
+            assert direct_seen_sync == [(other_url, "Bearer unrelated-secret", None)]
+            assert get_route_metadata(r_other).route_path == "direct"
+        finally:
+            cs.close()
+
+        proxy_seen_async: list[tuple[str, str | None, str | None]] = []
+        direct_seen_async: list[tuple[str, str | None, str | None]] = []
+
+        async def run_checked() -> None:
+            ca = httpx.AsyncClient(base_url=DIRECT_URL) if use_client_base else httpx.AsyncClient()
+            try:
+                wrap_fail_open(
+                    ca, PROXY_URL, direct_base_url=None if use_client_base else DIRECT_URL,
+                    proxy_transport=httpx.MockTransport(lambda req, b=proxy_seen_async: _rec(b, req)),
+                    direct_transport=httpx.MockTransport(lambda req, b=direct_seen_async: _rec(b, req)),
+                    proxy_headers={"X-Proxy-Only": "1"}, env={},
+                )
+                await ca.post(f"{DIRECT_URL}/messages", headers={"Authorization": "Bearer provider-key"})
+                r_other = await ca.get(other_url, headers={"Authorization": "Bearer unrelated-secret"})
+                assert get_route_metadata(r_other).route_path == "direct"
+            finally:
+                await ca.aclose()
+
+        asyncio.run(run_checked())
+        assert proxy_seen_async == [(f"{PROXY_URL}/messages", "Bearer provider-key", "1")]
+        assert direct_seen_async == [(other_url, "Bearer unrelated-secret", None)]
+
+    # 3. With no proxy set (or AQ_ROUTING=off break-glass), behavior is unchanged even without base_url.
+    for is_async in (False, True):
+        for kw in (
+            {"env": {}},
+            {"proxy_base_url": "", "env": {ENV_PROXY_URL: PROXY_URL}},
+            {"env": {ENV_PROXY_URL: PROXY_URL, ENV_ROUTING: "off"}},
+            {"proxy_base_url": PROXY_URL, "env": {ENV_ROUTING: "0"}},
+            {"proxy_base_url": PROXY_URL, "env": {ENV_ROUTING: "false"}},
+        ):
+            seen: list[str] = []
+
+            def h(req: httpx.Request, _seen=seen) -> httpx.Response:
+                _seen.append(str(req.url))
+                return httpx.Response(200)
+
+            async def ah(req: httpx.Request, _seen=seen) -> httpx.Response:
+                _seen.append(str(req.url))
+                return httpx.Response(200)
+
+            c, _ = make_client(is_async, ah if is_async else h)
+            try:
+                assert wrap_fail_open(c, **kw) is c
+                if is_async:
+                    asyncio.run(c.get(other_url))
+                else:
+                    c.get(other_url)
+                assert seen == [other_url]
+                # Re-wrapping the same bare client with an active proxy still fails closed without replacing _transport.
+                wrapped_tr = c._transport
+                with pytest.raises(ValueError, match="direct_base_url or client.base_url"):
+                    wrap_fail_open(c, PROXY_URL, env={})
+                assert c._transport is wrapped_tr
+            finally:
+                asyncio.run(c.aclose()) if is_async else c.close()

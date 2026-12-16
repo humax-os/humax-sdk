@@ -41,7 +41,8 @@ from typing import Any
 
 from . import (
     DESCRIBE_KEY, MAIN_NODE, REASONING_EFFORTS, STRONG_FIRST_STEPDOWN, CallReceipts, Node, NodeSettings,
-    OverrideError, Resolved, RoutedAnswer, Routing, describe, openai_reasoning_check, resolve, stepdown_allowed,
+    OverrideError, Resolved, RoutedAnswer, Routing, _current_otel_context, describe, openai_reasoning_check, resolve,
+    stepdown_allowed,
 )
 
 __all__ = [
@@ -235,35 +236,50 @@ def _mark_proxy_recorded(receipts: Any, kind: str, target: Any) -> None:
     """Record that a routing proxy already logged a receipt for ``target`` on ``receipts``."""
     if target is _UNSET or target is None:
         return
+    evicted: list[Any] = []
     with _RECORDED_MARKERS_LOCK:
         markers = _RECORDED_MARKERS.get(receipts)
         if markers is None:
-            markers = deque(maxlen=64)
+            markers = deque()
             _RECORDED_MARKERS[receipts] = markers
+        while len(markers) >= 64:
+            evicted.append(markers.popleft())
         markers.append((kind, target))
+    del evicted
 
 
 def _consume_proxy_recorded(receipts: Any, response: Any) -> bool:
     """Return True and consume the marker if a proxy already recorded ``response`` on ``receipts``."""
     if response is None:
         return False
+    drain = getattr(receipts, "_drain", None)
+    if callable(drain):
+        drain()
     output = getattr(response, "output", None)
     response_id = getattr(response, "response_id", _UNSET)
+    removed: Any = None
+    found = False
     with _RECORDED_MARKERS_LOCK:
         markers = _RECORDED_MARKERS.get(receipts)
-        if not markers:
-            return False
-        for idx, (kind, target) in enumerate(markers):
-            if kind == "response" and target is response:
-                del markers[idx]
-                return True
-            if kind == "output_item" and output and any(item is target for item in output):
-                del markers[idx]
-                return True
-            if kind == "empty_response_id" and not output and response_id == target:
-                del markers[idx]
-                return True
-    return False
+        if markers:
+            for idx, (kind, target) in enumerate(markers):
+                if kind == "response" and target is response:
+                    removed = markers[idx]
+                    del markers[idx]
+                    found = True
+                    break
+                if kind == "output_item" and output and any(item is target for item in output):
+                    removed = markers[idx]
+                    del markers[idx]
+                    found = True
+                    break
+                if kind == "empty_response_id" and not output and response_id == target:
+                    removed = markers[idx]
+                    del markers[idx]
+                    found = True
+                    break
+    del removed
+    return found
 
 
 def receipt_hooks(receipts: CallReceipts, **extra: Any) -> Any:
@@ -432,11 +448,11 @@ class _AsyncStream:
 
     def __init__(
         self,
-        start_fn: Callable[[], tuple[Any, Callable[[tuple[Any, Any], Any], None]]],
+        start_fn: Callable[[], tuple[Any, Callable[..., None]]],
     ) -> None:
         self._start_fn = start_fn
         self._stream: Any = None
-        self._finish_fn: Callable[[tuple[Any, Any], Any], None] | None = None
+        self._finish_fn: Callable[..., None] | None = None
         self._usage: tuple[Any, Any] = (None, None)
         self._terminal_response: Any = None
         self._started = False
@@ -456,12 +472,12 @@ class _AsyncStream:
             self._stream = raw.__aiter__()
         return self._stream
 
-    def _record_once(self) -> None:
+    def _record_once(self, *, defer: bool = False) -> None:
         if self._recorded:
             return
         self._recorded = True
         if self._finish_fn is not None and (self._completed or self._yielded):
-            self._finish_fn(self._usage, self._terminal_response)
+            self._finish_fn(self._usage, self._terminal_response, defer=defer)
 
     async def _close_inner(self) -> None:
         aclose = getattr(self._stream, "aclose", None)
@@ -488,6 +504,8 @@ class _AsyncStream:
             event_response = getattr(event, "response", None)
             if event_response is not None:
                 self._terminal_response = event_response
+            self._completed = True
+            self._record_once()
         return event
 
     async def aclose(self) -> None:
@@ -504,7 +522,7 @@ class _AsyncStream:
 
     def __del__(self) -> None:
         try:
-            self._record_once()
+            self._record_once(defer=True)
         except Exception:
             pass
 
@@ -520,9 +538,9 @@ def _receipt_proxy_class() -> type[Any]:
             return self._target()[0]
 
         def _record_call(self, settings: Resolved | NodeSettings, *, tokens_in: int | None,
-                         tokens_out: int | None, extra: Mapping[str, Any]) -> None:
+                         tokens_out: int | None, extra: Mapping[str, Any], context: Any = None) -> None:
             self._receipts._record_settings(settings, self._node, tokens_in=tokens_in, tokens_out=tokens_out,
-                                            extra=extra)
+                                            extra=extra, context=context)
 
         def __getattr__(self, name: str) -> Any:
             if name == "inner" or name.startswith("_"):
@@ -541,21 +559,29 @@ def _receipt_proxy_class() -> type[Any]:
             return response
 
         def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
-            def start() -> tuple[Any, Callable[[tuple[Any, Any], Any], None]]:
+            def start() -> tuple[Any, Callable[..., None]]:
                 inner, settings, receipt_extra = self._target()
+                otel_context = _current_otel_context()
                 call_args, call_kwargs = _with_model_settings(
                     args, kwargs, settings.max_tokens, clear_reasoning=settings.reasoning_effort is None,
                 )
 
-                def finish(usage: tuple[Any, Any], terminal_response: Any) -> None:
-                    self._record_call(settings, tokens_in=usage[0], tokens_out=usage[1], extra=receipt_extra)
-                    if terminal_response is not None:
-                        output = getattr(terminal_response, "output", None)
-                        if output:
-                            _mark_proxy_recorded(self._receipts, "output_item", output[0])
-                        else:
-                            _mark_proxy_recorded(self._receipts, "empty_response_id",
-                                                 getattr(terminal_response, "id", _UNSET))
+                def finish(usage: tuple[Any, Any], terminal_response: Any, *, defer: bool = False) -> None:
+                    def commit() -> None:
+                        self._record_call(settings, tokens_in=usage[0], tokens_out=usage[1], extra=receipt_extra,
+                                          context=otel_context)
+                        if terminal_response is not None:
+                            output = getattr(terminal_response, "output", None)
+                            if output:
+                                _mark_proxy_recorded(self._receipts, "output_item", output[0])
+                            else:
+                                _mark_proxy_recorded(self._receipts, "empty_response_id",
+                                                     getattr(terminal_response, "id", _UNSET))
+
+                    if defer:
+                        self._receipts._defer(commit)
+                    else:
+                        commit()
 
                 return inner.stream_response(*call_args, **call_kwargs), finish
 
@@ -635,11 +661,13 @@ def stepdown_model(resolved: Resolved, receipts: CallReceipts, *,
 
         @property
         def stepdown_turn(self) -> int | None:
+            self._receipts._drain()
             with self._lock:
                 return self._stepdown_turn
 
         @property
         def model(self) -> str:
+            self._receipts._drain()
             with self._lock:
                 return cheap_settings.model_id if self._stepdown_turn is not None else strong_settings.model_id
 
@@ -657,42 +685,47 @@ def stepdown_model(resolved: Resolved, receipts: CallReceipts, *,
             receipt["stepdown_turn"] = self._stepdown_turn
 
         def _record_call(self, settings: Resolved | NodeSettings, *, tokens_in: int | None,
-                         tokens_out: int | None, extra: Mapping[str, Any]) -> None:
+                         tokens_out: int | None, extra: Mapping[str, Any], context: Any = None) -> None:
             if extra.get("routing_step") == "cheap_stepdown":
+                self._receipts._drain()
                 with self._lock:
                     self._receipts._record_settings(
                         settings, self._node, tokens_in=tokens_in, tokens_out=tokens_out,
-                        on_index=self._set_turn, extra=extra,
+                        on_index=self._set_turn, extra=extra, context=context, drain=False,
                     )
                 return
             self._receipts._record_settings(
-                settings, self._node, tokens_in=tokens_in, tokens_out=tokens_out, extra=extra,
+                settings, self._node, tokens_in=tokens_in, tokens_out=tokens_out, extra=extra, context=context,
             )
 
         def _target(self) -> tuple[Any, Resolved | NodeSettings, dict[str, Any]]:
-            with self._lock:
-                if self._stepdown_turn is not None:
+            while True:
+                self._receipts._drain()
+                with self._lock:
+                    if self._stepdown_turn is not None:
+                        return (
+                            self._model_for(False),
+                            cheap_settings,
+                            {"routing_mode": routing.mode, "routing_step": "cheap_stepdown"},
+                        )
+                    existing, has_pending = self._receipts._snapshot()
+                    if has_pending and not self._receipts._is_draining():
+                        continue
+                    index = len(existing)
+                    prev_tokens = 0 if index == 0 else _receipt_tokens(existing[-1])
+                    decision = stepdown_allowed(index, prev_tokens, routing)
+                    if decision.allowed:
+                        return (
+                            self._model_for(False),
+                            cheap_settings,
+                            {"routing_mode": routing.mode, "routing_step": decision.routing_step},
+                        )
                     return (
-                        self._model_for(False),
-                        cheap_settings,
-                        {"routing_mode": routing.mode, "routing_step": "cheap_stepdown"},
+                        self._model_for(True),
+                        strong_settings,
+                        {"routing_mode": routing.mode, "routing_step": decision.routing_step,
+                         "stepdown_reason": decision.reason},
                     )
-                existing = self._receipts.receipts()
-                index = len(existing)
-                prev_tokens = 0 if index == 0 else _receipt_tokens(existing[-1])
-                decision = stepdown_allowed(index, prev_tokens, routing)
-                if decision.allowed:
-                    return (
-                        self._model_for(False),
-                        cheap_settings,
-                        {"routing_mode": routing.mode, "routing_step": decision.routing_step},
-                    )
-                return (
-                    self._model_for(True),
-                    strong_settings,
-                    {"routing_mode": routing.mode, "routing_step": decision.routing_step,
-                     "stepdown_reason": decision.reason},
-                )
 
     return StepdownModel()
 

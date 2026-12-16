@@ -43,10 +43,12 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 import math
 import os
 import re
 import threading
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
@@ -515,11 +517,49 @@ class CallReceipts:
     def __init__(self) -> None:
         self._calls: list[dict[str, Any]] = []
         self._lock = threading.Lock()
+        # Lock order: _drain_lock -> StepdownModel._lock -> _lock -> _RECORDED_MARKERS_LOCK.
+        self._drain_lock = threading.Lock()
+        self._pending: deque[Callable[[], None]] = deque()
+        self._draining = threading.local()
+
+    def _is_draining(self) -> bool:
+        return bool(getattr(self._draining, "active", False))
+
+    def _defer(self, callback: Callable[[], None]) -> None:
+        """Queue a deferred recording callback without acquiring any lock (safe from ``__del__``)."""
+        self._pending.append(callback)
+
+    def _drain(self) -> None:
+        """Run queued deferred callbacks iteratively outside ``_lock`` and serialized across threads."""
+        if self._is_draining():
+            return
+        with self._drain_lock:
+            self._draining.active = True
+            try:
+                while True:
+                    try:
+                        callback = self._pending.popleft()
+                    except IndexError:
+                        break
+                    try:
+                        callback()
+                    except Exception:
+                        logging.getLogger("humax_overrides").warning(
+                            "humax_overrides could not flush deferred call receipt", exc_info=True,
+                        )
+            finally:
+                self._draining.active = False
+
+    def _snapshot(self) -> tuple[list[dict[str, Any]], bool]:
+        """Return ``(receipts_copy, has_pending)`` under ``_lock`` without draining."""
+        with self._lock:
+            return [dict(c) for c in self._calls], bool(self._pending)
 
     def _record(self, node: str, model_id: str, *, tokens_in: int | None, tokens_out: int | None,
                 max_tokens: int | None = None, reasoning_effort: str | None = None, span: Any = None,
                 on_index: Callable[[dict[str, Any]], None] | None = None,
-                extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                extra: Mapping[str, Any] | None = None, context: Any = None,
+                drain: bool = True) -> dict[str, Any]:
         if not isinstance(node, str) or not node or not isinstance(model_id, str) or not model_id:
             raise ValueError("A call receipt needs a node name and a model ID.")
         receipt: dict[str, Any] = {"node": node, "model_id": model_id, "tokens_in": _count(tokens_in),
@@ -527,12 +567,14 @@ class CallReceipts:
                                    "reasoning_effort": reasoning_effort}
         if extra:
             receipt.update(extra)
+        if drain:
+            self._drain()
         with self._lock:
             receipt["index"] = len(self._calls)
             if on_index is not None:
                 on_index(receipt)
             self._calls.append(receipt)
-        _set_call_attributes(receipt, span)
+        _set_call_attributes(receipt, span, context=context)
         return receipt
 
     def record(self, node: str, model_id: str, *, tokens_in: int | None, tokens_out: int | None,
@@ -550,10 +592,11 @@ class CallReceipts:
     def _record_settings(self, settings: Resolved | NodeSettings, node: str, *, tokens_in: int | None,
                          tokens_out: int | None, span: Any = None,
                          on_index: Callable[[dict[str, Any]], None] | None = None,
-                         extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                         extra: Mapping[str, Any] | None = None, context: Any = None,
+                         drain: bool = True) -> dict[str, Any]:
         return self._record(node, settings.model_id, tokens_in=tokens_in, tokens_out=tokens_out,
                             max_tokens=settings.max_tokens, reasoning_effort=settings.reasoning_effort, span=span,
-                            on_index=on_index, extra=extra)
+                            on_index=on_index, extra=extra, context=context, drain=drain)
 
     def record_settings(self, settings: Resolved | NodeSettings, node: str, *, tokens_in: int | None,
                         tokens_out: int | None, span: Any = None, **extra: Any) -> dict[str, Any]:
@@ -562,19 +605,35 @@ class CallReceipts:
                                      extra=extra)
 
     def receipts(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return [dict(c) for c in self._calls]
+        while True:
+            self._drain()
+            snapshot, has_pending = self._snapshot()
+            if not has_pending or self._is_draining():
+                return snapshot
 
     def __len__(self) -> int:
-        with self._lock:
-            return len(self._calls)
+        while True:
+            self._drain()
+            with self._lock:
+                count = len(self._calls)
+                if not self._pending or self._is_draining():
+                    return count
 
 
 def _count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
-def _set_call_attributes(receipt: Mapping[str, Any], span: Any) -> None:
+def _current_otel_context() -> Any:
+    """Return the active OpenTelemetry context, or None if OpenTelemetry is not installed."""
+    try:
+        from opentelemetry import context as otel_context
+    except ImportError:
+        return None
+    return otel_context.get_current()
+
+
+def _set_call_attributes(receipt: Mapping[str, Any], span: Any, *, context: Any = None) -> None:
     attributes = {"aq.call.index": receipt["index"], "aq.call.node": receipt["node"],
                   "aq.call.model_id": receipt["model_id"]}
     for key in ("tokens_in", "tokens_out", "max_tokens", "reasoning_effort"):
@@ -599,7 +658,10 @@ def _set_call_attributes(receipt: Mapping[str, Any], span: Any) -> None:
         from opentelemetry import trace
     except ImportError:
         return
-    with trace.get_tracer("humax_overrides").start_as_current_span("aq.model_call") as own:
+    tracer = trace.get_tracer("humax_overrides")
+    cm = (tracer.start_as_current_span("aq.model_call") if context is None
+          else tracer.start_as_current_span("aq.model_call", context=context))
+    with cm as own:
         for key, value in attributes.items():
             own.set_attribute(key, value)
 
@@ -990,11 +1052,11 @@ def resolve(
     raw = payload.get("aq_overrides") if isinstance(payload, Mapping) else None
     if raw is None or raw == {}:
         return defaults
-    if not isinstance(raw, Mapping):
-        raise OverrideError("aq_overrides must be an object.")
     if not overrides_enabled(env):
         return replace(defaults, overrides_ignored=True,
-                       caller_context_status="ignored" if "caller_context" in raw else None)
+                       caller_context_status="ignored" if isinstance(raw, Mapping) and "caller_context" in raw else None)
+    if not isinstance(raw, Mapping):
+        raise OverrideError("aq_overrides must be an object.")
     unknown = sorted(str(k) for k in raw if k not in ALLOWED_KEYS)
     if unknown:
         raise OverrideError(f"Unknown aq_overrides key {', '.join(unknown)}. "
