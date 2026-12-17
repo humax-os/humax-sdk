@@ -1,7 +1,7 @@
 name: Release
 
-# Manual-only release workflow for PyPI packages using Trusted Publishing (OIDC).
-# No PyPI tokens or passwords are stored or passed.
+# Manual-only release workflow for the PyPI and npm packages, using Trusted
+# Publishing (OIDC). No registry tokens or passwords are stored or passed.
 #
 # Initial PyPI bootstrap (two-step, required because PyPI allows only one
 # pending trusted publisher at a time per (owner, repo, workflow, environment)):
@@ -14,15 +14,23 @@ name: Release
 #   3. On later releases, both projects share that trusted publisher, so
 #      package = all works in a single run (or pick one package to publish alone).
 #
-# @humax-os/sdk is intentionally excluded here for the initial release: npm
-# Trusted Publishing requires the package to exist on npmjs.com first, so the
-# first version must be published manually before adding a trusted publisher.
+# npm (@humax-os/sdk):
+#   Version 0.1.0 was published by hand because npm Trusted Publishing needs the
+#   package to exist first. Before an npm release, open the package settings on
+#   https://www.npmjs.com/package/@humax-os/sdk/access and add a GitHub Actions
+#   trusted publisher (Organization: humax-os, Repository: humax-sdk, Workflow:
+#   release.yml, Environment: release) that allows npm publish. npm drops a new
+#   trusted publisher if it does not publish within 2 days, so add it shortly
+#   before you run this workflow with package = @humax-os/sdk.
+#   The publish step needs npm 11.5.1 or newer and Node.js 22.14.0 or newer.
+#
+# package = all releases the two PyPI packages. @humax-os/sdk is released on its own.
 
 on:
   workflow_dispatch:
     inputs:
       package:
-        description: Package(s) to build and publish to PyPI
+        description: Package(s) to build and publish (all = both PyPI packages)
         required: true
         type: choice
         default: humax-sdk
@@ -30,6 +38,7 @@ on:
           - humax-sdk
           - humax-overrides
           - all
+          - "@humax-os/sdk"
 
 permissions:
   contents: read
@@ -140,3 +149,87 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/
+
+  build-npm-sdk:
+    name: Build @humax-os/sdk package
+    if: ${{ inputs.package == '@humax-os/sdk' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install dependencies
+        working-directory: typescript
+        run: npm ci
+      - name: Typecheck, test and build
+        working-directory: typescript
+        run: npm run check
+      - name: Check that this version is not on npm yet
+        working-directory: typescript
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          if [ -n "$(npm view "@humax-os/sdk@${version}" version 2>/dev/null)" ]; then
+            echo "::error::@humax-os/sdk ${version} is already on npm. Raise the version in typescript/package.json first."
+            exit 1
+          fi
+      - name: Pack the package
+        working-directory: typescript
+        run: |
+          mkdir -p ../npm-dist
+          npm pack --pack-destination ../npm-dist
+      - name: Upload @humax-os/sdk package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: humax-os-sdk-npm
+          path: npm-dist/
+          if-no-files-found: error
+
+  publish-npm-sdk:
+    name: Publish @humax-os/sdk to npm
+    needs: build-npm-sdk
+    if: ${{ success() && inputs.package == '@humax-os/sdk' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: release
+      url: https://www.npmjs.com/package/@humax-os/sdk
+    permissions:
+      id-token: write
+    steps:
+      - name: Download @humax-os/sdk package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: humax-os-sdk-npm
+          path: npm-dist/
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+      - name: Check the npm version
+        run: |
+          node -e '
+            const [major, minor, patch] = process.argv[1].split(".").map(Number);
+            const tooOld = major < 11 || (major === 11 && (minor < 5 || (minor === 5 && patch < 1)));
+            if (tooOld) {
+              console.error(`npm ${process.argv[1]} is older than 11.5.1, which Trusted Publishing needs.`);
+              process.exit(1);
+            }
+          ' "$(npm --version)"
+      - name: Publish @humax-os/sdk via npm Trusted Publishing
+        run: |
+          shopt -s nullglob
+          files=(npm-dist/*.tgz)
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo "::error::Expected one package file in npm-dist, found ${#files[@]}."
+            exit 1
+          fi
+          npm publish "${files[0]}" --access public
