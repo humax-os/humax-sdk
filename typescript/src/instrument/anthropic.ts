@@ -561,8 +561,20 @@ function finished(result: any, call: Call, params: Obj): any {
 function tapSseProps(props: any, call: Call, isSettled: () => boolean): void {
   const body = props?.response?.body;
   if (!body || typeof body.getReader !== "function") return;
-  const acc = new Accumulator(), decoder = new TextDecoder("utf-8"), reader = body.getReader();
-  let text = "", isErrEvent = false, sseError: unknown;
+  const desc = Object.getOwnPropertyDescriptor(props.response, "body");
+  if (desc && !desc.configurable) {
+    if (!isSettled()) call.finish(undefined);
+    return;
+  }
+  let reader: any;
+  try {
+    reader = body.getReader();
+  } catch {
+    if (!isSettled()) call.finish(undefined);
+    return;
+  }
+  const acc = new Accumulator(), decoder = new TextDecoder("utf-8");
+  let text = "", isErrEvent = false, sseError: unknown, installed = false, aborted = false;
   const parseLine = (line: string): void => {
     if (line.startsWith("event:")) isErrEvent = line.slice(6).trim() === "error";
     else if (line.startsWith("data:")) {
@@ -578,33 +590,56 @@ function tapSseProps(props: any, call: Call, isSettled: () => boolean): void {
       isErrEvent = false;
     }
   };
-  const feed = (chunk?: Uint8Array, flush = false): void => {
-    text += chunk ? decoder.decode(chunk, { stream: !flush }) : flush ? decoder.decode() : "";
-    for (let nl: number; (nl = text.indexOf("\n")) >= 0; text = text.slice(nl + 1)) {
-      parseLine(text.slice(0, nl).replace(/\r$/, ""));
+  const feed = (chunk?: unknown, flush = false): void => {
+    try {
+      if (typeof chunk === "string") text += chunk;
+      else if (chunk) text += decoder.decode(chunk as Uint8Array, { stream: !flush });
+      else if (flush) {
+        try { text += decoder.decode(); } catch { /* ignore trailing decoder failure */ }
+      }
+      for (let nl: number; (nl = text.indexOf("\n")) >= 0; text = text.slice(nl + 1)) {
+        parseLine(text.slice(0, nl).replace(/\r$/, ""));
+      }
+      if (flush && text) { parseLine(text.replace(/\r$/, "")); text = ""; }
+    } catch {
+      // Telemetry decoding errors must never break the caller's stream.
     }
-    if (flush && text) { parseLine(text.replace(/\r$/, "")); text = ""; }
   };
   const done = (err?: unknown): void => {
-    if (isSettled()) return;
+    if (aborted || isSettled()) return;
     feed(undefined, true);
-    const failure = err ?? sseError;
-    if (failure && !(failure instanceof Error && failure.name === "AbortError")) call.fail(failure, acc.result());
+    const isAbort = err instanceof Error && err.name === "AbortError";
+    const failure = (!isAbort ? err : undefined) ?? sseError;
+    if (failure) call.fail(failure, acc.result());
     else call.finish(acc.result());
   };
   const wrapped = new ReadableStream({
     async pull(ctrl) {
+      if (!installed || aborted) return;
+      let step: any;
       try {
-        const step = await reader.read();
-        if (step.done) { done(); ctrl.close(); return; }
-        feed(step.value);
-        ctrl.enqueue(step.value);
-      } catch (err) { done(err); ctrl.error(err); }
+        step = await reader.read();
+      } catch (err) {
+        if (!aborted) { done(err); ctrl.error(err); }
+        return;
+      }
+      if (step.done) { done(); ctrl.close(); return; }
+      feed(step.value);
+      ctrl.enqueue(step.value);
     },
-    async cancel(reason) { try { await reader.cancel(reason); } finally { done(reason); } },
-  });
-  try { Object.defineProperty(props.response, "body", { value: wrapped, configurable: true }); }
-  catch { reader.releaseLock(); }
+    async cancel(reason) {
+      if (!installed || aborted) return;
+      try { await reader.cancel(reason); } finally { done(reason); }
+    },
+  }, { highWaterMark: 0 });
+  try {
+    Object.defineProperty(props.response, "body", { value: wrapped, configurable: true });
+    installed = true;
+  } catch {
+    aborted = true;
+    try { reader.releaseLock(); } catch { /* ignore lock release failure */ }
+    if (!isSettled()) call.finish(undefined);
+  }
 }
 
 /**
@@ -751,13 +786,18 @@ export function wrapAnthropic<T extends AnthropicLike>(client: T, options: WrapA
   const betaMessages: any = client?.beta?.messages;
   const betaNeedsWrap = betaMessages && typeof betaMessages.create === "function" && !betaMessages[WRAPPED];
   if (messages[WRAPPED] && !betaNeedsWrap) return client;
-  const fingerprintAttrs = options.fingerprint !== undefined ? fingerprintAttributes(options.fingerprint) : undefined;
+  const snapshot: WrapAnthropicOptions = { ...options };
+  if (isObj(snapshot.fingerprint)) {
+    const proto = Object.getPrototypeOf(snapshot.fingerprint);
+    if (proto === Object.prototype || proto === null) snapshot.fingerprint = { ...snapshot.fingerprint };
+  }
+  const fingerprintAttrs = snapshot.fingerprint !== undefined ? fingerprintAttributes(snapshot.fingerprint) : undefined;
   const found = findClient(client);
   const [provider, region] = (found && kindOf(found)) || [];
   const cfg: Config = {
-    ...options,
-    provider: options.provider || provider,
-    region: options.region || region,
+    ...snapshot,
+    provider: snapshot.provider || provider,
+    region: snapshot.region || region,
     fingerprintAttrs,
   };
   wrapMessages(messages, cfg);
@@ -773,7 +813,7 @@ export function wrapAnthropic<T extends AnthropicLike>(client: T, options: WrapA
   if (found === client && typeof withOptions === "function") {
     // A client made with withOptions keeps the wrapper and its settings.
     (client as AnthropicLike).withOptions = function (this: unknown, ...args: any[]) {
-      return wrapAnthropic(withOptions.apply(this, args), options);
+      return wrapAnthropic(withOptions.apply(this, args), snapshot);
     };
   }
   return client;

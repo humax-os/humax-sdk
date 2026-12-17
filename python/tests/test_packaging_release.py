@@ -15,7 +15,7 @@ PACKAGES_ROOT = SDK_ROOT.parent
 TS_ROOT = PACKAGES_ROOT / ("aq-sdk-ts" if (PACKAGES_ROOT / "aq-sdk-ts").is_dir() else "typescript")
 OVERRIDES_ROOT = PACKAGES_ROOT / ("aq-overrides" if (PACKAGES_ROOT / "aq-overrides").is_dir() else "overrides")
 WHEEL = (
-    PACKAGES_ROOT.parent / "apps/web-ui/public/sdk/humax_sdk-0.1.0-py3-none-any.whl"
+    PACKAGES_ROOT.parent / "apps/web-ui/public/sdk/humax_sdk-0.1.1-py3-none-any.whl"
     if PACKAGES_ROOT.name == "packages"
     else None
 )

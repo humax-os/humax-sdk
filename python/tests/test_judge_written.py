@@ -82,3 +82,31 @@ def test_no_written_answers_sends_nothing(client, monkeypatch):
 def test_needs_a_local_check(client):
     with pytest.raises(HumaxError, match="local_scorers"):
         Eval.judge_written(TASK, local_scorers={}, client=client)
+
+
+def test_judge_written_encodes_task_id_and_rejects_invalid_ids(client, monkeypatch):
+    get_paths, post_paths = [], []
+    real_get = client.get
+
+    def get(path, **params):
+        if path.startswith("/v1/agent-tasks/"):
+            get_paths.append(path)
+            return {"scorer_id": SC3, "check_sha256": "a" * 64, "answers": answers()[:1]}
+        return real_get(path, **params)
+
+    def post(path, body, **kw):
+        post_paths.append(path)
+        return {"recorded": len(body["verdicts"])}
+
+    monkeypatch.setattr(client, "get", get)
+    monkeypatch.setattr(client, "post", post)
+    Eval.judge_written("../t/1?x=2#f", local_scorers={"Intensity band": lambda **kw: True},
+                       client=client, out=io.StringIO())
+    assert get_paths == ["/v1/agent-tasks/..%2Ft%2F1%3Fx%3D2%23f/written-answers"]
+    assert post_paths == ["/v1/agent-tasks/..%2Ft%2F1%3Fx%3D2%23f/written-answers/verdicts"]
+
+    for bad in ("", ".", "..", "bad\nid", "bad\x00id"):
+        with pytest.raises(HumaxError, match="task_id"):
+            Eval.judge_written(bad, local_scorers={"Intensity band": lambda **kw: True},
+                               client=client, out=io.StringIO())
+    assert len(get_paths) == 1 and len(post_paths) == 1

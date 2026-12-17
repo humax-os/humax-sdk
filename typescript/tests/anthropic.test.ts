@@ -635,6 +635,173 @@ describe("wrapAnthropic", () => {
       { role: "assistant", parts: [{ type: "text", content: "Category: travel" }], finish_reason: "end_turn" },
     ]);
   });
+
+  it("snapshots wrapAnthropic options and fingerprint for withOptions clones", async () => {
+    const fp = aq.fingerprint({ prompt: SYSTEM, model: MODEL });
+    const expectedPromptHash = fp.prompt;
+    const opts: aq.WrapAnthropicOptions = {
+      agentName: "orig-agent",
+      redact: (text) => text.replace(QUESTION, "[HIDDEN]"),
+      fingerprint: fp,
+    };
+    const wrapped = aq.wrapAnthropic(sdkClient(), opts);
+    opts.agentName = "mutated-agent";
+    opts.redact = undefined;
+    fp.prompt = "corrupted-hash";
+
+    const derived = wrapped.withOptions({ timeout: 5_000 });
+    await derived.messages.create(PARAMS);
+    const span = only();
+    expect(span.attributes["gen_ai.agent.name"]).toBe("orig-agent");
+    expect(span.attributes["aq.fingerprint.prompt"]).toBe(expectedPromptHash);
+    expect(JSON.stringify(span.attributes["gen_ai.input.messages"])).toContain("[HIDDEN]");
+    expect(JSON.stringify(span.attributes["gen_ai.input.messages"])).not.toContain(QUESTION);
+
+    exporter.reset();
+    const opts2: aq.WrapAnthropicOptions = {
+      agentName: "second-agent",
+      fingerprint: aq.fingerprint({ model: MODEL }),
+    };
+    const wrapped2 = aq.wrapAnthropic(sdkClient(), opts2);
+    opts2.fingerprint = { version: 2 } as any;
+    await wrapped2.withOptions({ timeout: 5_000 }).messages.create(PARAMS);
+    expect(only().attributes["gen_ai.agent.name"]).toBe("second-agent");
+  });
+
+  it("does not let AbortError shadow an earlier SSE error event in _responseProps", async () => {
+    const encoder = new TextEncoder();
+    const abortErr = new Error("caller aborted");
+    abortErr.name = "AbortError";
+
+    const streamClient = (withErrorEvent: boolean) => {
+      const fake = fakeClient(() => {
+        const p: any = Promise.resolve();
+        p._responseProps = async () => ({
+          response: new Response(new ReadableStream<Uint8Array>({
+            start(ctrl) {
+              if (withErrorEvent) {
+                ctrl.enqueue(encoder.encode('event: error\ndata: {"type":"error","error":{"message":"overloaded"}}\n\n'));
+              } else {
+                ctrl.enqueue(encoder.encode('event: ping\ndata: {"type":"ping"}\n\n'));
+              }
+            },
+          })),
+        });
+        return p;
+      });
+      return aq.wrapAnthropic(fake);
+    };
+
+    const propsErr = await streamClient(true).messages.create({ ...PARAMS, stream: true })._responseProps();
+    const readerErr = propsErr.response.body.getReader();
+    await readerErr.read();
+    await readerErr.cancel(abortErr);
+    const errSpan = only();
+    expect(errSpan.status.code).toBe(SpanStatusCode.ERROR);
+    expect(JSON.stringify(errSpan.events)).toContain("overloaded");
+
+    exporter.reset();
+    const propsClean = await streamClient(false).messages.create({ ...PARAMS, stream: true })._responseProps();
+    const readerClean = propsClean.response.body.getReader();
+    await readerClean.read();
+    await readerClean.cancel(abortErr);
+    expect(only().status.code).toBe(SpanStatusCode.UNSET);
+  });
+
+  it("finishes cleanly when _responseProps response.body is non-configurable or non-extensible", async () => {
+    const encoder = new TextEncoder();
+    const payload = rawSseText();
+    const makeStream = () => new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(encoder.encode(payload));
+        ctrl.close();
+      },
+    });
+    const runWithResponse = async (response: object) => {
+      const wrapped = aq.wrapAnthropic(fakeClient(() => {
+        const p: any = Promise.resolve();
+        p._responseProps = async () => ({ response });
+        return p;
+      }));
+      const props = await wrapped.messages.create({ ...PARAMS, stream: true })._responseProps();
+      const reader = props.response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      for (;;) {
+        const step = await reader.read();
+        if (step.done) break;
+        chunks.push(step.value);
+      }
+      return new TextDecoder().decode(Buffer.concat(chunks));
+    };
+
+    const nonConfigurable: Record<string, unknown> = {};
+    Object.defineProperty(nonConfigurable, "body", { value: makeStream(), configurable: false });
+    expect(await runWithResponse(nonConfigurable)).toBe(payload);
+    expect(only().status.code).toBe(SpanStatusCode.UNSET);
+
+    exporter.reset();
+    const nonExtensible = Object.preventExtensions(new Response(makeStream()));
+    expect(await runWithResponse(nonExtensible)).toBe(payload);
+    expect(only().status.code).toBe(SpanStatusCode.UNSET);
+  });
+
+  it("handles string and undecodable chunks in _responseProps without breaking the stream", async () => {
+    const sse = rawSseText();
+    const midpoint = Math.floor(sse.length / 2);
+    const wrappedStr = aq.wrapAnthropic(fakeClient(() => {
+      const p: any = Promise.resolve();
+      p._responseProps = async () => ({
+        response: {
+          body: new ReadableStream<string>({
+            start(ctrl) {
+              ctrl.enqueue(sse.slice(0, midpoint));
+              ctrl.enqueue(sse.slice(midpoint));
+              ctrl.close();
+            },
+          }),
+        },
+      });
+      return p;
+    }));
+    const propsStr = await wrappedStr.messages.create({ ...PARAMS, stream: true })._responseProps();
+    const readerStr = propsStr.response.body.getReader();
+    let collected = "";
+    for (;;) {
+      const step = await readerStr.read();
+      if (step.done) break;
+      collected += step.value;
+    }
+    expect(collected).toBe(sse);
+    expect(only().status.code).toBe(SpanStatusCode.UNSET);
+    expect(only().attributes["gen_ai.usage.output_tokens"]).toBe(12);
+
+    exporter.reset();
+    const weird = { unexpected: true };
+    const wrappedWeird = aq.wrapAnthropic(fakeClient(() => {
+      const p: any = Promise.resolve();
+      p._responseProps = async () => ({
+        response: {
+          body: new ReadableStream<unknown>({
+            start(ctrl) {
+              ctrl.enqueue(weird);
+              ctrl.close();
+            },
+          }),
+        },
+      });
+      return p;
+    }));
+    const propsWeird = await wrappedWeird.messages.create({ ...PARAMS, stream: true })._responseProps();
+    const readerWeird = propsWeird.response.body.getReader();
+    const items: unknown[] = [];
+    for (;;) {
+      const step = await readerWeird.read();
+      if (step.done) break;
+      items.push(step.value);
+    }
+    expect(items).toEqual([weird]);
+    expect(only().status.code).toBe(SpanStatusCode.UNSET);
+  });
 });
 
 function rawSseText(list: Array<Record<string, any>> = EVENTS): string {

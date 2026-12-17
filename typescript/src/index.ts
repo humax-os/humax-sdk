@@ -47,7 +47,7 @@ export {
   type AnthropicLike, type Framework, type InstrumentOptions, type MessagesLike, type ModelCallOptions,
   type ToolCallOptions, type WrapAnthropicOptions,
 } from "./instrument/index.js";
-export { flush, span, spanProcessor, traced } from "./tracing.js";
+export { flush, shutdown, span, spanProcessor, traced } from "./tracing.js";
 export type * from "./types.js";
 export { VERSION } from "./version.js";
 
@@ -64,11 +64,14 @@ export interface InitOptions {
   traces?: boolean;
 }
 
-/** Set the project, key and address. Starts sending OpenTelemetry spans to Humax OS unless `traces` is false. */
+/**
+ * Set the project, key and address. Starts sending OpenTelemetry spans to Humax OS unless `traces` is false.
+ * Note: OpenTelemetry's global tracer provider keeps its initial `service.name` resource if `project` changes later.
+ */
 export function init(options: InitOptions = {}): Config {
   const config = build(options.project, options.apiKey, options.endpoint, options.uiUrl);
-  setConfig(config);
   if (options.traces ?? true) setup(config);
+  setConfig(config);
   return config;
 }
 

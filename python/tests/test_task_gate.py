@@ -102,6 +102,7 @@ def test_one_must_pass_failure_blocks_and_reports_the_exact_server_bound(client,
     {"status": "unknown"}, {"status": "not_evaluable"}, {"status": "unrecognized"},
     {"experiment_id": "another-experiment"}, {"bar_version": None}, {"bar_version": True},
     {"thresholds": []}, {"acceptance_reason": "held_out_required"},
+    {"adopt_waits_for": "pending"}, {"adopt_waits_for": {"pending": True}}, {"adopt_waits_for": 123},
     {"requirements": [{"code": "slice_coverage", "status": "unknown"}]},
     {"thresholds": [{"metric": "must_pass", "status": "meets", "failures": 1}]},
     {"thresholds": [{"metric": "quality", "status": "unknown"}]},
@@ -110,6 +111,10 @@ def test_unknown_incomplete_or_conflicting_task_evidence_cannot_pass(client, tas
     task_gate.task_verdict.update(deepcopy(change))
     code, output, _ = run(client, "--compare-to", "current", "--task", TASK, "--json")
     assert code == 3 and json.loads(output)["reason"]
+    if "adopt_waits_for" in change:
+        assert report.task_lines({"id": TASK, "name": "Answer questions"}, task_gate.task_verdict)
+        assert report.junit_xml({"exit_code": 3, "task": {"id": TASK, "name": "Answer questions"},
+                                 "task_verdict": task_gate.task_verdict})
 
 
 def test_unavailable_task_verdict_keeps_the_run_without_retrying_it(client, task_gate, tmp_path):

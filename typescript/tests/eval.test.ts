@@ -133,6 +133,13 @@ describe("Eval", () => {
     expect(most).toBe(2);
   });
 
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "2" as unknown as number, null as unknown as number])(
+    "rejects non-finite or non-number concurrency: %s",
+    (concurrency) => {
+      expect(() => new Eval({ dataset: "weather", task: (x) => x, concurrency })).toThrow(AQError);
+    },
+  );
+
   it("takes the version, repeats and scorers from the compare_to experiment", async () => {
     const aq = new FakeAQ();
     aq.base.dataset_version = 2;
@@ -187,7 +194,8 @@ describe("Eval", () => {
 
   it("lets a few task errors through with allowErrors", async () => {
     const aq = new FakeAQ();
-    aq.result.summary!.target_errors = 1;
+    Object.assign(aq.result.summary!, { ok: 2, target_errors: 1 });
+    aq.result.summary!.scorers![0].scored = 2;
     const result = await make(aq, { compareTo: "current", failOn: "regression", allowErrors: 1 })[0].run();
     expect(result.exitCode).toBe(0);
   });

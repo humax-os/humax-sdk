@@ -26,7 +26,7 @@ def _module() -> Any:
         return importlib.import_module("humax_overrides.anthropic")
     except ImportError as exc:
         raise HumaxError(f"Tracing a model call or a tool call needs a package that is not installed ({exc.name}).",
-                         "Copy the humax_overrides folder of the humax-overrides package next to your code.") from exc
+                         'Install it with: pip install "humax-overrides>=0.1.1".') from exc
 
 
 def model_call(payload: Any, **options: Any) -> Any:

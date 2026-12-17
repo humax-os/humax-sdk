@@ -272,6 +272,32 @@ describe("aq-js eval run", () => {
     expect(out).toContain("cancelled in AQ");
     expect(aq.calls.some(([m, p]) => m === "POST" && p.endsWith("/cancel"))).toBe(true);
   });
+
+  it.each([
+    ["--timeout=Infinity"],
+    ["--timeout=-Infinity"],
+    ["--timeout=NaN"],
+    ["--timeout=-1"],
+    ["--timeout=1e306"],
+    ["--poll=Infinity"],
+    ["--poll=-Infinity"],
+    ["--poll=NaN"],
+    ["--poll=-1"],
+    ["--poll=1e306"],
+  ])("rejects invalid decimal wait flag %s with exit 2 before calling API", async (flag) => {
+    const aq = new FakeAQ();
+    const [code, , err] = await run(aq, ["--scorer", "Short", flag]);
+    expect(code).toBe(2);
+    expect(err).toContain("invalid float value");
+    expect(aq.calls).toHaveLength(0);
+
+    const out = new Sink();
+    const gateErr = new Sink();
+    const gateCode = await main(["gate", "--experiment", RESULT, flag], { out, err: gateErr, client: fakeClient(aq), handleSignals: false });
+    expect(gateCode).toBe(2);
+    expect(gateErr.text).toContain("invalid float value");
+    expect(aq.calls).toHaveLength(0);
+  });
 });
 
 

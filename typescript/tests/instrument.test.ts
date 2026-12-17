@@ -1,11 +1,12 @@
-import { context, propagation, trace } from "@opentelemetry/api";
+import { context, propagation, SpanStatusCode, trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor, type ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import * as aq from "../src/index.js";
-import { resetInstrument } from "../src/instrument/index.js";
+import { resetInstrument, AgentsProcessor, makeHandlerClass } from "../src/instrument/index.js";
+import { messages as genaiMessages, sessionAttributes, text as genaiText } from "../src/instrument/genai.js";
 import { attributesOf as agentsAttributes } from "../src/instrument/openaiAgents.js";
 import { attributesOf as langgraphAttributes } from "../src/instrument/langgraph.js";
 
@@ -290,6 +291,116 @@ describe("instrument openai-agents", () => {
   it("refuses a framework it does not know", async () => {
     await expect(aq.instrument("crewai" as any)).rejects.toThrow(/langgraph or openai-agents/);
   });
+
+  it("never breaks traces or spans when telemetry data is unserializable or tracer methods throw", async () => {
+    const cyclicNull = Object.create(null);
+    cyclicNull.self = cyclicNull;
+    expect(genaiText(cyclicNull)).toBe("[unstringifiable]");
+
+    const cyclicArr: any[] = [];
+    cyclicArr.push(cyclicArr);
+    expect(genaiMessages(cyclicArr)).toEqual([]);
+
+    const cyclicChoice: any = {};
+    cyclicChoice.choices = [{ message: cyclicChoice }];
+    expect(genaiMessages(cyclicChoice)).toEqual([]);
+
+    const sharedMsg = { role: "user", content: "hi" };
+    expect(genaiMessages([sharedMsg, sharedMsg])).toHaveLength(2);
+
+    const processor = new AgentsProcessor();
+    const metadata = {
+      ok: "kept",
+      cyclic: cyclicNull,
+      get boom(): string { throw new Error("meta boom"); },
+    };
+    await expect(processor.onTraceStart({ traceId: "t1", name: "root", groupId: "g1", metadata }))
+      .resolves.toBeUndefined();
+
+    await processor.onSpanStart({
+      traceId: "t1", spanId: "s-agent", parentId: null,
+      spanData: { type: "agent", name: "A" },
+    });
+    const cyclicTools: any[] = [];
+    cyclicTools.push(cyclicTools);
+    await expect(processor.onSpanEnd({
+      traceId: "t1", spanId: "s-agent", parentId: null,
+      spanData: { type: "agent", name: "A", tools: cyclicTools, handoffs: [1n] },
+    })).resolves.toBeUndefined();
+
+    await processor.onSpanStart({
+      traceId: "t1", spanId: "s-llm", parentId: null,
+      spanData: { type: "generation", model: "gpt-x" },
+    });
+    await expect(processor.onSpanEnd({
+      traceId: "t1", spanId: "s-llm", parentId: null,
+      spanData: {
+        type: "generation", model: "gpt-x",
+        input: cyclicArr,
+        output: [{ type: "function_call", name: "f", arguments: { id: 1n } }],
+      },
+    })).resolves.toBeUndefined();
+
+    await processor.onTraceEnd({ traceId: "t1", name: "root" });
+    const finished = exporter.getFinishedSpans();
+    expect(finished.map((s) => s.name)).toContain("root");
+    expect(finished.map((s) => s.name)).toContain("A");
+    const rootSpan = byName(finished, "root");
+    expect(rootSpan.attributes["metadata.ok"]).toBe("kept");
+    expect(rootSpan.attributes["metadata.cyclic"]).toBe("[unstringifiable]");
+
+    // Throwing tracer/span hooks never reject and never leak maps or open spans.
+    let endCount = 0;
+    const makeFakeSpan = (throwOnSet: boolean, throwOnEnd: boolean) => ({
+      updateName() {},
+      setAttributes() { if (throwOnSet) throw new Error("setAttributes failed"); },
+      setAttribute() {},
+      setStatus() {},
+      end() {
+        endCount += 1;
+        if (throwOnEnd) throw new Error("end failed");
+      },
+      spanContext() { return { traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags: 1 }; },
+    });
+    const fakeSpans = [
+      makeFakeSpan(false, true),
+      makeFakeSpan(true, false),
+      makeFakeSpan(false, false),
+      makeFakeSpan(false, true),
+    ];
+    let idx = 0;
+    const flakyTracer = {
+      startSpan() { return fakeSpans[idx++]; },
+    } as any;
+    const flaky = new AgentsProcessor(flakyTracer);
+    await flaky.onTraceStart({ traceId: "ft1", name: "root", groupId: "fg1" });
+    await flaky.onSpanStart({ traceId: "ft1", spanId: "fs1", parentId: null, spanData: { type: "custom", name: "c1" } });
+    await expect(flaky.onSpanEnd({ traceId: "ft1", spanId: "fs1", parentId: null, spanData: { type: "custom", name: "c1" } }))
+      .resolves.toBeUndefined();
+    expect(endCount).toBe(1);
+    expect((flaky as any).spans.size).toBe(0);
+
+    await expect(flaky.onTraceEnd({ traceId: "ft1", name: "root" })).resolves.toBeUndefined();
+    expect((flaky as any).roots.size).toBe(0);
+    expect((flaky as any).sessions.size).toBe(0);
+
+    // shutdown ends remaining spans even if one throws, and clears spans, roots, and sessions.
+    await flaky.onTraceStart({ traceId: "ft2", name: "root2", groupId: "fg2" });
+    await flaky.onSpanStart({ traceId: "ft2", spanId: "fs2", parentId: null, spanData: { type: "custom", name: "c2" } });
+    endCount = 0;
+    await expect(flaky.shutdown()).resolves.toBeUndefined();
+    expect(endCount).toBe(2);
+    expect((flaky as any).spans.size).toBe(0);
+    expect((flaky as any).roots.size).toBe(0);
+    expect((flaky as any).sessions.size).toBe(0);
+
+    // startSpan throwing never rejects or leaks sessions.
+    const broken = new AgentsProcessor({ startSpan() { throw new Error("no span"); } } as any);
+    await expect(broken.onTraceStart({ traceId: "bt1", name: "r", groupId: "bg1" })).resolves.toBeUndefined();
+    await expect(broken.onSpanStart({ traceId: "bt1", spanId: "bs1", parentId: null, spanData: { type: "custom" } }))
+      .resolves.toBeUndefined();
+    expect((broken as any).sessions.size).toBe(0);
+  });
 });
 
 describe("instrument langgraph", () => {
@@ -342,5 +453,121 @@ describe("instrument langgraph", () => {
     expect(llmSpan.attributes["graph.node.id"]).toBe("answer");
     // Every span belongs to the one trace of the graph run.
     expect(new Set(spans.map((s) => s.spanContext().traceId)).size).toBe(1);
+  });
+
+  it("handles cyclic values, unserializable tags, throwing hooks, and late child runs", async () => {
+    const cyclicObj: Record<string, unknown> = { a: 1 };
+    cyclicObj.self = cyclicObj;
+    const cyclicArr: unknown[] = [1];
+    cyclicArr.push(cyclicArr);
+    const shared = { leaf: "ok" };
+
+    const attrs = langgraphAttributes({
+      id: "r-cyc", name: "Graph", run_type: "chain",
+      inputs: { obj: cyclicObj, arr: cyclicArr },
+      outputs: { left: shared, right: shared },
+    }, true);
+    expect(JSON.parse(String(attrs["input.value"]))).toEqual({
+      obj: { a: 1, self: "[Circular]" },
+      arr: [1, "[Circular]"],
+    });
+    expect(JSON.parse(String(attrs["output.value"]))).toEqual({
+      left: { leaf: "ok" },
+      right: { leaf: "ok" },
+    });
+
+    class FakeBase {}
+    const Handler = makeHandlerClass(FakeBase);
+    const handler = new Handler();
+
+    // Root and child: root finishes before child (late child must not re-insert sessions).
+    handler.onRunCreate({ id: "root-1", name: "Root", run_type: "chain" });
+    handler.onRunCreate({ id: "child-1", name: "Child", run_type: "chain", parent_run_id: "root-1" });
+    handler.onRunUpdate({ id: "root-1", name: "Root", run_type: "chain" });
+    expect(handler.sessions.size).toBe(0);
+    handler.onRunUpdate({
+      id: "child-1", name: "Child", run_type: "chain", parent_run_id: "root-1",
+      extra: { metadata: { thread_id: "late-thread" } },
+      tags: ["ok", 1n as any],
+      error: "child failed",
+    });
+    expect(handler.sessions.size).toBe(0);
+    expect(handler.spans.size).toBe(0);
+    const childSpan = byName(exporter.getFinishedSpans(), "Child");
+    expect(childSpan.attributes).not.toHaveProperty("tag.tags");
+    expect(childSpan.attributes["error.message"]).toBe("child failed");
+
+    // Throwing setAttributes still ends the span and cleans up root session.
+    let ended = 0;
+    const ThrowingHandler = makeHandlerClass(FakeBase, {
+      startSpan() {
+        return {
+          setAttributes() { throw new Error("boom"); },
+          setAttribute() {},
+          setStatus() {},
+          end() { ended += 1; },
+          spanContext() { return { traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags: 1 }; },
+        };
+      },
+    } as any);
+    const th = new ThrowingHandler();
+    th.onRunCreate({ id: "root-2", name: "Root2", run_type: "chain" });
+    th.sessions.set("root-2", "sess-2");
+    expect(() => th.onRunUpdate({ id: "root-2", name: "Root2", run_type: "chain" })).not.toThrow();
+    expect(ended).toBe(1);
+    expect(th.sessions.size).toBe(0);
+
+    // BigInt in LLM tool_calls arguments does not throw.
+    const llmAttrs = langgraphAttributes({
+      id: "r-bigint", name: "Model", run_type: "llm",
+      inputs: { messages: [[{ role: "user", content: "hi" }]] },
+      outputs: { generations: [[{ message: { role: "assistant", content: "", tool_calls: [{ id: "c1", name: "f", args: { n: 1n } }] } }]] },
+    }, true);
+    expect(llmAttrs).not.toHaveProperty("gen_ai.output.messages");
+
+    // Unstringifiable fields in sessionAttributes, genai messages, and guardrails never throw.
+    const np = Object.create(null);
+    expect(sessionAttributes(np)).toEqual({});
+    expect(genaiMessages({ role: np, content: "hi" })[0].role).toBe("[unstringifiable]");
+    expect(genaiMessages({ lc: 1, id: [np], kwargs: { content: "hi" } })[0].role).toBe("user");
+    expect(agentsAttributes({ type: "guardrail", name: np, triggered: true })["guardrail.name"]).toBe("[unstringifiable]");
+
+    // Failed spans and runs keep ERROR status and error.message even when setAttributes throws.
+    let lgStatus: any;
+    let lgErrAttr: any;
+    const ErrLgHandler = makeHandlerClass(FakeBase, {
+      startSpan() {
+        return {
+          setAttributes() { throw new Error("attr boom"); },
+          setAttribute(k: string, v: any) { if (k === "error.message") lgErrAttr = v; },
+          setStatus(st: any) { lgStatus = st; },
+          end() {},
+          spanContext() { return { traceId: "1".repeat(32), spanId: "3".repeat(16), traceFlags: 1 }; },
+        };
+      },
+    } as any);
+    const elh = new ErrLgHandler();
+    elh.onRunCreate({ id: "r-err", name: "Fail", run_type: "chain" });
+    elh.onRunUpdate({ id: "r-err", name: "Fail", run_type: "chain", error: "run failed" });
+    expect(lgStatus?.code).toBe(SpanStatusCode.ERROR);
+    expect(lgErrAttr).toBe("run failed");
+
+    let oaStatus: any;
+    let oaErrAttr: any;
+    const errProc = new AgentsProcessor({
+      startSpan() {
+        return {
+          updateName() {},
+          setAttributes() { throw new Error("attr boom"); },
+          setAttribute(k: string, v: any) { if (k === "error.message") oaErrAttr = v; },
+          setStatus(st: any) { oaStatus = st; },
+          end() {},
+        };
+      },
+    } as any);
+    await errProc.onSpanStart({ traceId: "t-err", spanId: "s-err", spanData: { type: "custom", name: "c" } } as any);
+    await errProc.onSpanEnd({ traceId: "t-err", spanId: "s-err", spanData: { type: "custom", name: "c" }, error: { message: "span failed" } } as any);
+    expect(oaStatus?.code).toBe(SpanStatusCode.ERROR);
+    expect(oaErrAttr).toBe("span failed");
   });
 });

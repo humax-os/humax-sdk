@@ -30,10 +30,10 @@ Humax OS server also serves the wheel directly. Replace `https://humax.example.c
 with your Humax OS address:
 
 ```bash
-pip install "humax-sdk @ https://humax.example.com/sdk/humax_sdk-0.1.0-py3-none-any.whl"
-pip install "humax-sdk[langgraph] @ https://humax.example.com/sdk/humax_sdk-0.1.0-py3-none-any.whl"
-pip install "humax-sdk[openai-agents] @ https://humax.example.com/sdk/humax_sdk-0.1.0-py3-none-any.whl"
-pip install "humax-sdk[evidence] @ https://humax.example.com/sdk/humax_sdk-0.1.0-py3-none-any.whl"
+pip install "humax-sdk @ https://humax.example.com/sdk/humax_sdk-0.1.1-py3-none-any.whl"
+pip install "humax-sdk[langgraph] @ https://humax.example.com/sdk/humax_sdk-0.1.1-py3-none-any.whl"
+pip install "humax-sdk[openai-agents] @ https://humax.example.com/sdk/humax_sdk-0.1.1-py3-none-any.whl"
+pip install "humax-sdk[evidence] @ https://humax.example.com/sdk/humax_sdk-0.1.1-py3-none-any.whl"
 ```
 
 Import and CLI:
@@ -261,9 +261,8 @@ Things to know:
 
 An agent that sends Claude Messages API requests with its own HTTP client
 cannot use the Anthropic SDK wrapper. `model_call` and `tool_call` trace each
-call and each tool run instead. They need the `humax_overrides` folder of the
-`humax-overrides` package next to your code. Without it they raise
-`HumaxError`.
+call and each tool run instead. Install `humax-overrides` first with
+`pip install "humax-overrides>=0.1.1"`. Without it they raise `HumaxError`.
 
 ```python
 humax.init(project="my-agent")

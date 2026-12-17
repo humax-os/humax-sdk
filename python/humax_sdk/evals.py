@@ -39,7 +39,7 @@ from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 
 from . import __version__, fingerprints, report
-from .client import COMMIT_SHA, Client, _pick
+from .client import COMMIT_SHA, Client, _encode_segment, _pick
 from .config import FINAL_CHECK_GRANT_HEADER, resolve_final_check_grant
 from .errors import HumaxError, RegressionError
 from .tracing import span
@@ -739,13 +739,14 @@ class Eval(_EvalRun):
         grant = resolve_final_check_grant(final_check_grant, allow_env=False)
         if not local_scorers:
             raise HumaxError("Re-judging needs at least one function in local_scorers.")
+        exp_segment = _encode_segment(experiment_id, "experiment_id")
         client = client or Client()
         run = _EvalRun(local_scorers, out=out)
         ids = run._resolve_local(client, [])
         req_headers = {FINAL_CHECK_GRANT_HEADER: grant} if grant is not None else None
-        source = (client.get(f"/v1/experiments/{experiment_id}", rejudge="true", headers=req_headers)
+        source = (client.get(f"/v1/experiments/{exp_segment}", rejudge="true", headers=req_headers)
                   if req_headers is not None
-                  else client.get(f"/v1/experiments/{experiment_id}", rejudge="true"))
+                  else client.get(f"/v1/experiments/{exp_segment}", rejudge="true"))
         plan = source.get("rejudge")
         if plan is None:
             raise HumaxError("This Humax OS server does not support re-judging stored answers.",
@@ -784,13 +785,14 @@ class Eval(_EvalRun):
         Returns how many verdicts each check sent. An error or not_applicable is left out and said."""
         if not local_scorers:
             raise HumaxError("Judging written answers needs at least one function in local_scorers.")
+        task_segment = _encode_segment(task_id, "task_id")
         client = client or Client()
         run = _EvalRun(local_scorers, out=out)
         run._resolve_local(client, [])
         versions = (run._fingerprint() or {}).get("checks", {})
         sent: dict[str, int] = {}
         for (sid, fn), name in zip(run._local, local_scorers):
-            listed = client.get(f"/v1/agent-tasks/{task_id}/written-answers", scorer_id=sid)["answers"]
+            listed = client.get(f"/v1/agent-tasks/{task_segment}/written-answers", scorer_id=sid)["answers"]
             verdicts, left_out = [], 0
             for answer in listed:
                 output = answer["output"] if answer.get("output") is not None else answer.get("output_text")
@@ -802,7 +804,7 @@ class Eval(_EvalRun):
                 verdicts.append({"item_id": answer["item_id"],
                                  **{k: got[k] for k in ("score", "passed", "reason") if got.get(k) is not None}})
             for start in range(0, len(verdicts), 500):
-                client.post(f"/v1/agent-tasks/{task_id}/written-answers/verdicts",
+                client.post(f"/v1/agent-tasks/{task_segment}/written-answers/verdicts",
                             {"scorer_id": sid, "verdicts": verdicts[start:start + 500],
                              "check_version": versions.get(sid)})
             sent[name] = len(verdicts)

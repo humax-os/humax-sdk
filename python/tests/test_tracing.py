@@ -154,14 +154,16 @@ def test_init_installs_an_otlp_exporter_to_the_aq_endpoint_with_the_key(monkeypa
     monkeypatch.setattr(tracing, "OTLPSpanExporter", FakeExporter)
     provider = Fake()
     monkeypatch.setattr(otel_trace, "get_tracer_provider", lambda: provider)
-    monkeypatch.setattr(tracing, "_installed", set())
-    monkeypatch.setattr(tracing, "_provider", None)
+    tracing.reset_tracing()
     monkeypatch.setattr(tracing.atexit, "register", lambda fn: None)
-    humax_sdk.init("my-agent", "aq_live_k", "https://aq.example/")
-    humax_sdk.init("my-agent", "aq_live_k", "https://aq.example/")
-    assert len(added) == 1 and len(made) == 1
-    assert made[0]["endpoint"] == "https://aq.example/v1/otel/v1/traces"
-    assert made[0]["headers"] == {"Authorization": "Bearer aq_live_k"}
+    try:
+        humax_sdk.init("my-agent", "aq_live_k", "https://aq.example/")
+        humax_sdk.init("my-agent", "aq_live_k", "https://aq.example/")
+        assert len(added) == 1 and len(made) == 1
+        assert made[0]["endpoint"] == "https://aq.example/v1/otel/v1/traces"
+        assert made[0]["headers"] == {"Authorization": "Bearer aq_live_k"}
+    finally:
+        tracing.reset_tracing()
 
 
 def test_init_without_tracing_only_sets_the_config(monkeypatch):
@@ -170,3 +172,150 @@ def test_init_without_tracing_only_sets_the_config(monkeypatch):
     monkeypatch.setattr(module, "setup", lambda config: pytest.fail("traces were off"))
     config = humax_sdk.init("p", "k", "https://aq.example", traces=False)
     assert config.endpoint == "https://aq.example"
+
+
+def _make_recording_exporter(made, shutdowns, exported):
+    class FakeExporter:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            made.append(kwargs)
+
+        def export(self, spans):
+            from opentelemetry.sdk.trace.export import SpanExportResult
+            exported.append((self.kwargs["endpoint"], [s.name for s in spans]))
+            return SpanExportResult.SUCCESS
+
+        def shutdown(self):
+            shutdowns.append(self.kwargs)
+
+        def force_flush(self, timeout_millis=0):
+            return True
+
+    return FakeExporter
+
+
+def test_reinit_replaces_and_shuts_down_previous_exporter_without_duplicates(monkeypatch):
+    added, made, shutdowns, exported = [], [], [], []
+    provider = TracerProvider()
+    orig_add = provider.add_span_processor
+
+    def track_add(proc):
+        added.append(proc)
+        orig_add(proc)
+
+    provider.add_span_processor = track_add
+    monkeypatch.setattr(tracing, "OTLPSpanExporter", _make_recording_exporter(made, shutdowns, exported))
+    monkeypatch.setattr(otel_trace, "get_tracer_provider", lambda: provider)
+    monkeypatch.setattr(otel_trace, "get_tracer", lambda name, *a, **k: provider.get_tracer(name))
+    monkeypatch.setattr(tracing.atexit, "register", lambda fn: None)
+    tracing.reset_tracing()
+    try:
+        humax_sdk.init("p", "k1", "https://one.example/")
+        tracing.setup(humax_sdk.Config("p", "k1", "https://one.example", "https://one.example"))
+        assert len(added) == 1 and len(made) == 1 and shutdowns == []
+
+        humax_sdk.init("p", "k2", "https://two.example")
+        assert len(added) == 1 and len(made) == 2
+        assert [s["headers"]["Authorization"] for s in shutdowns] == ["Bearer k1"]
+
+        with humax_sdk.span("after-reinit"):
+            pass
+        assert humax_sdk.flush() is True
+        assert any(ep == "https://two.example/v1/otel/v1/traces" and "after-reinit" in names for ep, names in exported)
+        assert not any(ep == "https://one.example/v1/otel/v1/traces" for ep, _ in exported)
+    finally:
+        tracing.reset_tracing()
+
+
+def test_reinit_after_external_provider_replacement_and_shutdown(monkeypatch):
+    added1, added2, made, shutdowns, exported = [], [], [], [], []
+    assert "shutdown" in humax_sdk.__all__ and humax_sdk.shutdown is tracing.shutdown
+
+    class Fake1(TracerProvider):
+        def add_span_processor(self, processor):
+            added1.append(processor)
+
+    class Fake2(TracerProvider):
+        def add_span_processor(self, processor):
+            added2.append(processor)
+
+    p1, p2 = Fake1(), Fake2()
+    current = [p1]
+    monkeypatch.setattr(tracing, "OTLPSpanExporter", _make_recording_exporter(made, shutdowns, exported))
+    monkeypatch.setattr(otel_trace, "get_tracer_provider", lambda: current[0])
+    monkeypatch.setattr(tracing.atexit, "register", lambda fn: None)
+    tracing.reset_tracing()
+    try:
+        humax_sdk.init("p", "k1", "https://one.example")
+        assert len(added1) == 1 and len(made) == 1
+
+        current[0] = p2
+        humax_sdk.init("p", "k1", "https://one.example")
+        assert len(added2) == 1 and len(made) == 2 and len(shutdowns) == 1
+
+        humax_sdk.shutdown()
+        assert len(shutdowns) == 2
+        humax_sdk.shutdown()
+        assert len(shutdowns) == 2
+        assert humax_sdk.flush() is True
+
+        humax_sdk.init("p", "k1", "https://one.example")
+        assert len(added2) == 1 and len(made) == 3
+    finally:
+        tracing.reset_tracing()
+
+
+def test_setup_failure_leaves_existing_exporter_intact(monkeypatch):
+    made, shutdowns, exported = [], [], []
+
+    class Broken(TracerProvider):
+        def add_span_processor(self, processor):
+            raise RuntimeError("cannot attach")
+
+    p1, broken = TracerProvider(), Broken()
+    current = [p1]
+    monkeypatch.setattr(tracing, "OTLPSpanExporter", _make_recording_exporter(made, shutdowns, exported))
+    monkeypatch.setattr(otel_trace, "get_tracer_provider", lambda: current[0])
+    monkeypatch.setattr(tracing.atexit, "register", lambda fn: None)
+    tracing.reset_tracing()
+    try:
+        humax_sdk.init("p", "k1", "https://one.example")
+        current[0] = broken
+        with pytest.raises(RuntimeError, match="cannot attach"):
+            humax_sdk.init("p", "k2", "https://two.example")
+        assert tracing._provider is p1
+        assert humax_sdk.get_config().endpoint == "https://one.example"
+        assert [s["headers"]["Authorization"] for s in shutdowns] == ["Bearer k2"]
+    finally:
+        tracing.reset_tracing()
+
+
+def test_reinit_after_direct_provider_shutdown_recreates_exporter(monkeypatch):
+    made, shutdowns, exported = [], [], []
+    added = []
+
+    class RecordingProvider(TracerProvider):
+        def add_span_processor(self, processor):
+            added.append(processor)
+            super().add_span_processor(processor)
+
+    provider = RecordingProvider()
+    monkeypatch.setattr(tracing, "OTLPSpanExporter", _make_recording_exporter(made, shutdowns, exported))
+    monkeypatch.setattr(otel_trace, "get_tracer_provider", lambda: provider)
+    monkeypatch.setattr(otel_trace, "get_tracer", lambda name, *a, **k: provider.get_tracer(name))
+    monkeypatch.setattr(tracing.atexit, "register", lambda fn: None)
+    tracing.reset_tracing()
+    try:
+        humax_sdk.init("p", "k1", "https://one.example")
+        provider.shutdown()
+        assert len(shutdowns) == 1
+
+        humax_sdk.init("p", "k1", "https://one.example")
+        assert len(made) == 2
+        assert len(added) == 1
+        with humax_sdk.span("after-provider-shutdown"):
+            pass
+        assert humax_sdk.flush() is True
+        assert any(name == "after-provider-shutdown" for _, names in exported for name in names)
+    finally:
+        tracing.reset_tracing()

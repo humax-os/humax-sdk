@@ -6,6 +6,8 @@
  */
 import type { Attributes } from "@opentelemetry/api";
 
+import { safeString } from "../tracing.js";
+
 export type SpanKind = "AGENT" | "CHAIN" | "LLM" | "TOOL" | "RETRIEVER" | "GUARDRAIL" | "EMBEDDING";
 
 const OPERATION: Partial<Record<SpanKind, string>> = {
@@ -18,13 +20,21 @@ export interface GenAIMessage {
   parts: Record<string, unknown>[];
 }
 
+export function safeJson(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return undefined;
+  }
+}
+
 export function text(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value === "string") return value;
   try {
     return JSON.stringify(value);
   } catch {
-    return String(value);
+    return safeString(value);
   }
 }
 
@@ -71,7 +81,7 @@ function fromLangChain(m: Record<string, any>): Record<string, any> | null {
     return { role: ROLES[kind] ?? kind, content: m.content, tool_calls: m.tool_calls, tool_call_id: m.tool_call_id };
   }
   if (m.lc === 1 && Array.isArray(m.id) && m.kwargs) {
-    const cls = String(m.id[m.id.length - 1] ?? "");
+    const cls = safeString(m.id[m.id.length - 1] ?? "");
     const role = cls.startsWith("Human") ? "user" : cls.startsWith("AI") ? "assistant"
       : cls.startsWith("System") ? "system" : cls.startsWith("Tool") ? "tool" : "user";
     return { role, content: m.kwargs.content, tool_calls: m.kwargs.tool_calls, tool_call_id: m.kwargs.tool_call_id };
@@ -79,58 +89,87 @@ function fromLangChain(m: Record<string, any>): Record<string, any> | null {
   return null;
 }
 
+function collectMessages(value: unknown, defaultRole: string, seen: Set<unknown>): GenAIMessage[] {
+  if (value === null || value === undefined) return [];
+  if (typeof value === "string") return [{ role: defaultRole, parts: partsOf(value) }];
+  if (typeof value === "object") {
+    if (seen.has(value)) return [];
+    seen.add(value);
+  }
+  try {
+    const items = Array.isArray(value) ? value : [value];
+    const out: GenAIMessage[] = [];
+    for (const raw of items) {
+      if (Array.isArray(raw)) {
+        out.push(...collectMessages(raw, defaultRole, seen));
+        continue;
+      }
+      if (typeof raw === "string") {
+        out.push({ role: defaultRole, parts: partsOf(raw) });
+        continue;
+      }
+      if (!raw || typeof raw !== "object") continue;
+      const item = fromLangChain(raw as Record<string, any>) ?? (raw as Record<string, any>);
+      if (Array.isArray(item.choices)) {
+        const addedRaw = raw !== value;
+        if (seen.has(item.choices) || (addedRaw && seen.has(raw))) continue;
+        if (addedRaw) seen.add(raw);
+        seen.add(item.choices);
+        try {
+          for (const choice of item.choices) {
+            if (!choice || typeof choice !== "object" || seen.has(choice)) continue;
+            seen.add(choice);
+            try {
+              out.push(...collectMessages(choice.message, defaultRole, seen));
+            } finally {
+              seen.delete(choice);
+            }
+          }
+        } finally {
+          seen.delete(item.choices);
+          if (addedRaw) seen.delete(raw);
+        }
+        continue;
+      }
+      if (item.type === "function_call") {
+        out.push({ role: "assistant", parts: [{ type: "tool_call", id: item.call_id ?? item.callId ?? item.id, name: item.name,
+                                                 arguments: item.arguments }] });
+        continue;
+      }
+      if (item.type === "function_call_result" || item.type === "function_call_output") {
+        out.push({ role: "tool", parts: [{ type: "tool_call_response", id: item.call_id ?? item.callId ?? item.id,
+                                           response: text(item.output) }] });
+        continue;
+      }
+      if (item.type === "reasoning") continue;
+      if (!("role" in item) && !("content" in item)) continue;
+      const role = safeString(item.role ?? defaultRole);
+      if (role === "tool" && item.tool_call_id) {
+        out.push({ role: "tool", parts: [{ type: "tool_call_response", id: item.tool_call_id,
+                                           response: partsOf(item.content).map((p) => p.content).join("") || text(item.content) }] });
+        continue;
+      }
+      const parts = partsOf(item.content);
+      if (typeof item.refusal === "string") parts.push({ type: "text", content: item.refusal });
+      for (const call of Array.isArray(item.tool_calls) ? item.tool_calls : []) {
+        const fn = call?.function;
+        parts.push({ type: "tool_call", id: call?.id, name: fn?.name ?? call?.name,
+                     arguments: fn?.arguments ?? call?.args ?? call?.arguments });
+      }
+      out.push({ role, parts });
+    }
+    return out;
+  } finally {
+    if (typeof value === "object") seen.delete(value);
+  }
+}
+
 /**
  * Chat messages in the shapes agent frameworks use, as GenAI messages:
  * chat-completion messages, response items, and LangChain messages.
  */
 export function messages(value: unknown, defaultRole = "user"): GenAIMessage[] {
-  if (value === null || value === undefined) return [];
-  if (typeof value === "string") return [{ role: defaultRole, parts: partsOf(value) }];
-  const items = Array.isArray(value) ? value : [value];
-  const out: GenAIMessage[] = [];
-  for (const raw of items) {
-    if (Array.isArray(raw)) {
-      out.push(...messages(raw, defaultRole));
-      continue;
-    }
-    if (typeof raw === "string") {
-      out.push({ role: defaultRole, parts: partsOf(raw) });
-      continue;
-    }
-    if (!raw || typeof raw !== "object") continue;
-    const item = fromLangChain(raw as Record<string, any>) ?? (raw as Record<string, any>);
-    if (Array.isArray(item.choices)) {
-      for (const choice of item.choices) out.push(...messages(choice?.message, defaultRole));
-      continue;
-    }
-    if (item.type === "function_call") {
-      out.push({ role: "assistant", parts: [{ type: "tool_call", id: item.call_id ?? item.callId ?? item.id, name: item.name,
-                                               arguments: item.arguments }] });
-      continue;
-    }
-    if (item.type === "function_call_result" || item.type === "function_call_output") {
-      out.push({ role: "tool", parts: [{ type: "tool_call_response", id: item.call_id ?? item.callId ?? item.id,
-                                         response: text(item.output) }] });
-      continue;
-    }
-    if (item.type === "reasoning") continue;
-    if (!("role" in item) && !("content" in item)) continue;
-    const role = String(item.role ?? defaultRole);
-    if (role === "tool" && item.tool_call_id) {
-      out.push({ role: "tool", parts: [{ type: "tool_call_response", id: item.tool_call_id,
-                                         response: partsOf(item.content).map((p) => p.content).join("") || text(item.content) }] });
-      continue;
-    }
-    const parts = partsOf(item.content);
-    if (typeof item.refusal === "string") parts.push({ type: "text", content: item.refusal });
-    for (const call of Array.isArray(item.tool_calls) ? item.tool_calls : []) {
-      const fn = call?.function;
-      parts.push({ type: "tool_call", id: call?.id, name: fn?.name ?? call?.name,
-                   arguments: fn?.arguments ?? call?.args ?? call?.arguments });
-    }
-    out.push({ role, parts });
-  }
-  return out;
+  return collectMessages(value, defaultRole, new Set());
 }
 
 export interface LLMCall {
@@ -159,10 +198,17 @@ export function llmAttributes(call: LLMCall): Attributes {
   if (inMessages.length) {
     const system = inMessages.filter((m) => m.role === "system");
     const rest = inMessages.filter((m) => m.role !== "system");
-    if (system.length) out["gen_ai.system_instructions"] = JSON.stringify(system.flatMap((m) => m.parts));
-    out["gen_ai.input.messages"] = JSON.stringify(rest);
+    if (system.length) {
+      const serialized = safeJson(system.flatMap((m) => m.parts));
+      if (serialized !== undefined) out["gen_ai.system_instructions"] = serialized;
+    }
+    const serialized = safeJson(rest);
+    if (serialized !== undefined) out["gen_ai.input.messages"] = serialized;
   }
-  if (outMessages.length) out["gen_ai.output.messages"] = JSON.stringify(outMessages);
+  if (outMessages.length) {
+    const serialized = safeJson(outMessages);
+    if (serialized !== undefined) out["gen_ai.output.messages"] = serialized;
+  }
   Object.assign(out, ioAttributes(call.input, call.output));
   const input = count(call.inputTokens);
   const output = count(call.outputTokens);
@@ -196,6 +242,10 @@ export function agentAttributes(name: string): Attributes {
 
 export function sessionAttributes(sessionId: unknown): Attributes {
   if (sessionId === null || sessionId === undefined || sessionId === "") return {};
-  const id = String(sessionId);
-  return { "session.id": id, "gen_ai.conversation.id": id };
+  try {
+    const id = String(sessionId);
+    return { "session.id": id, "gen_ai.conversation.id": id };
+  } catch {
+    return {};
+  }
 }

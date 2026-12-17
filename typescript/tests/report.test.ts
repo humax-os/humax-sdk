@@ -336,7 +336,7 @@ describe("report prSummary, bounds, and link hygiene", () => {
 
   it("omits link when configured uiUrl carries query or fragment", () => {
     for (const suffix of ["?token=secret", "#token=secret"]) {
-      const cfg = new Config({ project: null, apiKey: "k", endpoint: "https://api.test", uiUrl: `https://ui.test/${suffix}` });
+      const cfg = { project: null, apiKey: "k", endpoint: "https://api.test", uiUrl: `https://ui.test/${suffix}` } as Config;
       expect(report.link(cfg, experiment("cand", "cand"), "base")).toBeNull();
     }
   });
@@ -440,5 +440,134 @@ describe("report prSummary, bounds, and link hygiene", () => {
     expect(protoMd).toContain("Result: toString.");
     expect(protoMd).not.toContain("native code");
     expect(protoMd).not.toContain("function");
+  });
+});
+
+describe("report gate correctness and hidden pass-rate guards", () => {
+  it.each(["unknown_future_verdict", "toString", null, 123])("returns unjudged for unrecognized cmp.verdict: %j", (verdict) => {
+    const exp = experiment(RESULT, "cand");
+    const cmp = comparison("no_clear_difference");
+    (cmp as Record<string, unknown>).verdict = verdict;
+    const res = report.outcome(exp, cmp, null, { compareWanted: true, failOn: "regression" });
+    expect(res.code).toBe(report.UNJUDGED);
+  });
+
+  it.each(["pending", { pending: true }, 123])("returns unjudged and stays safe to render for non-array adopt_waits_for: %j", (waiting) => {
+    const exp = experiment(RESULT, "cand");
+    const verdict = {
+      status: "meets",
+      bar_version: 1,
+      experiment_id: RESULT,
+      thresholds: [{ metric: "quality", status: "meets", value: 0.8 }],
+      adopt_waits_for: waiting,
+    } as unknown as Parameters<typeof report.taskOutcome>[1];
+    expect(report.taskOutcome(exp, verdict).code).toBe(report.UNJUDGED);
+    expect(() => report.taskLines({ id: "t", name: "Task" }, verdict)).not.toThrow();
+    expect(() => report.junitXml({ exit_code: report.UNJUDGED, experiment: exp, task: { id: "t", name: "Task" }, task_verdict: verdict })).not.toThrow();
+  });
+
+  it("returns unjudged when a non-undetectable slice has only not_compared scorers", () => {
+    const sc = sliced("no_clear_difference");
+    sc.slices[1].scorers[0].status = "not_compared";
+    const cmp: Comparison = { ...comparison("improvement"), slice_compare: sc };
+    expect(report.sliceOutcome(cmp, ["language"])).toEqual({
+      code: report.UNJUDGED,
+      reason: report.SLICE_UNVERIFIED,
+    });
+  });
+
+  it.each([
+    ["candidate", { target_errors: Number.NaN }],
+    ["candidate", { timeouts: Number.NaN }],
+    ["candidate", { target_errors: "2", timeouts: 1 }],
+    ["candidate", { target_errors: null }],
+    ["candidate", { timeouts: undefined }],
+    ["candidate", { target_errors: -1 }],
+    ["candidate", { ok: 2, target_errors: 0, timeouts: 0 }],
+    ["candidate", { ok: 2, target_errors: 2, timeouts: 0 }],
+    ["candidate", { not_run: 1 }],
+    ["candidate", { rows_not_run: 1 }],
+    ["baseline", { target_errors: Number.NaN }],
+    ["baseline", { target_errors: "2" }],
+    ["baseline", { ok: 2, target_errors: 0, timeouts: 0 }],
+  ] as const)("rejects invalid or inconsistent terminal counts on %s: %j", (side, patch) => {
+    const exp = experiment(RESULT, "cand");
+    const cmp = comparison("no_clear_difference");
+    const target = side === "candidate" ? exp : cmp.base;
+    Object.assign(target.summary!, patch);
+    if ("ok" in patch && patch.ok === 2) target.summary!.scorers![0].scored = 2;
+    const res = report.outcome(exp, cmp, null, { compareWanted: true, failOn: "regression", allowErrors: 100 });
+    expect(res.code).toBe(report.UNJUDGED);
+  });
+
+  it("does not concatenate strings or print NaN for malformed task error counts in summaryLines", () => {
+    const exp = experiment(RESULT, "cand");
+    Object.assign(exp.summary!, { target_errors: "2", timeouts: 1 });
+    const text = report.summaryLines(exp).join("\n");
+    expect(text).not.toContain("21");
+    expect(text).toContain("unknown task errors");
+
+    Object.assign(exp.summary!, { target_errors: Number.NaN, timeouts: 0 });
+    expect(report.summaryLines(exp).join("\n")).toContain("unknown task errors");
+  });
+
+  it("enforces D-035 hidden pass-rate guard in outcome, prSummary, and junitXml", () => {
+    const exp = experiment(RESULT, "secret run", { purpose: "judge_labels", pass_rate_hidden: true });
+    const cmp = comparison("improvement");
+
+    expect(report.outcome(exp, null, null, { compareWanted: false, failOn: null })).toEqual({ code: report.OK, reason: null });
+    expect(report.outcome({ ...exp, status: "failed", stop_reason: "boom" }, null, null, { compareWanted: false, failOn: null }).code)
+      .toBe(report.UNJUDGED);
+    for (const opts of [
+      { compareWanted: false, failOn: "regression" },
+      { compareWanted: true, failOn: null },
+      { compareWanted: false, failOn: null, taskWanted: true },
+      { compareWanted: false, failOn: null, developmentWanted: true },
+      { compareWanted: false, failOn: null, sliceDimensions: ["language"] },
+    ]) {
+      const res = report.outcome(exp, cmp, null, opts);
+      expect(res.code).toBe(report.UNJUDGED);
+      expect(res.reason).toContain("judge-labels");
+    }
+
+    const md = report.prSummary({
+      exit_code: report.UNJUDGED,
+      experiment: exp,
+      compare: cmp,
+      development_must_pass: true,
+      link: "https://app.test/#/agents/a/experiments/c",
+      reason: "Pass rates are hidden for judge-labels runs, so this run cannot be used as a gate.",
+    });
+    expect(md).toContain(`Uploaded judge-labels run ${RESULT} for labelling`);
+    expect(md).toContain("Result: not judged.");
+    for (const forbidden of ["67%", "0.67", "0.90", "0.40", "Compared with", "Open evaluation", "development check"]) {
+      expect(md).not.toContain(forbidden);
+    }
+    const resultFlagMd = report.prSummary({
+      exit_code: report.OK,
+      purpose: "judge_labels",
+      experiment: experiment(RESULT, "plain"),
+      compare: cmp,
+    });
+    expect(resultFlagMd).toContain("Evaluation completed.");
+    expect(resultFlagMd).toContain(`Uploaded judge-labels run ${RESULT} for labelling`);
+    expect(resultFlagMd).not.toContain("67%");
+    expect(resultFlagMd).not.toContain("Compared with");
+
+    const xml = report.junitXml({
+      exit_code: report.UNJUDGED,
+      experiment: exp,
+      task: { id: "t", name: "Task" },
+      task_verdict: {
+        status: "meets",
+        bar_version: 2,
+        experiment_id: RESULT,
+        thresholds: [{ metric: "quality", status: "meets", observed: 0.99, bound: 0.95, value: 0.8 }],
+      },
+      reason: "Pass rates are hidden for judge-labels runs.",
+    });
+    expect(xml).toContain('errors="1"');
+    expect(xml).not.toContain("0.99");
+    expect(xml).not.toContain("0.95");
   });
 });

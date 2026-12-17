@@ -6,7 +6,7 @@ code and from your CI. It calls the same Humax OS routes as the Python SDK
 (`humax-sdk`) and uses the datasets and scorers saved in your Humax OS workspace,
 so runs from code appear next to runs started in the app and compare with them.
 
-Requires Node.js 20 or newer. ESM only. Licensed under the Apache License, Version 2.0.
+Requires Node.js 20.3 or newer. ESM only. Licensed under the Apache License, Version 2.0.
 
 ## Install
 

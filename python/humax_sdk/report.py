@@ -311,6 +311,8 @@ def task_outcome(exp: dict[str, Any], verdict: dict[str, Any] | None,
     slices = verdict.get("slices", [])
     worst = verdict.get("worst_slice")
     waiting = verdict.get("adopt_waits_for")
+    if waiting is not None and not isinstance(waiting, list):
+        return UNJUDGED, "Judge validation status could not be verified; the task verdict cannot pass the gate."
     if isinstance(waiting, list) and len(waiting) > 0:
         return UNJUDGED, "Judge validation is pending or failed; the task verdict cannot pass the gate."
     if verdict.get("acceptance_reason") == "held_out_required":
@@ -377,7 +379,8 @@ def _task_measurement_lines(v: dict[str, Any]) -> list[str]:
     for r in v.get("requirements") or []:
         if r.get("status") != "meets":
             lines.append(f"  Acceptance requirement {r.get('code', 'unknown')}: {r.get('status', 'unknown')}.")
-    for w in v.get("adopt_waits_for") or []:
+    waiting = v.get("adopt_waits_for")
+    for w in waiting if isinstance(waiting, list) else ():
         if isinstance(w, dict):
             label = w.get("name") or w.get("scorer_name") or w.get("scorer_id") or "judge"
             why = w.get("reason") or w.get("status") or w.get("stage") or "validation required"
@@ -419,9 +422,12 @@ def _slice_name(s: dict[str, Any]) -> str:
 
 def _slice_verdict(scorers: list[Any]) -> str | None:
     """The compare's overall rule over one slice's scorers. None when a scorer entry is not readable."""
-    if any(not isinstance(sc, dict) or sc.get("verdict") not in VERDICT_WORDS for sc in scorers):
+    if any(not isinstance(sc, dict) or not isinstance(sc.get("verdict"), str) or sc["verdict"] not in VERDICT_WORDS
+           for sc in scorers):
         return None
     verdicts = {sc["verdict"] for sc in scorers if sc.get("status") == "compared"}
+    if not verdicts:
+        return None
     return "regression" if "regression" in verdicts else "improvement" if "improvement" in verdicts else "no_clear_difference"
 
 
@@ -659,10 +665,14 @@ def outcome(exp: dict[str, Any], cmp: dict[str, Any] | None, compare_error: str 
                            for field in ("base_mean", "candidate_mean", "difference"))]
         if unpaired:
             return UNJUDGED, "No scored pairs were reported for: " + ", ".join(unpaired) + "."
-    if cmp is not None and cmp["verdict"] == "regression":
-        by_id = {sc["scorer_id"]: sc["name"] for sc in cmp["scorers"]}
-        names = ", ".join(by_id.get(i, i) for i in cmp.get("driven_by") or []) or "a scorer"
-        return REGRESSION, f"Regression on {names}."
+    if cmp is not None:
+        verdict = cmp.get("verdict")
+        if not isinstance(verdict, str) or verdict not in VERDICT_WORDS:
+            return UNJUDGED, "The comparison verdict is missing or unrecognized, so the run cannot be judged."
+        if verdict == "regression":
+            by_id = {sc["scorer_id"]: sc["name"] for sc in cmp["scorers"]}
+            names = ", ".join(by_id.get(i, i) for i in cmp.get("driven_by") or []) or "a scorer"
+            return REGRESSION, f"Regression on {names}."
     if slice_dimensions:
         return slice_outcome(cmp, slice_dimensions, slice_min_difference)
     return OK, None
@@ -797,7 +807,8 @@ def junit_xml(result: dict[str, Any]) -> str:
             msg = str(r.get("issue") or f"status={r.get('status', 'unknown')}")
             cases.append((req_name, "error", "requirement_unmet", msg))
 
-    for w in verdict.get("adopt_waits_for") or []:
+    waiting = verdict.get("adopt_waits_for")
+    for w in waiting if isinstance(waiting, list) else ():
         if not isinstance(w, dict):
             continue
         label = str(w.get("name") or w.get("scorer_name") or w.get("scorer_id") or "judge")

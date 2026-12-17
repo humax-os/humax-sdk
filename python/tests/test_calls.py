@@ -75,6 +75,5 @@ def test_async_context_managers_and_sse_helpers_work_through_humax_sdk(monkeypat
 @pytest.mark.parametrize("helper", [lambda: humax.model_call({"model": "m"}), lambda: humax.tool_call("lookup", {})])
 def test_without_humax_overrides_the_helpers_say_how_to_install_it(monkeypatch, helper):
     monkeypatch.setitem(sys.modules, "humax_overrides.anthropic", None)
-    with pytest.raises(HumaxError, match="Copy the humax_overrides folder") as raised:
+    with pytest.raises(HumaxError, match='pip install "humax-overrides>=0\\.1\\.1"'):
         helper()
-    assert "pip install" not in str(raised.value)  # the guides copy the folder

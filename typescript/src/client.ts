@@ -1,5 +1,5 @@
 /** A small client for the AQ routes the SDK and CLI use. Only a key with the right scopes works. */
-import { Config, FINAL_CHECK_GRANT_HEADER, getConfig, resolveFinalCheckGrant } from "./config.js";
+import { assertSafeEndpoint, Config, FINAL_CHECK_GRANT_HEADER, getConfig, resolveFinalCheckGrant } from "./config.js";
 import { AQError } from "./errors.js";
 import type {
   AgentTask, Comparison, ConnectedAgent, Dataset, DevelopmentCheck, Experiment, Row, RowScope, Scorer, TaskVerdict,
@@ -9,6 +9,23 @@ import { VERSION } from "./version.js";
 export const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 export const TERMINAL = new Set(["completed", "stopped_budget", "failed", "cancelled", "interrupted"]);
 const RETRY_AFTER_CAP_S = 30;
+const MAX_TIMER_MS = 0x7fff_ffff;
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+
+function encodeSegment(value: string, name: string): string {
+  if (typeof value !== "string" || value === "" || value === "." || value === ".." || CONTROL_CHARS.test(value)) {
+    throw new AQError(`${name} must be a valid non-empty identifier.`, `Pass a valid ${name}.`);
+  }
+  return encodeURIComponent(value);
+}
+
+function setHeader(headers: Record<string, string>, name: string, value: string): void {
+  const target = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === target) delete headers[key];
+  }
+  headers[name] = value;
+}
 
 /** How many rows one page of `GET /v1/datasets/{id}/rows` asks for. Tests may lower it. */
 export const paging = { size: 1000 };
@@ -19,7 +36,7 @@ export type Sleep = (ms: number, signal?: AbortSignal) => Promise<void>;
 export function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve();
-    const timer = setTimeout(done, ms);
+    const timer = setTimeout(done, Math.min(Math.max(0, ms), MAX_TIMER_MS));
     function done(): void {
       clearTimeout(timer);
       signal?.removeEventListener("abort", done);
@@ -59,6 +76,8 @@ type Params = Record<string, ParamPrimitive | readonly ParamPrimitive[] | null |
 export interface CallOptions {
   headers?: Record<string, string>;
   finalCheckGrant?: string | null;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export interface RequestOptions extends CallOptions {
@@ -110,55 +129,113 @@ export class Client {
   }
 
   private url(path: string, params?: Params): string {
-    const query = new URLSearchParams();
+    if (
+      typeof path !== "string"
+      || !path.startsWith("/")
+      || path.startsWith("//")
+      || path.startsWith("/\\")
+      || CONTROL_CHARS.test(path)
+    ) {
+      throw new AQError("Request path must start with a single '/' and contain no control characters.",
+        "Pass a relative API path such as '/v1/datasets'.");
+    }
+    const rawEndpoint = typeof this.config.endpoint === "string" ? this.config.endpoint.replace(/\/+$/, "") : "";
+    assertSafeEndpoint(rawEndpoint);
+    const base = new URL(rawEndpoint);
+    const basePrefix = base.pathname === "/" ? "" : base.pathname.replace(/\/+$/, "");
+    let resolved: URL;
+    try {
+      resolved = new URL(`${base.origin}${basePrefix}${path}`);
+    } catch {
+      throw new AQError("Request path could not be resolved against the Humax OS address.",
+        "Pass a valid relative API path such as '/v1/datasets'.");
+    }
+    if (
+      resolved.origin !== base.origin
+      || (basePrefix && resolved.pathname !== basePrefix && !resolved.pathname.startsWith(`${basePrefix}/`))
+    ) {
+      throw new AQError("Request path escapes the configured Humax OS address.",
+        "Pass a relative API path that stays within the configured endpoint.");
+    }
     for (const [key, value] of Object.entries(params ?? {})) {
       if (value === undefined || value === null) continue;
       if (Array.isArray(value)) {
         for (const item of value) {
-          if (item !== undefined && item !== null) query.append(key, String(item));
+          if (item !== undefined && item !== null) resolved.searchParams.append(key, String(item));
         }
       } else {
-        query.set(key, String(value));
+        resolved.searchParams.append(key, String(value));
       }
     }
-    const qs = query.toString();
-    return `${this.config.endpoint}${path}${qs ? `?${qs}` : ""}`;
+    return resolved.toString();
   }
 
   /** One call. Rate limits wait and retry. A server error retries only for reads. */
   async request<T = any>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
     let attempts = 0;
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.config.apiKey}`,
-      "User-Agent": `aq-sdk-ts/${VERSION}`,
-      Accept: "application/json",
-      ...(options.headers ?? {}),
-    };
-    if (options.body !== undefined && !("Content-Type" in headers)) {
-      headers["Content-Type"] = "application/json";
+    const headers: Record<string, string> = {};
+    setHeader(headers, "Authorization", `Bearer ${this.config.apiKey}`);
+    setHeader(headers, "User-Agent", `aq-sdk-ts/${VERSION}`);
+    setHeader(headers, "Accept", "application/json");
+    if (options.body !== undefined) {
+      setHeader(headers, "Content-Type", "application/json");
+    }
+    for (const [name, value] of Object.entries(options.headers ?? {})) {
+      setHeader(headers, name, value);
     }
     const grant = resolveFinalCheckGrant(options.finalCheckGrant, { allowEnv: false });
     if (grant !== null) {
-      for (const k of Object.keys(headers)) {
-        if (k.toLowerCase() === FINAL_CHECK_GRANT_HEADER.toLowerCase()) delete headers[k];
-      }
-      headers[FINAL_CHECK_GRANT_HEADER] = grant;
+      setHeader(headers, FINAL_CHECK_GRANT_HEADER, grant);
     }
+    const callerSignal = options.signal;
+    const reqTimeout = options.timeoutMs;
+    if (reqTimeout !== undefined && (typeof reqTimeout !== "number" || !Number.isFinite(reqTimeout) || reqTimeout < 0)) {
+      throw new AQError("timeoutMs must be a finite, non-negative number.", "Pass 0 or a positive number of milliseconds.");
+    }
+    const reqDeadline = reqTimeout !== undefined ? performance.now() + reqTimeout : null;
+    const abortError = (): AQError => new AQError("The request was stopped.", null, { code: "stopped" });
+    const timeoutError = (): AQError => new AQError(
+      `AQ did not answer in time at ${this.config.endpoint}.`,
+      "Check the address and your network, then run it again.",
+      { code: "request_timeout" },
+    );
+    const retryWait = async (delayMs: number): Promise<void> => {
+      if (callerSignal?.aborted) throw abortError();
+      const left = reqDeadline === null ? delayMs : reqDeadline - performance.now();
+      if (reqDeadline !== null && left <= 0) throw timeoutError();
+      await this.sleep(Math.min(delayMs, left, MAX_TIMER_MS), callerSignal);
+      if (callerSignal?.aborted) throw abortError();
+      if (reqDeadline !== null && (performance.now() >= reqDeadline || (left <= delayMs && left <= MAX_TIMER_MS))) {
+        throw timeoutError();
+      }
+    };
     for (;;) {
       attempts += 1;
+      if (callerSignal?.aborted) throw abortError();
+      const left = reqDeadline === null ? this.timeoutMs : Math.max(0, reqDeadline - performance.now());
+      const boundedByDeadline = reqDeadline !== null && left <= this.timeoutMs && left <= MAX_TIMER_MS;
+      const timerSignal = AbortSignal.timeout(Math.min(MAX_TIMER_MS, Math.ceil(Math.min(this.timeoutMs, left))));
+      const signal = callerSignal ? AbortSignal.any([callerSignal, timerSignal]) : timerSignal;
+      const checkAborted = (): void => {
+        if (callerSignal?.aborted) throw abortError();
+        if (timerSignal.aborted && reqDeadline !== null && (boundedByDeadline || performance.now() >= reqDeadline)) {
+          throw timeoutError();
+        }
+      };
       let resp: Response;
       try {
         resp = await this.fetchImpl(this.url(path, options.params), {
           method,
           headers,
           body: options.body === undefined ? undefined : JSON.stringify(options.body),
-          signal: AbortSignal.timeout(this.timeoutMs),
+          signal,
           redirect: "manual",
         });
       } catch (err) {
         if (err instanceof AQError) throw err;
+        checkAborted();
         if (options.retryServerErrors && attempts < 3) {
-          await this.sleep(attempts * 1000);
+          await retryWait(attempts * 1000);
           continue;
         }
         const kind = err instanceof Error ? (err.name === "TypeError" ? "ConnectError" : err.name) : "Error";
@@ -168,18 +245,23 @@ export class Client {
       if (resp.status === 429 && attempts <= 5) {
         let wait = Number.parseFloat(resp.headers.get("Retry-After") ?? "10");
         if (!Number.isFinite(wait)) wait = 10;
-        await this.sleep(Math.min(Math.max(wait, 1), RETRY_AFTER_CAP_S) * 1000);
+        await retryWait(Math.min(Math.max(wait, 1), RETRY_AFTER_CAP_S) * 1000);
         continue;
       }
       if ([502, 503, 504].includes(resp.status) && options.retryServerErrors && attempts < 3) {
-        await this.sleep(attempts * 1000);
+        await retryWait(attempts * 1000);
         continue;
       }
-      if (resp.status >= 300) throw await toError(resp);
+      if (resp.status >= 300) {
+        const err = await toError(resp);
+        checkAborted();
+        throw err;
+      }
       if (resp.status === 204) return undefined as T;
       try {
         return (await resp.json()) as T;
       } catch {
+        checkAborted();
         throw new AQError(
           `AQ returned invalid JSON (HTTP ${resp.status}).`,
           "Check the AQ endpoint address and confirm it points to Humax OS.",
@@ -213,12 +295,13 @@ export class Client {
 
   async rows(datasetId: string, version?: number | null, split?: RowScope,
              options: { finalCheckGrant?: string | null } = {}): Promise<Row[]> {
+    const encodedId = encodeSegment(datasetId, "datasetId");
     const grant = resolveFinalCheckGrant(options.finalCheckGrant, { allowEnv: split === "held_out" });
     const callOptions: CallOptions = grant !== null ? { finalCheckGrant: grant } : {};
     const rows: Row[] = [];
     const size = paging.size;
     for (;;) {
-      const page = await this.get<Row[]>(`/v1/datasets/${datasetId}/rows`,
+      const page = await this.get<Row[]>(`/v1/datasets/${encodedId}/rows`,
         { version: version ?? undefined, split, limit: size, offset: rows.length }, callOptions);
       rows.push(...page);
       if (page.length < size) return rows;
@@ -255,13 +338,13 @@ export class Client {
     return this.get("/v1/experiments", { limit: 200, ...filters });
   }
 
-  experiment(experimentId: string): Promise<Experiment> {
-    return this.get(`/v1/experiments/${experimentId}`);
+  async experiment(experimentId: string, options: CallOptions = {}): Promise<Experiment> {
+    return this.get(`/v1/experiments/${encodeSegment(experimentId, "experimentId")}`, {}, options);
   }
 
   /** Read frozen development must-pass observations. This is not release acceptance. */
   async developmentCheck(experimentId: string): Promise<DevelopmentCheck | null> {
-    const exp = await this.get<Experiment>(`/v1/experiments/${experimentId}`, { development_must_pass: "true" });
+    const exp = await this.get<Experiment>(`/v1/experiments/${encodeSegment(experimentId, "experimentId")}`, { development_must_pass: "true" });
     return exp.development_check ?? null;
   }
 
@@ -332,8 +415,8 @@ export class Client {
     return t;
   }
 
-  taskVerdict(experimentId: string, taskId: string): Promise<TaskVerdict> {
-    return this.get(`/v1/experiments/${experimentId}/verdict`, { task_id: taskId });
+  async taskVerdict(experimentId: string, taskId: string): Promise<TaskVerdict> {
+    return this.get(`/v1/experiments/${encodeSegment(experimentId, "experimentId")}/verdict`, { task_id: taskId });
   }
 
   upload(body: Record<string, unknown>, options: { finalCheckGrant?: string | null } = {}): Promise<Experiment> {
@@ -341,8 +424,8 @@ export class Client {
     return this.post("/v1/experiments/upload", body, grant !== null ? { finalCheckGrant: grant } : {});
   }
 
-  cancel(experimentId: string): Promise<Experiment> {
-    return this.post(`/v1/experiments/${experimentId}/cancel`, {});
+  async cancel(experimentId: string): Promise<Experiment> {
+    return this.post(`/v1/experiments/${encodeSegment(experimentId, "experimentId")}/cancel`, {});
   }
 
   /** An experiment by ID, by name, or `current` for the agent's current version. */
@@ -387,8 +470,14 @@ export class Client {
 
   /** Poll until the experiment ends. By default, a timeout or a stop on the caller's side cancels it in AQ. */
   async wait(experimentId: string, options: WaitOptions = {}): Promise<Experiment> {
-    const pollMs = options.pollMs ?? 3000;
-    const timeoutMs = options.timeoutMs ?? 3_600_000;
+    const pollMs = options.pollMs === undefined ? 3000 : options.pollMs;
+    const timeoutMs = options.timeoutMs === undefined ? 3_600_000 : options.timeoutMs;
+    if (typeof pollMs !== "number" || !Number.isFinite(pollMs) || pollMs < 0) {
+      throw new AQError("pollMs must be a finite, non-negative number.", "Pass 0 or a positive number of milliseconds.");
+    }
+    if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new AQError("timeoutMs must be a finite, non-negative number.", "Pass 0 or a positive number of milliseconds.");
+    }
     const cancelOnInterrupt = options.cancelOnInterrupt ?? true;
     const deadline = performance.now() + timeoutMs;
     const stopped = async (): Promise<never> => {
@@ -399,10 +488,29 @@ export class Client {
         { code: "stopped" },
       );
     };
+    const timedOut = async (): Promise<never> => {
+      if (cancelOnInterrupt) await this.cancelQuietly(experimentId);
+      const seconds = Math.floor(timeoutMs / 1000);
+      throw new AQError(
+        cancelOnInterrupt
+          ? `The experiment did not finish within ${seconds} seconds, so it was cancelled in AQ.`
+          : `The experiment did not finish within ${seconds} seconds.`,
+        "Run it again with a longer timeout, or with fewer rows.",
+        { code: "wait_timeout" },
+      );
+    };
     let last: number | null = null;
     for (;;) {
       if (options.signal?.aborted) return stopped();
-      const exp = await this.experiment(experimentId);
+      const remaining = Math.max(0, deadline - performance.now());
+      let exp: Experiment;
+      try {
+        exp = await this.experiment(experimentId, { signal: options.signal, timeoutMs: remaining });
+      } catch (err) {
+        if (options.signal?.aborted) return stopped();
+        if (err instanceof AQError && err.code === "request_timeout") return timedOut();
+        throw err;
+      }
       if (TERMINAL.has(exp.status)) return exp;
       if (options.signal?.aborted) return stopped();
       const done = exp.progress?.finished ?? null;
@@ -410,18 +518,9 @@ export class Client {
         options.onProgress(exp);
         last = done;
       }
-      if (performance.now() >= deadline) {
-        if (cancelOnInterrupt) await this.cancelQuietly(experimentId);
-        const seconds = Math.floor(timeoutMs / 1000);
-        throw new AQError(
-          cancelOnInterrupt
-            ? `The experiment did not finish within ${seconds} seconds, so it was cancelled in AQ.`
-            : `The experiment did not finish within ${seconds} seconds.`,
-          "Run it again with a longer timeout, or with fewer rows.",
-          { code: "wait_timeout" },
-        );
-      }
-      await this.sleep(pollMs, options.signal);
+      if (performance.now() >= deadline) return timedOut();
+      const sleepMs = Math.min(pollMs, MAX_TIMER_MS, Math.max(0, deadline - performance.now()));
+      await this.sleep(sleepMs, options.signal);
     }
   }
 }

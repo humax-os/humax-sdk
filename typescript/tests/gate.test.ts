@@ -192,4 +192,78 @@ describe("multi-cloud CLI parity & gate command", () => {
     expect(outSink.text).not.toContain("cancelled");
     expect(aq.calls.some(([m]) => m === "POST")).toBe(false);
   });
+
+  it("enforces D-035 hidden pass-rate guards in eval run and gate", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aq-d035-"));
+    const reportFile = join(dir, "report.md");
+    const junitFile = join(dir, "gate.xml");
+
+    // eval run without gate flags (even with --compare-to) exits 0, skips /v1/compare, scrubs pass_rate/mean
+    const aqNoGate = setupGated("agentcore_runtime");
+    Object.assign(aqNoGate.result, { purpose: "judge_labels", pass_rate_hidden: true });
+    const [okCode, okOut] = await runCli(aqNoGate, [
+      "eval", "run", "--dataset", "weather", "--target", "my-agent", "--compare-to", "current",
+      "--budget", "1", "--poll", "0", "--json", "--report-file", reportFile,
+    ]);
+    expect(okCode).toBe(0);
+    const okData = JSON.parse(okOut);
+    expect(okData.pass_rate_hidden).toBe(true);
+    expect(okData.compare).toBeNull();
+    expect(okData.verdict).toBeNull();
+    expect(okData.link).toBeNull();
+    expect(okData.experiment.summary.scorers[0].pass_rate).toBeNull();
+    expect(okData.experiment.summary.scorers[0].mean).toBeNull();
+    expect(aqNoGate.calls.some(([, p]) => p === "/v1/compare")).toBe(false);
+    expect(readFileSync(reportFile, "utf8")).not.toContain("67%");
+
+    // eval run with gate flags exits 3 and skips compare/verdict/developmentCheck
+    for (const extra of [
+      ["--compare-to", "current", "--fail-on", "regression"],
+      ["--scorer", "States the value", "--task", TASK],
+      ["--scorer", "States the value", "--development-must-pass"],
+    ]) {
+      const aq = setupGated("agentcore_runtime");
+      Object.assign(aq.result, { purpose: "judge_labels" });
+      const [code, out] = await runCli(aq, [
+        "eval", "run", "--dataset", "weather", "--target", "my-agent", "--budget", "1", "--poll", "0", "--json", ...extra,
+      ]);
+      expect(code).toBe(3);
+      const data = JSON.parse(out);
+      expect(data.exit_code).toBe(3);
+      expect(data.pass_rate_hidden).toBe(true);
+      expect(data.experiment.summary.scorers[0].pass_rate).toBeNull();
+      expect(aq.calls.some(([, p]) => p === "/v1/compare" || p.endsWith("/verdict"))).toBe(false);
+      expect(aq.experimentQueries.some(([, q]) => q.some(([k]) => k === "development_must_pass"))).toBe(false);
+    }
+
+    // gate --experiment exits 3, skips /verdict, scrubs JSON/report/junit
+    const aqGate = setupGated("agentcore_runtime");
+    Object.assign(aqGate.result, { pass_rate_hidden: true });
+    const [gateCode, gateOut] = await runCli(aqGate, [
+      "gate", "--experiment", RESULT, "--poll", "0", "--json", "--report-file", reportFile, "--junit", junitFile,
+    ]);
+    expect(gateCode).toBe(3);
+    const gateData = JSON.parse(gateOut);
+    expect(gateData.pass_rate_hidden).toBe(true);
+    expect(gateData.task_verdict).toBeNull();
+    expect(gateData.link).toBeNull();
+    expect(gateData.experiment.summary.scorers[0].pass_rate).toBeNull();
+    expect(aqGate.calls.some(([, p]) => p.endsWith("/verdict"))).toBe(false);
+    expect(readFileSync(reportFile, "utf8")).not.toContain("67%");
+    expect(readFileSync(junitFile, "utf8")).toContain('errors="1"');
+    expect(readFileSync(junitFile, "utf8")).not.toContain("0.95");
+  });
+
+  it("rejects invalid --experiment values with exit 2 before calling the API", async () => {
+    const aq = setupGated("agentcore_runtime");
+    for (const bad of ["", "   ", ".", "..", "../other", "a/b", "a\\b", "exp?x=1", "exp#frag", "exp%2F1", "exp\n1", "exp\x00"]) {
+      const [code, , err] = await runCli(aq, ["gate", "--experiment", bad]);
+      expect(code).toBe(2);
+      expect(err).toContain("--experiment");
+    }
+    expect(aq.calls).toHaveLength(0);
+
+    const parsed = parseGateArgs(["--experiment", "exp-1"]);
+    expect(parsed !== "help" && parsed.experiment).toBe("exp-1");
+  });
 });

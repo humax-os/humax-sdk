@@ -9,7 +9,7 @@
  */
 import { context, SpanStatusCode, trace, type Attributes, type Span, type Tracer } from "@opentelemetry/api";
 
-import { agentAttributes, ioAttributes, kindAttributes, llmAttributes, sessionAttributes, text,
+import { agentAttributes, ioAttributes, kindAttributes, llmAttributes, safeJson, sessionAttributes, text,
          toolAttributes } from "./genai.js";
 
 export const HANDLER_NAME = "aq_otel_tracer";
@@ -37,16 +37,29 @@ function unwrap(value: Record<string, any> | undefined): unknown {
   return value;
 }
 
-function plain(value: unknown): unknown {
+function plain(value: unknown, seen = new Set<unknown>()): unknown {
+  if (value && typeof value === "object" && seen.has(value)) return "[Circular]";
   if (value && typeof value === "object" && typeof (value as any).toJSON === "function" && (value as any).lc_serializable) {
     const m = value as Record<string, any>;
     const kind = typeof m.getType === "function" ? m.getType() : typeof m._getType === "function" ? m._getType() : undefined;
     if (kind) return { type: kind, content: m.content, tool_calls: m.tool_calls?.length ? m.tool_calls : undefined,
                        tool_call_id: m.tool_call_id };
   }
-  if (Array.isArray(value)) return value.map(plain);
+  if (Array.isArray(value)) {
+    seen.add(value);
+    try {
+      return value.map((item) => plain(item, seen));
+    } finally {
+      seen.delete(value);
+    }
+  }
   if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, plain(v)]));
+    seen.add(value);
+    try {
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, plain(v, seen)]));
+    } finally {
+      seen.delete(value);
+    }
   }
   return value;
 }
@@ -146,21 +159,38 @@ export function makeHandlerClass(BaseTracer: LangChainTracerBase, tracer?: Trace
       this.spans.delete(run.id);
       const root = this.roots.get(run.id) ?? run.id;
       this.roots.delete(run.id);
-      const attributes = attributesOf(run, !run.parent_run_id);
-      // LangGraph puts the thread ID on the runs inside the graph, not on the graph run itself.
-      const session = attributes["session.id"] ?? this.sessions.get(root);
-      if (typeof session === "string") {
-        Object.assign(attributes, sessionAttributes(session));
-        this.sessions.set(root, session);
+      try {
+        try {
+          const attributes = attributesOf(run, !run.parent_run_id);
+          // LangGraph puts the thread ID on the runs inside the graph, not on the graph run itself.
+          const session = attributes["session.id"] ?? this.sessions.get(root);
+          if (typeof session === "string") {
+            Object.assign(attributes, sessionAttributes(session));
+            if (root !== run.id && this.spans.has(root)) this.sessions.set(root, session);
+          }
+          span.setAttributes(attributes);
+          if (run.tags?.length) {
+            const tags = safeJson(run.tags);
+            if (tags !== undefined) span.setAttribute("tag.tags", tags);
+          }
+        } catch {
+          // Still record error status and end the span when attribute extraction or setting fails.
+        }
+        try {
+          if (run.error) {
+            const errorText = text(run.error);
+            span.setStatus({ code: SpanStatusCode.ERROR, message: errorText?.slice(0, 500) });
+            span.setAttribute("error.message", errorText ?? "");
+          }
+        } catch {
+          // Still end the span when recording error status fails.
+        }
+      } finally {
+        if (root === run.id) this.sessions.delete(root);
+        let endTime: Date | undefined;
+        try { endTime = run.end_time ? new Date(run.end_time) : undefined; } catch { endTime = undefined; }
+        try { span.end(endTime); } catch { /* ignore span end failure */ }
       }
-      if (root === run.id) this.sessions.delete(root);
-      span.setAttributes(attributes);
-      if (run.tags?.length) span.setAttribute("tag.tags", JSON.stringify(run.tags));
-      if (run.error) {
-        span.setStatus({ code: SpanStatusCode.ERROR, message: text(run.error)?.slice(0, 500) });
-        span.setAttribute("error.message", text(run.error) ?? "");
-      }
-      span.end(run.end_time ? new Date(run.end_time) : undefined);
     }
   };
 }

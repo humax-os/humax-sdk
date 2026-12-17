@@ -8,8 +8,8 @@
  */
 import { context, SpanStatusCode, trace, type Attributes, type Span, type Tracer } from "@opentelemetry/api";
 
-import { toAttributes } from "../tracing.js";
-import { agentAttributes, ioAttributes, kindAttributes, llmAttributes, sessionAttributes, text,
+import { safeString, toAttributes } from "../tracing.js";
+import { agentAttributes, ioAttributes, kindAttributes, llmAttributes, safeJson, sessionAttributes, text,
          toolAttributes } from "./genai.js";
 
 /** The parts of an Agents SDK trace this processor reads. */
@@ -74,10 +74,13 @@ function modelSettings(config: Record<string, unknown> | undefined): Attributes 
 /** The attributes of a finished Agents SDK span. */
 export function attributesOf(data: AgentsSpan["spanData"]): Attributes {
   switch (data.type) {
-    case "agent":
+    case "agent": {
+      const tools = data.tools ? safeJson(data.tools) : undefined;
+      const handoffs = data.handoffs ? safeJson(data.handoffs) : undefined;
       return { ...agentAttributes(data.name ?? "agent"),
-               ...(data.tools ? { "aq.agent.tools": JSON.stringify(data.tools) } : {}),
-               ...(data.handoffs ? { "aq.agent.handoffs": JSON.stringify(data.handoffs) } : {}) };
+               ...(tools !== undefined ? { "aq.agent.tools": tools } : {}),
+               ...(handoffs !== undefined ? { "aq.agent.handoffs": handoffs } : {}) };
+    }
     case "function":
       return toolAttributes(data.name ?? "tool", data.input, data.output);
     case "generation": {
@@ -107,7 +110,7 @@ export function attributesOf(data: AgentsSpan["spanData"]): Attributes {
                ...(data.to_agent ? { "graph.node.id": data.to_agent } : {}),
                ...(data.from_agent ? { "graph.node.parent_id": data.from_agent } : {}) };
     case "guardrail":
-      return { ...kindAttributes("GUARDRAIL"), "guardrail.name": String(data.name ?? ""),
+      return { ...kindAttributes("GUARDRAIL"), "guardrail.name": safeString(data.name ?? ""),
                "guardrail.triggered": Boolean(data.triggered) };
     case "mcp_tools":
       return { ...kindAttributes("TOOL"), "tool.name": "list tools", ...ioAttributes(data.server, data.result) };
@@ -137,49 +140,86 @@ export class AgentsProcessor {
   start(): void {}
 
   async onTraceStart(t: AgentsTrace): Promise<void> {
-    const session = sessionAttributes(t.groupId);
-    this.sessions.set(t.traceId, session);
-    const root = this.tracer.startSpan(t.name || "Agent workflow", {
-      attributes: { ...kindAttributes("AGENT"), ...session, "aq.agents.trace_id": t.traceId,
-                    ...toAttributes(Object.fromEntries(Object.entries(t.metadata ?? {})
-                      .map(([k, v]) => [`metadata.${k}`, v]))) },
-    }, context.active());
-    this.roots.set(t.traceId, root);
+    try {
+      const session = sessionAttributes(t.groupId);
+      const metadata = Object.fromEntries(
+        Object.entries(toAttributes(t.metadata)).map(([k, v]) => [`metadata.${k}`, v]),
+      );
+      const root = this.tracer.startSpan(t.name || "Agent workflow", {
+        attributes: { ...kindAttributes("AGENT"), ...session, "aq.agents.trace_id": t.traceId, ...metadata },
+      }, context.active());
+      this.sessions.set(t.traceId, session);
+      this.roots.set(t.traceId, root);
+    } catch {
+      // Telemetry errors must never reject the caller's trace or run.
+    }
   }
 
   async onTraceEnd(t: AgentsTrace): Promise<void> {
-    this.roots.get(t.traceId)?.end();
-    this.roots.delete(t.traceId);
-    this.sessions.delete(t.traceId);
+    try {
+      const root = this.roots.get(t.traceId);
+      this.roots.delete(t.traceId);
+      this.sessions.delete(t.traceId);
+      root?.end();
+    } catch {
+      // Telemetry errors must never reject the caller's trace or run.
+    }
   }
 
   async onSpanStart(s: AgentsSpan): Promise<void> {
-    const parent = (s.parentId && this.spans.get(s.parentId)) || this.roots.get(s.traceId);
-    const ctx = parent ? trace.setSpan(context.active(), parent) : context.active();
-    const otel = this.tracer.startSpan(spanName(s.spanData), {
-      startTime: time(s.startedAt), attributes: { ...(this.sessions.get(s.traceId) ?? {}) },
-    }, ctx);
-    this.spans.set(s.spanId, otel);
+    try {
+      const parent = (s.parentId && this.spans.get(s.parentId)) || this.roots.get(s.traceId);
+      const ctx = parent ? trace.setSpan(context.active(), parent) : context.active();
+      const otel = this.tracer.startSpan(spanName(s.spanData), {
+        startTime: time(s.startedAt), attributes: { ...(this.sessions.get(s.traceId) ?? {}) },
+      }, ctx);
+      this.spans.set(s.spanId, otel);
+    } catch {
+      // Telemetry errors must never break the caller's span or run.
+    }
   }
 
   async onSpanEnd(s: AgentsSpan): Promise<void> {
-    const otel = this.spans.get(s.spanId);
-    if (!otel) return;
-    this.spans.delete(s.spanId);
-    otel.updateName(spanName(s.spanData));
-    otel.setAttributes(attributesOf(s.spanData));
-    if (s.error) {
-      otel.setStatus({ code: SpanStatusCode.ERROR, message: s.error.message });
-      otel.setAttribute("error.message", s.error.message);
+    try {
+      const otel = this.spans.get(s.spanId);
+      if (!otel) return;
+      this.spans.delete(s.spanId);
+      try {
+        try {
+          otel.updateName(spanName(s.spanData));
+          otel.setAttributes(attributesOf(s.spanData));
+        } catch {
+          // Still record error status and end the span when name or attribute extraction fails.
+        }
+        try {
+          if (s.error) {
+            const msg = safeString(s.error.message ?? "");
+            otel.setStatus({ code: SpanStatusCode.ERROR, message: msg });
+            otel.setAttribute("error.message", msg);
+          }
+        } catch {
+          // Still end the span when recording error status fails.
+        }
+      } finally {
+        let endTime: Date | undefined;
+        try { endTime = time(s.endedAt); } catch { endTime = undefined; }
+        try { otel.end(endTime); } catch { /* ignore span end failure */ }
+      }
+    } catch {
+      // Telemetry errors must never stop downstream trace processors or runs.
     }
-    otel.end(time(s.endedAt));
   }
 
   async shutdown(): Promise<void> {
-    for (const span of this.spans.values()) span.end();
-    for (const span of this.roots.values()) span.end();
+    for (const span of this.spans.values()) {
+      try { span.end(); } catch { /* ignore span end failure */ }
+    }
+    for (const span of this.roots.values()) {
+      try { span.end(); } catch { /* ignore span end failure */ }
+    }
     this.spans.clear();
     this.roots.clear();
+    this.sessions.clear();
   }
 
   async forceFlush(): Promise<void> {}

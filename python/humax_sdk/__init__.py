@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 from .calls import model_call, tool_call  # noqa: E402
 from .client import Client  # noqa: E402
@@ -30,7 +30,7 @@ from .publisher import (  # noqa: E402
     CheckRunResult, DEFAULT_CHECK_APP_ID, PrCheckState, PublicationResult,
     publish_check_run, publish_pr_comment, resolve_pr_check_state,
 )
-from .tracing import flush, setup, span, trace  # noqa: E402
+from .tracing import flush, setup, shutdown, span, trace  # noqa: E402
 
 __all__ = [
     "AQError", "HumaxError", "Client", "Config", "Eval", "EvalResult", "RegressionError", "__version__",
@@ -43,7 +43,7 @@ __all__ = [
     "fingerprint_attributes", "flush", "get_dataset",
     "get_scorer", "get_configuration", "init", "instrument", "instrumented", "list_datasets", "list_scorers",
     "CheckRunResult", "DEFAULT_CHECK_APP_ID", "PrCheckState", "PublicationResult",
-    "model_call", "publish_check_run", "publish_pr_comment", "resolve_pr_check_state", "results_v1_to_upload_payload", "span", "NotApplicable", "TaskOutput", "tool_call", "trace", "uninstrument",
+    "model_call", "publish_check_run", "publish_pr_comment", "resolve_pr_check_state", "results_v1_to_upload_payload", "shutdown", "span", "NotApplicable", "TaskOutput", "tool_call", "trace", "uninstrument",
     "validate_flag_record",
 ]
 
@@ -57,9 +57,9 @@ def init(project: str, api_key: str | None = None, endpoint: str | None = None, 
     to HUMAX_UI_URL and then to the address. The earlier AQ_API_KEY, AQ_ENDPOINT and AQ_UI_URL still work.
     """
     config = build(project, api_key, endpoint, ui_url)
-    set_config(config)
     if traces:
         setup(config)
+    set_config(config)
     return config
 
 

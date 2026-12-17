@@ -446,23 +446,7 @@ function sanitizeMetadataValue(value: unknown, seen: Set<unknown>): unknown {
 }
 
 function isJudgeLabelsRun(started?: Experiment | null, exp?: Experiment | null): boolean {
-  for (const payload of [started, exp]) {
-    if (payload && (payload.purpose === "judge_labels" || payload.pass_rate_hidden === true)) return true;
-  }
-  return false;
-}
-
-function sanitizeHiddenExperiment(exp: Experiment, started?: Experiment | null): Experiment {
-  const cleaned = structuredClone(exp);
-  if (started?.purpose && !cleaned.purpose) cleaned.purpose = started.purpose;
-  cleaned.pass_rate_hidden = true;
-  if (Array.isArray(cleaned.summary?.scorers)) {
-    for (const sc of cleaned.summary.scorers) {
-      sc.pass_rate = null;
-      sc.mean = null;
-    }
-  }
-  return cleaned;
+  return report.isPassRateHidden(started) || report.isPassRateHidden(exp);
 }
 
 function scopeRows(rows: Row[], scope: RowScope): Row[] {
@@ -882,13 +866,20 @@ export class Eval {
         localEntries.push([name, fn]);
       }
     }
+    const rawConcurrency = options.concurrency === undefined ? 4 : options.concurrency;
+    if (typeof rawConcurrency !== "number" || !Number.isFinite(rawConcurrency)) {
+      throw new HumaxError(
+        "concurrency must be a finite number.",
+        "Pass a positive whole number such as 4, or leave it out.",
+      );
+    }
     this.localScorers = localEntries;
     const { finalCheckGrant: _omitGrant, ...rest } = options;
     this.options = {
       ...rest,
       scorers: [...(options.scorers ?? [])],
       ...(options.localScorers !== undefined ? { localScorers: Object.fromEntries(localEntries) } : {}),
-      concurrency: Math.max(1, options.concurrency ?? 4),
+      concurrency: Math.max(1, Math.trunc(rawConcurrency)),
     };
   }
 
@@ -1278,7 +1269,7 @@ export class Eval {
         const why = exp.stop_reason || "No reason was given.";
         throw new HumaxError(`The experiment ended as ${exp.status}. ${why}`);
       }
-      const cleanExp = sanitizeHiddenExperiment(exp, started);
+      const cleanExp = report.sanitizeHiddenExperiment(exp, started);
       const runId = cleanExp.id || started?.id;
       this.say(`Uploaded judge-labels run ${runId} for labelling (pass rate hidden under D-035).`);
       if (this.options.failOn !== undefined && this.options.failOn !== null) {

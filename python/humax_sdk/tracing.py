@@ -11,51 +11,177 @@ from __future__ import annotations
 import atexit
 import functools
 import inspect
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from opentelemetry import trace as otel_trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.trace import Status, StatusCode
 
 from .config import Config
 
+class _DelegatingSpanProcessor(SpanProcessor):
+    def __init__(self, inner: SpanProcessor | None) -> None:
+        self._lock = threading.Lock()
+        self._inner = inner
+
+    def on_start(self, span: Any, parent_context: Any = None) -> None:
+        with self._lock:
+            inner = self._inner
+        if inner is not None:
+            inner.on_start(span, parent_context)
+
+    def on_end(self, span: Any) -> None:
+        with self._lock:
+            inner = self._inner
+        if inner is not None:
+            inner.on_end(span)
+
+    def force_flush(self, timeout_millis: int = 30_000) -> bool:
+        with self._lock:
+            inner = self._inner
+        return True if inner is None else bool(inner.force_flush(timeout_millis))
+
+    def shutdown(self) -> None:
+        with self._lock:
+            prev = self._inner
+            self._inner = None
+        if prev is not None:
+            prev.shutdown()
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._inner is not None
+
+    def swap(self, next_proc: SpanProcessor | None) -> SpanProcessor | None:
+        with self._lock:
+            prev = self._inner
+            self._inner = next_proc
+        return prev
+
+
 TRACES_PATH = "/v1/otel/v1/traces"
-_installed: set[tuple[str, str]] = set()
+_lock = threading.Lock()
+_delegates: WeakKeyDictionary[TracerProvider, _DelegatingSpanProcessor] = WeakKeyDictionary()
 _provider: TracerProvider | None = None
+_active_marker: tuple[str, str] | None = None
+_exit_hook = False
+
+
+def _shutdown_quietly(proc: SpanProcessor | None) -> None:
+    if proc is None:
+        return
+    try:
+        proc.shutdown()
+    except Exception:
+        pass
 
 
 def setup(config: Config) -> TracerProvider | None:
-    """Install the exporter once per endpoint and key. Returns the provider that carries it."""
-    global _provider
-    marker = (config.endpoint, config.api_key)
-    if marker in _installed and _provider is not None:
-        return _provider
-    exporter = OTLPSpanExporter(endpoint=config.endpoint + TRACES_PATH,
+    """Install or replace the exporter for ``config``'s endpoint and key. Returns the provider that carries it.
+
+    OpenTelemetry's global tracer provider keeps its initial ``service.name`` resource if ``project`` changes later.
+    """
+    global _provider, _active_marker, _exit_hook
+    endpoint = config.endpoint.rstrip("/")
+    marker = (endpoint, config.api_key)
+    with _lock:
+        current = otel_trace.get_tracer_provider()
+        existing = current if isinstance(current, TracerProvider) else None
+        if (_provider is not None and existing is _provider and _active_marker == marker
+                and (active_slot := _delegates.get(_provider)) is not None and active_slot.is_active()):
+            return _provider
+
+    exporter = OTLPSpanExporter(endpoint=endpoint + TRACES_PATH,
                                 headers={"Authorization": f"Bearer {config.api_key}"})
-    processor = BatchSpanProcessor(exporter)
-    current = otel_trace.get_tracer_provider()
-    if isinstance(current, TracerProvider):
-        provider = current
-    else:
-        resource = Resource.create({"service.name": config.project} if config.project else {})
-        provider = TracerProvider(resource=resource)
-        otel_trace.set_tracer_provider(provider)
-    provider.add_span_processor(processor)
-    if _provider is None:
-        atexit.register(flush)
-    _provider, _ = provider, _installed.add(marker)
-    return provider
+    next_proc: SpanProcessor = BatchSpanProcessor(exporter)
+    detached: list[SpanProcessor] = []
+    attached = False
+    try:
+        with _lock:
+            current = otel_trace.get_tracer_provider()
+            existing = current if isinstance(current, TracerProvider) else None
+            if (_provider is not None and existing is _provider and _active_marker == marker
+                    and (active_slot := _delegates.get(_provider)) is not None and active_slot.is_active()):
+                detached.append(next_proc)
+                target = _provider
+            else:
+                if existing is not None:
+                    slot = _delegates.get(existing)
+                    if slot is None:
+                        slot = _DelegatingSpanProcessor(next_proc)
+                        existing.add_span_processor(slot)
+                        _delegates[existing] = slot
+                    else:
+                        prev = slot.swap(next_proc)
+                        if prev is not None:
+                            detached.append(prev)
+                    attached = True
+                    target = existing
+                else:
+                    resource = Resource.create({"service.name": config.project} if config.project else {})
+                    created = TracerProvider(resource=resource)
+                    slot = _DelegatingSpanProcessor(next_proc)
+                    created.add_span_processor(slot)
+                    otel_trace.set_tracer_provider(created)
+                    _delegates[created] = slot
+                    attached = True
+                    target = created
+                if _provider is not None and _provider is not target:
+                    old_slot = _delegates.get(_provider)
+                    old = old_slot.swap(None) if old_slot is not None else None
+                    if old is not None:
+                        detached.append(old)
+                _provider = target
+                _active_marker = marker
+                if not _exit_hook:
+                    _exit_hook = True
+                    atexit.register(flush)
+    except BaseException:
+        if not attached:
+            _shutdown_quietly(next_proc)
+        raise
+    for proc in detached:
+        _shutdown_quietly(proc)
+    return target
+
+
+def shutdown() -> None:
+    """Detach and shut down the active span processor."""
+    global _provider, _active_marker
+    with _lock:
+        slot = _delegates.get(_provider) if _provider is not None else None
+        prev = slot.swap(None) if slot is not None else None
+        _provider = None
+        _active_marker = None
+    if prev is not None:
+        prev.shutdown()
+
+
+def reset_tracing() -> None:
+    """Forget what ``setup`` installed. For tests."""
+    global _provider, _active_marker
+    with _lock:
+        slot = _delegates.get(_provider) if _provider is not None else None
+        prev = slot.swap(None) if slot is not None else None
+        _delegates.clear()
+        _provider = None
+        _active_marker = None
+    _shutdown_quietly(prev)
 
 
 def flush(timeout_ms: int = 10_000) -> bool:
     """Send the spans that are still waiting. Call it before a short script ends."""
-    return True if _provider is None else bool(_provider.force_flush(timeout_ms))
+    with _lock:
+        provider = _provider
+    return True if provider is None else bool(provider.force_flush(timeout_ms))
 
 
 def _tracer() -> otel_trace.Tracer:

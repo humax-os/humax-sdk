@@ -29,6 +29,7 @@ const AGENT_TARGET_KINDS: Record<string, string> = {
 const JUDGE_BUDGET_KINDS = new Set(["azure_foundry_agent", "gcp_agent_engine"]);
 const ROW_SCOPES = ["all", "development", "held_out"];
 const COMMIT_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
+const BAD_EXPERIMENT_RE = /[/\\?#%\x00-\x1f\x7f]/;
 
 export const RUN_HELP = `Usage: ${PROG} eval run --dataset NAME --target AGENT --budget USD [options]
 
@@ -197,8 +198,24 @@ function integer(flag: string, value: string | undefined): number | undefined {
 function decimal(flag: string, value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
   const n = Number(value);
-  if (value.trim() === "" || Number.isNaN(n)) throw new UsageError(`argument ${flag}: invalid float value: '${value}'`);
+  if (value.trim() === "" || !Number.isFinite(n) || n < 0) {
+    throw new UsageError(`argument ${flag}: invalid float value: '${value}'`);
+  }
   return n;
+}
+
+function seconds(flag: string, value: string | undefined, fallback: number): number {
+  const n = decimal(flag, value) ?? fallback;
+  if (!Number.isFinite(n * 1000)) throw new UsageError(`argument ${flag}: invalid float value: '${value}'`);
+  return n;
+}
+
+function experimentId(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  if (!value.trim() || value === "." || value === ".." || BAD_EXPERIMENT_RE.test(value)) {
+    throw new UsageError("argument --experiment: must be a valid non-empty experiment ID without path or query characters.");
+  }
+  return value;
 }
 
 /** Read `eval run` options. Throws UsageError on a mistake, like a missing needed option. */
@@ -257,7 +274,7 @@ export function parseRunArgs(argv: string[]): RunArgs | "help" {
     agentEndpoint: values["agent-endpoint"], commit: values.commit,
     reportFile: values["report-file"], junit: values.junit,
     allowErrors: integer("--allow-errors", values["allow-errors"]) ?? 0,
-    timeout: decimal("--timeout", values.timeout) ?? 3600, poll: decimal("--poll", values.poll) ?? 3,
+    timeout: seconds("--timeout", values.timeout, 3600), poll: seconds("--poll", values.poll, 3),
     endpoint: values.endpoint, uiUrl: values["ui-url"], json: values.json ?? false,
   };
 }
@@ -291,7 +308,7 @@ export function parseGateArgs(argv: string[]): GateArgs | "help" {
     agent: values.agent ?? values.target,
     task: values.task,
     dataset: values.dataset,
-    experiment: values.experiment,
+    experiment: experimentId(values.experiment),
     budget: values.budget,
     httpPrCheck: values["http-pr-check"] ?? false,
     requestLimit: integer("--max-requests", rawLimit) ?? 10,
@@ -308,8 +325,8 @@ export function parseGateArgs(argv: string[]): GateArgs | "help" {
     commit: values.commit,
     reportFile: values["report-file"],
     junit: values.junit,
-    timeout: decimal("--timeout", values.timeout) ?? 3600,
-    poll: decimal("--poll", values.poll) ?? 3,
+    timeout: seconds("--timeout", values.timeout, 3600),
+    poll: seconds("--poll", values.poll, 3),
     endpoint: values.endpoint,
     uiUrl: values["ui-url"],
     json: values.json ?? false,
@@ -513,32 +530,36 @@ export async function runEval(args: RunArgs, io: Streams, client: Client | null,
     if (!(err instanceof AQError) || err.code !== "wait_timeout") throw err;
     reason = err.message;
   }
+  const hidden = report.isPassRateHidden(started) || report.isPassRateHidden(exp);
+  if (hidden) exp = report.sanitizeHiddenExperiment(exp, started);
   if (["completed", "stopped_budget", "failed", "cancelled", "interrupted"].includes(exp.status)) {
-    if (args.developmentMustPass) {
-      try {
-        developmentCheck = await c.developmentCheck(exp.id);
-      } catch (err) {
-        if (!(err instanceof AQError)) throw err;
+    if (!hidden) {
+      if (args.developmentMustPass) {
+        try {
+          developmentCheck = await c.developmentCheck(exp.id);
+        } catch (err) {
+          if (!(err instanceof AQError)) throw err;
+        }
       }
-    }
-    if (task !== null) {
-      try {
-        taskVerdict = await c.taskVerdict(exp.id, task.id);
-      } catch (err) {
-        if (!(err instanceof AQError)) throw err;
-        taskError = err.message;
+      if (task !== null) {
+        try {
+          taskVerdict = await c.taskVerdict(exp.id, task.id);
+        } catch (err) {
+          if (!(err instanceof AQError)) throw err;
+          taskError = err.message;
+        }
       }
-    }
-    if (base !== null && exp.status === "completed") {
-      try {
-        cmp = await c.compare(base.id, exp.id, slices.length ? { slices, sliceMinDifference: difference } : {});
-      } catch (err) {
-        if (!(err instanceof AQError)) throw err;
-        cmpError = err.message;
+      if (base !== null && exp.status === "completed") {
+        try {
+          cmp = await c.compare(base.id, exp.id, slices.length ? { slices, sliceMinDifference: difference } : {});
+        } catch (err) {
+          if (!(err instanceof AQError)) throw err;
+          cmpError = err.message;
+        }
       }
     }
     ({ code, reason } = report.outcome(exp, cmp, cmpError, {
-      compareWanted: base !== null,
+      compareWanted: !hidden && base !== null,
       failOn: args.failOn,
       allowErrors: args.allowErrors,
       taskWanted: task !== null,
@@ -550,9 +571,10 @@ export async function runEval(args: RunArgs, io: Streams, client: Client | null,
       sliceMinDifference: difference ?? null,
     }));
   }
-  const url = report.link(c.config, exp, base?.id);
+  const url = hidden ? null : report.link(c.config, exp, base?.id);
   const result: report.ReportResult = {
     exit_code: code, reason, verdict: cmp ? cmp.verdict : null, experiment: exp, compare: cmp, link: url,
+    ...(hidden ? { pass_rate_hidden: true, ...(exp.purpose ? { purpose: exp.purpose } : {}) } : {}),
   };
   if (args.developmentMustPass) {
     result.development_must_pass = true;
@@ -584,11 +606,13 @@ export async function runEval(args: RunArgs, io: Streams, client: Client | null,
     line(io.out, JSON.stringify(result, null, 2));
   } else {
     for (const l of report.summaryLines(exp)) say(l);
-    if (cmp !== null) for (const l of report.compareLines(cmp)) say(l);
-    else if (cmpError) say(`The comparison could not be made. ${cmpError}`);
-    if (task !== null) for (const l of report.taskLines(task, taskVerdict)) say(l);
-    if (slices.length) for (const l of report.sliceLines(cmp, slices)) say(l);
-    if (args.developmentMustPass) for (const l of report.developmentLines(result)) say(l);
+    if (!hidden) {
+      if (cmp !== null) for (const l of report.compareLines(cmp)) say(l);
+      else if (cmpError) say(`The comparison could not be made. ${cmpError}`);
+      if (task !== null) for (const l of report.taskLines(task, taskVerdict)) say(l);
+      if (slices.length) for (const l of report.sliceLines(cmp, slices)) say(l);
+      if (args.developmentMustPass) for (const l of report.developmentLines(result)) say(l);
+    }
     if (url) say(`Open the ${base ? "comparison" : "experiment"}: ${url}`);
     if (reason && code !== report.OK) {
       say(`Result: ${code === report.REGRESSION ? "fail" : "not judged"}. ${reason}`);
@@ -614,12 +638,14 @@ export async function runGate(args: GateArgs, io: Streams, client: Client | null
   const c = client ?? new Client({ config: build(null, null, args.endpoint, args.uiUrl) });
 
   let exp: Experiment;
+  let initialExp: Experiment | null = null;
   let task: AgentTask;
   let kind: string | undefined;
   let reason: string | null = null;
 
   if (args.experiment) {
     exp = await c.experiment(args.experiment);
+    initialExp = exp;
     state.started = true;
     let agentId = exp.agent_id ?? undefined;
     if (args.agent) {
@@ -733,6 +759,7 @@ export async function runGate(args: GateArgs, io: Streams, client: Client | null
     say("Note: runs started with an API key execute Practice rows and can block below-bar changes, "
       + "but cannot pass a task bar. Pass gate --experiment with a member Final check run to pass the gate.");
     exp = started;
+    initialExp = started;
     try {
       exp = await c.wait(started.id, {
         pollMs: args.poll * 1000, timeoutMs: args.timeout * 1000, signal,
@@ -748,26 +775,31 @@ export async function runGate(args: GateArgs, io: Streams, client: Client | null
     }
   }
 
+  const hidden = report.isPassRateHidden(initialExp) || report.isPassRateHidden(exp);
+  if (hidden) exp = report.sanitizeHiddenExperiment(exp, initialExp);
   let code = report.UNJUDGED;
   let taskVerdict: TaskVerdict | null = null;
   let taskError: string | null = null;
   if (["completed", "stopped_budget", "failed", "cancelled", "interrupted"].includes(exp.status)) {
-    try {
-      taskVerdict = await c.taskVerdict(exp.id, task.id);
-    } catch (err) {
-      if (!(err instanceof AQError)) throw err;
-      taskError = err.message;
+    if (!hidden) {
+      try {
+        taskVerdict = await c.taskVerdict(exp.id, task.id);
+      } catch (err) {
+        if (!(err instanceof AQError)) throw err;
+        taskError = err.message;
+      }
     }
     ({ code, reason } = report.outcome(exp, null, null, {
       compareWanted: false, failOn: null, taskWanted: true, taskVerdict, taskError,
     }));
   }
 
-  const url = report.link(c.config, exp, null);
+  const url = hidden ? null : report.link(c.config, exp, null);
   const result: report.ReportResult = {
     exit_code: code, reason, verdict: null, experiment: exp, compare: null, link: url,
     task: { id: task.id, name: task.name, agent_id: task.agent_id, dataset_id: task.dataset_id },
     task_verdict: taskVerdict,
+    ...(hidden ? { pass_rate_hidden: true, ...(exp.purpose ? { purpose: exp.purpose } : {}) } : {}),
   };
   if (kind === "http") {
     result.cost_note = "The HTTP agent's own cost is not included. The budget covers judge model calls only.";
@@ -788,7 +820,7 @@ export async function runGate(args: GateArgs, io: Streams, client: Client | null
     line(io.out, JSON.stringify(result, null, 2));
   } else {
     for (const l of report.summaryLines(exp)) say(l);
-    for (const l of report.taskLines(task, taskVerdict)) say(l);
+    if (!hidden) for (const l of report.taskLines(task, taskVerdict)) say(l);
     if (url) say(`Open the experiment: ${url}`);
     if (reason && code !== report.OK) {
       say(`Result: ${code === report.REGRESSION ? "fail" : "not judged"}. ${reason}`);

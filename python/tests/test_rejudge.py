@@ -70,3 +70,28 @@ def test_preflight_coverage_error_runs_no_local_check(client, aq, code):
         Eval.rejudge(BASE, local_scorers={"Intensity band": lambda **kw: ran.append(kw)}, client=client)
     assert error.value.code == code and not ran
     assert all(m == "GET" for m, _, _ in aq.calls)
+
+
+@pytest.mark.parametrize("grant", [None, "fcg_test_token"])
+def test_rejudge_encodes_experiment_id_and_rejects_invalid_ids(client, monkeypatch, grant):
+    seen_paths = []
+    real_get = client.get
+
+    def get(path, **params):
+        if path.startswith("/v1/experiments/"):
+            seen_paths.append(path)
+            return {"rejudge": None}
+        return real_get(path, **params)
+
+    monkeypatch.setattr(client, "get", get)
+    with pytest.raises(HumaxError, match="re-judg"):
+        Eval.rejudge("../a/b?c=1#d", local_scorers={"Intensity band": lambda **kw: True},
+                     client=client, final_check_grant=grant)
+    assert seen_paths == ["/v1/experiments/..%2Fa%2Fb%3Fc%3D1%23d"]
+
+    calls_before = len(seen_paths)
+    for bad in ("", ".", "..", "bad\nid", "bad\x00id"):
+        with pytest.raises(HumaxError, match="experiment_id"):
+            Eval.rejudge(bad, local_scorers={"Intensity band": lambda **kw: True},
+                         client=client, final_check_grant=grant)
+    assert len(seen_paths) == calls_before

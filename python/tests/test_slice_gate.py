@@ -162,6 +162,7 @@ def test_a_dimension_without_tags_or_a_missing_slice_result_is_not_judged(client
 
 @pytest.mark.parametrize("mutate", [
     lambda s: s["slices"][1].update(result="no_clear_difference"),  # Says no difference, but a scorer regressed.
+    lambda s: s["slices"][1].update(result="no_clear_difference", scorers=[{**s["slices"][1]["scorers"][0], "status": "not_compared", "verdict": "no_clear_difference"}]),
     lambda s: s["slices"][0].update(dimension="entity"),
     lambda s: s["slices"][0].update(rows=0),
     lambda s: s.update(slices=[]),

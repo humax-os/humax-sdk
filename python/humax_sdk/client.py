@@ -26,6 +26,13 @@ MAX_CHECK_NAME = 200
 MAX_CHECK_DESCRIPTION = 2000
 PAGE = 1000
 RETRY_AFTER_CAP_S = 30.0
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _encode_segment(value: str, name: str) -> str:
+    if not isinstance(value, str) or value in ("", ".", "..") or _CONTROL_CHARS.search(value):
+        raise HumaxError(f"{name} must be a valid non-empty identifier.", f"Pass a valid {name}.")
+    return quote(value, safe="")
 
 
 def _error(resp: httpx.Response) -> HumaxError:
@@ -144,11 +151,12 @@ class Client:
 
     def rows(self, dataset_id: str, version: int | None = None, *, split: str | None = None,
              final_check_grant: str | None = None) -> list[dict[str, Any]]:
+        encoded_id = _encode_segment(dataset_id, "dataset_id")
         grant = resolve_final_check_grant(final_check_grant, allow_env=split == "held_out")
         kwargs = _header_kwargs(grant)
         rows: list[dict[str, Any]] = []
         while True:
-            page = self.get(f"/v1/datasets/{dataset_id}/rows", version=version, split=split,
+            page = self.get(f"/v1/datasets/{encoded_id}/rows", version=version, split=split,
                             limit=PAGE, offset=len(rows), **kwargs)
             rows.extend(page)
             if len(page) < PAGE:
@@ -258,7 +266,7 @@ class Client:
             return check
         config = dict(check["config"]) if isinstance(check.get("config"), dict) else {}
         try:
-            return self.put(f"/v1/scorers/{check['id']}", {
+            return self.put(f"/v1/scorers/{_encode_segment(check['id'], 'check_id')}", {
                 "name": check["name"],
                 "kind": "reported",
                 "config": config,
@@ -307,7 +315,7 @@ class Client:
             raise HumaxError("A configuration label must be dev, staging or prod.",
                           "Choose one of the agent's environment labels.")
         try:
-            bundle = self.get(f"/v1/connected-agents/{agent_id}/configuration-label", label=label)
+            bundle = self.get(f"/v1/connected-agents/{_encode_segment(agent_id, 'agent_id')}/configuration-label", label=label)
             if not isinstance(bundle, dict):
                 raise ValueError
             canonical = bundle["canonical_content"]
@@ -341,11 +349,11 @@ class Client:
         return self.get("/v1/experiments", limit=200, **filters)
 
     def experiment(self, experiment_id: str) -> dict[str, Any]:
-        return self.get(f"/v1/experiments/{experiment_id}")
+        return self.get(f"/v1/experiments/{_encode_segment(experiment_id, 'experiment_id')}")
 
     def development_check(self, experiment_id: str) -> dict[str, Any] | None:
         """Read frozen development must-pass observations. This is not release acceptance."""
-        return self.get(f"/v1/experiments/{experiment_id}", development_must_pass="true").get("development_check")
+        return self.get(f"/v1/experiments/{_encode_segment(experiment_id, 'experiment_id')}", development_must_pass="true").get("development_check")
 
     def compare(self, base: str, candidate: str, *, slices: Sequence[str] = (),
                 slice_min_difference: float | None = None) -> dict[str, Any]:
@@ -396,7 +404,7 @@ class Client:
 
     def task_verdict(self, experiment_id: str, task_id: str) -> dict[str, Any]:
         """Read the server's verdict against the named task's current signed bar."""
-        return self.get(f"/v1/experiments/{experiment_id}/verdict", task_id=task_id)
+        return self.get(f"/v1/experiments/{_encode_segment(experiment_id, 'experiment_id')}/verdict", task_id=task_id)
 
     def pr_decision(self, task_id: str, *, commit_sha: str | None = None,
                     experiment_id: str | None = None) -> dict[str, Any]:
@@ -409,7 +417,7 @@ class Client:
             raise HumaxError("commit_sha must be a 40 or 64 character hexadecimal SHA.", "Pass the full Git commit SHA.")
         if experiment_id is not None and (not isinstance(experiment_id, str) or not UUID.fullmatch(experiment_id)):
             raise HumaxError("experiment_id must be a valid UUID.", "Pass the experiment ID returned by Humax OS.")
-        data = self.get(f"/v1/agent-tasks/{quote(task_id, safe='')}/pr-decision", commit_sha=commit_sha, experiment_id=experiment_id)
+        data = self.get(f"/v1/agent-tasks/{_encode_segment(task_id, 'task_id')}/pr-decision", commit_sha=commit_sha, experiment_id=experiment_id)
         if not isinstance(data, dict):
             raise HumaxError("Humax OS returned an invalid PR decision response.", "Check the endpoint address and try again.", code="invalid_response")
         return data
@@ -432,7 +440,7 @@ class Client:
 
     def outcome_label_map(self, task_id: str) -> dict[str, Any]:
         """The task's current customer-label vocabulary and its earlier versions."""
-        return self.get(f"/v1/agent-tasks/{task_id}/outcome-label-map")
+        return self.get(f"/v1/agent-tasks/{_encode_segment(task_id, 'task_id')}/outcome-label-map")
 
     def start(self, body: dict[str, Any]) -> dict[str, Any]:
         return self.post("/v1/experiments", body)
@@ -445,7 +453,7 @@ class Client:
         return self.post("/v1/experiments/upload", body, **_header_kwargs(grant))
 
     def cancel(self, experiment_id: str) -> dict[str, Any]:
-        return self.post(f"/v1/experiments/{experiment_id}/cancel", {})
+        return self.post(f"/v1/experiments/{_encode_segment(experiment_id, 'experiment_id')}/cancel", {})
 
     # ── PR shadow/sandbox replay ─────────────────────────────────────────
 
@@ -500,7 +508,7 @@ class Client:
     def pr_replay(self, replay_id: str) -> dict[str, Any]:
         if not isinstance(replay_id, str) or not UUID.fullmatch(replay_id):
             raise HumaxError("replay_id must be a valid UUID.", "Pass the replay ID returned by Humax OS.")
-        return self.get(f"/v1/experiments/pr-replay/{quote(replay_id, safe='')}")
+        return self.get(f"/v1/experiments/pr-replay/{_encode_segment(replay_id, 'replay_id')}")
 
     def list_pr_replays(self, agent_id: str | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
         if type(limit) is not int or not 1 <= limit <= 100:

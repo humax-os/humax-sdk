@@ -131,3 +131,10 @@ def test_completed_error_and_timeout_keep_the_allowed_error_policy():
     exp["summary"]["scorers"][0]["scored"] = 1
     assert report.outcome(exp, cmp, None, compare_wanted=True, fail_on="regression", allow_errors=2)[0] == report.OK
     assert report.outcome(exp, cmp, None, compare_wanted=True, fail_on="regression", allow_errors=1)[0] == report.UNJUDGED
+
+
+@pytest.mark.parametrize("verdict", ["unknown_future_verdict", None, 123, ["regression"]])
+def test_unrecognized_comparison_verdict_cannot_pass(verdict):
+    exp, cmp = experiment("candidate", "Candidate"), comparison()
+    cmp["verdict"] = verdict
+    assert report.outcome(exp, cmp, None, compare_wanted=True, fail_on="regression")[0] == report.UNJUDGED

@@ -154,7 +154,8 @@ export function withScoringProblem(problem: typeof SCORING_PROBLEMS[number]): Fa
   if (problem === "missing_requested_scorers") aq.result.scorers = [];
   if (problem === "no_paired_scores") {
     // Both runs scored a row, but their successful rows differ, so the API has no scored pair.
-    aq.result.summary!.target_errors = aq.compare.base.summary!.target_errors = 2;
+    Object.assign(aq.result.summary!, { ok: 1, target_errors: 2 });
+    Object.assign(aq.compare.base.summary!, { ok: 1, target_errors: 2 });
     candidate.scored = baseline.scored = 1;
     Object.assign(aq.compare.scorers[0], { difference: null, base_mean: null, candidate_mean: null,
       improved: 0, regressed: 0, unchanged: 0, excluded: 3 });
