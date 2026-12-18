@@ -30,7 +30,7 @@ pip install "humax-overrides[anthropic]"      # Anthropic SDK wrapper
 If you are building from source or installing in an air-gapped environment:
 
 ```bash
-pip install ./humax_overrides-0.1.1-py3-none-any.whl
+pip install ./humax_overrides-0.1.2-py3-none-any.whl
 ```
 
 The package has no required dependencies and works completely offline without
@@ -853,10 +853,10 @@ client = wrap_fail_open(
   base URL keep working unchanged.
 - Wrapping `httpx` clients requires the optional `httpx` `v0.x` package
   (`pip install "httpx<1"`). Wrapping callables works without `httpx`.
-- **Known limitation (`httpx2`):** Recent releases of the `anthropic` and
-  `openai` Python SDKs use `httpx2` instead of `httpx` `v0.x`. Passing one of
-  those clients directly to `wrap_fail_open` currently raises `TypeError`, even
-  when `httpx` is also installed.
+- **`httpx2` support:** Both `httpx2` (used by recent `anthropic` and `openai`
+  Python SDK releases) and `httpx` `v0.x` are supported, including side by side
+  in the same process. Pass either client (or an SDK client wrapping one) to
+  `wrap_fail_open`, and install whichever optional package you use.
 
 ## Earlier names
 

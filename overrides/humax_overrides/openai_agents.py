@@ -31,19 +31,22 @@ from __future__ import annotations
 
 import copy
 import inspect
+import logging
 import math
 import threading
 import weakref
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import is_dataclass, replace
 from typing import Any
 
 from . import (
-    DESCRIBE_KEY, MAIN_NODE, REASONING_EFFORTS, STRONG_FIRST_STEPDOWN, CallReceipts, Node, NodeSettings,
-    OverrideError, Resolved, RoutedAnswer, Routing, _current_otel_context, describe, openai_reasoning_check, resolve,
-    stepdown_allowed,
+    DESCRIBE_KEY, ENV_FLAG, MAIN_NODE, REASONING_EFFORTS, STRONG_FIRST_STEPDOWN, CallReceipts, Node, NodeSettings,
+    OverrideError, Resolved, RoutedAnswer, Routing, _current_otel_context, _mark_describe_span, describe,
+    openai_reasoning_check, overrides_enabled, resolve, stepdown_allowed,
 )
+
+_LOG = logging.getLogger("humax_overrides.openai_agents")
 
 __all__ = [
     "apply",
@@ -88,6 +91,22 @@ def _nodes(nodes: Iterable[Any] | None) -> dict[str, Node] | None:
     return out
 
 
+def _check_inherited_effort(settings: Any, *, default_model: str, model_id: str,
+                            temperature: float | None, top_p: float | None,
+                            current: str | None) -> str | None:
+    inherited = getattr(getattr(settings, "reasoning", None), "effort", None)
+    if current is not None or inherited is None:
+        return None
+    if model_id != default_model:
+        if inherited not in REASONING_EFFORTS:
+            raise OverrideError(
+                f"AQ cannot check inherited reasoning_effort {inherited!r} when switching models. "
+                "Clear the agent's model_settings.reasoning, or request low, medium or high explicitly "
+                "for a model that supports it.")
+        openai_reasoning_check(model_id, inherited, temperature=temperature, top_p=top_p)
+    return inherited
+
+
 def resolve_for_agent(payload: Any, agent: Any, *, allowed_models: Iterable[str],
                       env: Mapping[str, str] | None = None,
                       authenticated_caller: str | None = None,
@@ -119,23 +138,39 @@ def resolve_for_agent(payload: Any, agent: Any, *, allowed_models: Iterable[str]
     """
     settings = agent.model_settings
     defaults = _defaults(agent)
+    node_agents = list(nodes) if nodes is not None else None
+    declared_nodes = _nodes(node_agents)
     resolved = resolve(payload, **defaults, allowed_models=allowed_models, env=env, provider="openai",
                        max_tokens=getattr(settings, "max_tokens", None),
                        temperature=getattr(settings, "temperature", None), top_p=getattr(settings, "top_p", None),
                        authenticated_caller=authenticated_caller, normal_context=normal_context,
-                       allowed_contexts=allowed_contexts, context_resolver=context_resolver, nodes=_nodes(nodes),
+                       allowed_contexts=allowed_contexts, context_resolver=context_resolver, nodes=declared_nodes,
                        routing=routing, accept_checks=accept_checks, routing_modes=routing_modes)
-    inherited = getattr(getattr(settings, "reasoning", None), "effort", None)
-    if resolved.reasoning_effort is not None or inherited is None or resolved.routing is not None:
-        return resolved
-    if resolved.model_id != defaults["model_id"]:
-        if inherited not in REASONING_EFFORTS:
-            raise OverrideError(
-                f"AQ cannot check inherited reasoning_effort {inherited!r} when switching models. "
-                "Clear the agent's model_settings.reasoning, or request low, medium or high explicitly "
-                "for a model that supports it.")
-        openai_reasoning_check(resolved.model_id, inherited, temperature=resolved.temperature, top_p=resolved.top_p)
-    return replace(resolved, reasoning_effort=inherited)
+    changes: dict[str, Any] = {}
+    if resolved.routing is None:
+        inherited = _check_inherited_effort(
+            settings, default_model=defaults["model_id"], model_id=resolved.model_id,
+            temperature=resolved.temperature, top_p=resolved.top_p, current=resolved.reasoning_effort,
+        )
+        if inherited is not None:
+            changes["reasoning_effort"] = inherited
+    if node_agents and declared_nodes is not None and resolved.nodes is not None:
+        updated_nodes: dict[str, NodeSettings] | None = None
+        for node_agent in node_agents:
+            name = node_agent.name
+            node_settings = resolved.nodes[name]
+            node_inherited = _check_inherited_effort(
+                node_agent.model_settings, default_model=declared_nodes[name].model_id, model_id=node_settings.model_id,
+                temperature=node_settings.temperature, top_p=node_settings.top_p,
+                current=node_settings.reasoning_effort,
+            )
+            if node_inherited is not None:
+                if updated_nodes is None:
+                    updated_nodes = dict(resolved.nodes)
+                updated_nodes[name] = replace(node_settings, reasoning_effort=node_inherited)
+        if updated_nodes is not None:
+            changes["nodes"] = updated_nodes
+    return replace(resolved, **changes) if changes else resolved
 
 
 def describe_agent(payload: Any, agent: Any, *, allowed_models: Iterable[str],
@@ -155,6 +190,9 @@ def describe_agent(payload: Any, agent: Any, *, allowed_models: Iterable[str],
     """
     if not isinstance(payload, Mapping) or payload.get(DESCRIBE_KEY) is not True:
         return None
+    _mark_describe_span()
+    if not overrides_enabled(env):
+        return {"aq": {"describe": None, "describe_ignored": f"{ENV_FLAG} is not set on this deployment"}}
     return describe(payload, **_defaults(agent), allowed_models=allowed_models, env=env,
                     allowed_contexts=allowed_contexts, context_resolver=context_resolver, nodes=_nodes(nodes),
                     routing=routing, accept_checks=accept_checks, routing_modes=routing_modes)
@@ -228,8 +266,138 @@ def apply_node(agent: Any, resolved: Resolved, *, model_factory: Callable[[str],
 # Tracks responses/streamed output items already recorded by a routing proxy per CallReceipts so
 # receipt_hooks skips duplicates even when RunConfig(model_provider=...) leaves agent.model as a string.
 _UNSET = object()
+_DEAD_REF = object()
+_FAKE_RESPONSE_ID = "__fake_id__"
 _RECORDED_MARKERS_LOCK = threading.Lock()
 _RECORDED_MARKERS: weakref.WeakKeyDictionary[Any, deque[tuple[str, Any]]] = weakref.WeakKeyDictionary()
+_PENDING_CALLS: weakref.WeakKeyDictionary[Any, deque[_PendingCall]] = weakref.WeakKeyDictionary()
+
+
+def _make_ref(obj: Any) -> tuple[bool, Any]:
+    if obj is None:
+        return (False, None)
+    try:
+        return (True, weakref.ref(obj))
+    except TypeError:
+        return (False, obj)
+
+
+def _read_ref(pair: tuple[bool, Any]) -> Any:
+    is_weak, val = pair
+    if not is_weak:
+        return val
+    resolved = val()
+    return _DEAD_REF if resolved is None else resolved
+
+
+class _PendingCall:
+    __slots__ = ("context_ref", "agent_ref", "input_items", "bound", "state")
+
+    def __init__(self, context: Any, agent: Any, input_items: list[Any] | None) -> None:
+        self.context_ref = _make_ref(context)
+        self.agent_ref = _make_ref(agent)
+        self.input_items = input_items
+        self.bound = False
+        self.state = "pending"
+
+
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    return obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default)
+
+
+def _valid_response_id(response: Any, primary: str, fallback: str) -> str | None:
+    value = _field(response, primary, _UNSET)
+    if value is _UNSET and isinstance(response, Mapping):
+        value = response.get(fallback, _UNSET)
+    if isinstance(value, str) and value and value != _FAKE_RESPONSE_ID:
+        return value
+    return None
+
+
+def _get_pending_deque(receipts: Any, *, create: bool) -> deque[_PendingCall] | None:
+    pending = getattr(receipts, "_oa_pending_calls", None)
+    if pending is not None:
+        return pending
+    pending = _PENDING_CALLS.get(receipts)
+    if pending is not None or not create:
+        return pending
+    pending = deque()
+    try:
+        setattr(receipts, "_oa_pending_calls", pending)
+    except AttributeError:
+        _PENDING_CALLS[receipts] = pending
+    return pending
+
+
+def _prune_pending(pending: deque[_PendingCall], dropped: list[Any]) -> None:
+    for idx in range(len(pending) - 1, -1, -1):
+        entry = pending[idx]
+        if _read_ref(entry.context_ref) is _DEAD_REF or _read_ref(entry.agent_ref) is _DEAD_REF:
+            dropped.append(entry)
+            del pending[idx]
+
+
+def _record_pending_call(receipts: Any, context: Any, agent: Any, input_items: Any) -> None:
+    entry = _PendingCall(context, agent, input_items if isinstance(input_items, list) else None)
+    dropped: list[Any] = []
+    with _RECORDED_MARKERS_LOCK:
+        pending = _get_pending_deque(receipts, create=True)
+        assert pending is not None
+        _prune_pending(pending, dropped)
+        while len(pending) >= 64:
+            dropped.append(pending.popleft())
+        pending.append(entry)
+    del dropped
+
+
+def _bind_pending_call(receipts: Any, input_items: Any) -> _PendingCall | None:
+    if not isinstance(input_items, list):
+        return None
+    dropped: list[Any] = []
+    found: _PendingCall | None = None
+    with _RECORDED_MARKERS_LOCK:
+        pending = _get_pending_deque(receipts, create=False)
+        if pending:
+            _prune_pending(pending, dropped)
+            for idx in range(len(pending) - 1, -1, -1):
+                entry = pending[idx]
+                if entry.state == "pending" and entry.input_items is input_items:
+                    entry.bound = True
+                    found = entry
+                    break
+    del dropped
+    return found
+
+
+def _consume_pending_call(receipts: Any, context: Any, agent: Any, response: Any) -> bool:
+    output = _field(response, "output") if response is not None else None
+    valid_id = _valid_response_id(response, "response_id", "id") if response is not None else None
+    resp_is_empty_anon = response is not None and not output and valid_id is None
+    preferred_state = "empty_anon" if resp_is_empty_anon else "other"
+    dropped: list[Any] = []
+    recorded = False
+    with _RECORDED_MARKERS_LOCK:
+        pending = _get_pending_deque(receipts, create=False)
+        if pending:
+            _prune_pending(pending, dropped)
+            matches = [
+                idx for idx in range(len(pending) - 1, -1, -1)
+                if _read_ref(pending[idx].context_ref) is context and _read_ref(pending[idx].agent_ref) is agent
+            ]
+            chosen = next(
+                (i for i in matches if pending[i].state == preferred_state
+                 or (pending[i].state == "pending" and not pending[i].bound)),
+                None,
+            )
+            if chosen is None:
+                chosen = next((i for i in matches if pending[i].state == "pending"), None)
+            if chosen is not None:
+                entry = pending[chosen]
+                dropped.append(entry)
+                del pending[chosen]
+                recorded = resp_is_empty_anon and entry.state == "empty_anon"
+    del dropped
+    return recorded
 
 
 def _mark_proxy_recorded(receipts: Any, kind: str, target: Any) -> None:
@@ -255,8 +423,8 @@ def _consume_proxy_recorded(receipts: Any, response: Any) -> bool:
     drain = getattr(receipts, "_drain", None)
     if callable(drain):
         drain()
-    output = getattr(response, "output", None)
-    response_id = getattr(response, "response_id", _UNSET)
+    output = _field(response, "output")
+    valid_id = _valid_response_id(response, "response_id", "id")
     removed: Any = None
     found = False
     with _RECORDED_MARKERS_LOCK:
@@ -273,11 +441,15 @@ def _consume_proxy_recorded(receipts: Any, response: Any) -> bool:
                     del markers[idx]
                     found = True
                     break
-                if kind == "empty_response_id" and not output and response_id == target:
-                    removed = markers[idx]
-                    del markers[idx]
-                    found = True
-                    break
+                if kind == "empty_response" and not output:
+                    marked_resp, marked_output, marked_id = target
+                    if (marked_resp is response
+                            or (marked_output is not None and marked_output is output)
+                            or (marked_id is not None and valid_id == marked_id)):
+                        removed = markers[idx]
+                        del markers[idx]
+                        found = True
+                        break
     del removed
     return found
 
@@ -297,16 +469,22 @@ def receipt_hooks(receipts: CallReceipts, **extra: Any) -> Any:
     from agents import RunHooks
 
     class ReceiptHooks(RunHooks):
+        async def on_llm_start(self, context: Any, agent: Any, system_prompt: Any, input_items: Any) -> None:
+            if getattr(getattr(agent, "model", None), "_receipts", None) is not receipts:
+                _record_pending_call(receipts, context, agent, input_items)
+
         async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
-            if (_consume_proxy_recorded(receipts, response)
+            drain = getattr(receipts, "_drain", None)
+            if callable(drain):
+                drain()
+            pending_recorded = _consume_pending_call(receipts, context, agent, response)
+            marker_recorded = _consume_proxy_recorded(receipts, response)
+            if (pending_recorded or marker_recorded
                     or getattr(getattr(agent, "model", None), "_receipts", None) is receipts):
                 return
-            usage = getattr(response, "usage", None)
-            known = usage is not None and getattr(usage, "requests", 0) > 0
+            tokens_in, tokens_out = _usage_counts(_field(response, "usage"))
             settings = agent.model_settings
-            receipts.record(agent.name, _model_name(agent),
-                            tokens_in=usage.input_tokens if known else None,
-                            tokens_out=usage.output_tokens if known else None,
+            receipts.record(agent.name, _model_name(agent), tokens_in=tokens_in, tokens_out=tokens_out,
                             max_tokens=getattr(settings, "max_tokens", None),
                             reasoning_effort=getattr(getattr(settings, "reasoning", None), "effort", None), **extra)
 
@@ -317,22 +495,15 @@ def _usage_counts(usage: Any) -> tuple[Any, Any]:
     """Input and output tokens from OpenAI Agents ``Usage`` or OpenAI ``ResponseUsage``."""
     if usage is None:
         return None, None
-    if isinstance(usage, Mapping):
-        requests = usage.get("requests")
-        if requests is not None and (isinstance(requests, bool) or not isinstance(requests, int) or requests <= 0):
-            return None, None
-        tokens_in = usage.get("input_tokens") if "input_tokens" in usage else usage.get("prompt_tokens")
-        tokens_out = usage.get("output_tokens") if "output_tokens" in usage else usage.get("completion_tokens")
-        return tokens_in, tokens_out
-    requests = getattr(usage, "requests", None)
-    if requests is not None and (isinstance(requests, bool) or not isinstance(requests, int) or requests <= 0):
+    requests = _field(usage, "requests", _UNSET)
+    if requests is not _UNSET and (isinstance(requests, bool) or not isinstance(requests, int) or requests <= 0):
         return None, None
-    tokens_in = getattr(usage, "input_tokens", None)
+    tokens_in = _field(usage, "input_tokens")
     if tokens_in is None:
-        tokens_in = getattr(usage, "prompt_tokens", None)
-    tokens_out = getattr(usage, "output_tokens", None)
+        tokens_in = _field(usage, "prompt_tokens")
+    tokens_out = _field(usage, "output_tokens")
     if tokens_out is None:
-        tokens_out = getattr(usage, "completion_tokens", None)
+        tokens_out = _field(usage, "completion_tokens")
     return tokens_in, tokens_out
 
 
@@ -455,21 +626,31 @@ class _AsyncStream:
         self._finish_fn: Callable[..., None] | None = None
         self._usage: tuple[Any, Any] = (None, None)
         self._terminal_response: Any = None
+        self._first_output_item: Any = None
         self._started = False
         self._yielded = False
         self._completed = False
         self._recorded = False
+        self._closed = False
 
     def __aiter__(self) -> _AsyncStream:
         return self
 
     async def _ensure_started(self) -> Any:
+        if self._closed:
+            return None
         if not self._started:
             self._started = True
             raw, self._finish_fn = self._start_fn()
             if inspect.isawaitable(raw):
                 raw = await raw
-            self._stream = raw.__aiter__()
+            stream = raw.__aiter__()
+            if self._closed:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+                return None
+            self._stream = stream
         return self._stream
 
     def _record_once(self, *, defer: bool = False) -> None:
@@ -477,31 +658,55 @@ class _AsyncStream:
             return
         self._recorded = True
         if self._finish_fn is not None and (self._completed or self._yielded):
-            self._finish_fn(self._usage, self._terminal_response, defer=defer)
+            if self._first_output_item is not None:
+                self._finish_fn(self._usage, self._terminal_response, defer=defer,
+                                first_output_item=self._first_output_item)
+            else:
+                self._finish_fn(self._usage, self._terminal_response, defer=defer)
 
     async def _close_inner(self) -> None:
-        aclose = getattr(self._stream, "aclose", None)
+        stream, self._stream = self._stream, None
+        aclose = getattr(stream, "aclose", None)
         if callable(aclose):
             await aclose()
 
     async def __anext__(self) -> Any:
+        if self._closed:
+            raise StopAsyncIteration
         try:
             stream = await self._ensure_started()
+            if stream is None:
+                raise StopAsyncIteration
             event = await stream.__anext__()
+            if self._closed:
+                raise StopAsyncIteration
         except StopAsyncIteration:
-            self._completed = True
+            if not self._closed:
+                self._completed = True
+            self._closed = True
             self._record_once()
             raise
         except BaseException:
+            self._closed = True
             try:
                 await self._close_inner()
+            except Exception:
+                _LOG.warning("humax_overrides could not close stream after failure", exc_info=True)
             finally:
-                self._record_once()
+                try:
+                    self._record_once()
+                except Exception:
+                    _LOG.warning("humax_overrides could not record call receipt after failure", exc_info=True)
             raise
         self._yielded = True
         self._usage = _stream_usage(event) or self._usage
-        if getattr(event, "type", None) == "response.completed":
-            event_response = getattr(event, "response", None)
+        event_type = _field(event, "type")
+        if self._first_output_item is None and event_type == "response.output_item.done":
+            item = _field(event, "item")
+            if item is not None:
+                self._first_output_item = item
+        if event_type == "response.completed":
+            event_response = _field(event, "response")
             if event_response is not None:
                 self._terminal_response = event_response
             self._completed = True
@@ -509,10 +714,14 @@ class _AsyncStream:
         return event
 
     async def aclose(self) -> None:
+        self._closed = True
         try:
             await self._close_inner()
         finally:
-            self._record_once()
+            try:
+                self._record_once()
+            except Exception:
+                _LOG.warning("humax_overrides could not record call receipt on close", exc_info=True)
 
     async def __aenter__(self) -> _AsyncStream:
         return self
@@ -553,8 +762,11 @@ def _receipt_proxy_class() -> type[Any]:
                 args, kwargs, settings.max_tokens, clear_reasoning=settings.reasoning_effort is None,
             )
             response = await inner.get_response(*call_args, **call_kwargs)
-            tokens_in, tokens_out = _usage_counts(getattr(response, "usage", None))
-            self._record_call(settings, tokens_in=tokens_in, tokens_out=tokens_out, extra=receipt_extra)
+            try:
+                tokens_in, tokens_out = _usage_counts(_field(response, "usage"))
+                self._record_call(settings, tokens_in=tokens_in, tokens_out=tokens_out, extra=receipt_extra)
+            except Exception:
+                _LOG.warning("humax_overrides could not record call receipt", exc_info=True)
             _mark_proxy_recorded(self._receipts, "response", response)
             return response
 
@@ -562,21 +774,42 @@ def _receipt_proxy_class() -> type[Any]:
             def start() -> tuple[Any, Callable[..., None]]:
                 inner, settings, receipt_extra = self._target()
                 otel_context = _current_otel_context()
+                input_items = args[1] if len(args) >= 2 else kwargs.get("input")
+                pending_call = _bind_pending_call(self._receipts, input_items)
                 call_args, call_kwargs = _with_model_settings(
                     args, kwargs, settings.max_tokens, clear_reasoning=settings.reasoning_effort is None,
                 )
 
-                def finish(usage: tuple[Any, Any], terminal_response: Any, *, defer: bool = False) -> None:
+                def finish(usage: tuple[Any, Any], terminal_response: Any, *, defer: bool = False,
+                           first_output_item: Any = None) -> None:
                     def commit() -> None:
-                        self._record_call(settings, tokens_in=usage[0], tokens_out=usage[1], extra=receipt_extra,
-                                          context=otel_context)
+                        try:
+                            self._record_call(settings, tokens_in=usage[0], tokens_out=usage[1], extra=receipt_extra,
+                                              context=otel_context)
+                        except Exception:
+                            _LOG.warning("humax_overrides could not record call receipt", exc_info=True)
+                        is_empty_anon = False
                         if terminal_response is not None:
-                            output = getattr(terminal_response, "output", None)
-                            if output:
+                            output = _field(terminal_response, "output")
+                            has_output = isinstance(output, Sequence) and not isinstance(output, (str, bytes)) and bool(output)
+                            if has_output:
                                 _mark_proxy_recorded(self._receipts, "output_item", output[0])
+                            elif first_output_item is not None:
+                                _mark_proxy_recorded(self._receipts, "output_item", first_output_item)
                             else:
-                                _mark_proxy_recorded(self._receipts, "empty_response_id",
-                                                     getattr(terminal_response, "id", _UNSET))
+                                valid_id = _valid_response_id(terminal_response, "id", "response_id")
+                                output_list = output if isinstance(output, list) else None
+                                _mark_proxy_recorded(self._receipts, "empty_response",
+                                                     (terminal_response, output_list, valid_id))
+                                is_empty_anon = valid_id is None
+                        released_input: Any = None
+                        if pending_call is not None:
+                            with _RECORDED_MARKERS_LOCK:
+                                released_input, pending_call.input_items = pending_call.input_items, None
+                                pending_call.bound = False
+                                if terminal_response is not None:
+                                    pending_call.state = "empty_anon" if is_empty_anon else "other"
+                        del released_input
 
                     if defer:
                         self._receipts._defer(commit)
@@ -617,10 +850,12 @@ def _require_routing(resolved: Resolved) -> Routing:
     return resolved.routing
 
 
-def _score(check: Callable[[Any], Any], result: Any) -> float | None:
+async def _score(check: Callable[[Any], Any], result: Any) -> float | None:
     """The accept check's score of ``result``, or None when the check fails or gives no score from 0 to 1."""
     try:
         value = check(result)
+        if inspect.isawaitable(value):
+            value = await value
     except Exception:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -749,15 +984,19 @@ async def cheap_first(resolved: Resolved, receipts: CallReceipts, run_agent: Cal
     cheap = resolved.routed_settings(routing.cheap_model_id)
     cheap_model = _receipt_model(_build_model(cheap, model_factory, extra), receipts, MAIN_NODE, cheap,
                                  routing_step="cheap", escalated=False)
-    result = await _call_run(run_agent, cheap_model, prompt)
-    score = _score(check, result)
-    if score is not None and score >= routing.threshold:  # type: ignore[operator]
-        return result, RoutedAnswer(False, score, routing.cheap_model_id, routing.mode)
-    strong = resolved.routed_settings(routing.strong_model_id)
-    strong_model = _receipt_model(_build_model(strong, model_factory, extra), receipts, MAIN_NODE, strong,
-                                  routing_step="strong", escalated=True)
-    result = await _call_run(run_agent, strong_model, prompt)
-    return result, RoutedAnswer(True, score, routing.strong_model_id, routing.mode)
+    try:
+        result = await _call_run(run_agent, cheap_model, prompt)
+        receipts._drain()
+        score = await _score(check, result)
+        if score is not None and score >= routing.threshold:  # type: ignore[operator]
+            return result, RoutedAnswer(False, score, routing.cheap_model_id, routing.mode)
+        strong = resolved.routed_settings(routing.strong_model_id)
+        strong_model = _receipt_model(_build_model(strong, model_factory, extra), receipts, MAIN_NODE, strong,
+                                      routing_step="strong", escalated=True)
+        result = await _call_run(run_agent, strong_model, prompt)
+        return result, RoutedAnswer(True, score, routing.strong_model_id, routing.mode)
+    finally:
+        receipts._drain()
 
 
 async def strong_first_stepdown(resolved: Resolved, receipts: CallReceipts, run_agent: Callable[[Any, Any], Any],

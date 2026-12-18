@@ -125,8 +125,8 @@ export const FEEDBACK_INPUT_STANDARD_SCHEMA = {
     version: 1 as const,
     vendor: "humax-sdk",
     jsonSchema: {
-      input: () => FEEDBACK_TOOL_DEFINITION.inputSchema,
-      output: () => FEEDBACK_TOOL_DEFINITION.inputSchema,
+      input: () => structuredClone(FEEDBACK_TOOL_DEFINITION.inputSchema),
+      output: () => structuredClone(FEEDBACK_TOOL_DEFINITION.inputSchema),
     },
     validate: (value: unknown) => ({ value }),
   },
@@ -140,12 +140,19 @@ const KIND_SET = new Set<string>(FEEDBACK_KINDS);
 const VISIBILITY_SET = new Set<string>(FEEDBACK_ACL_VISIBILITIES);
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/;
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+const QUOTED_SECRET = [
+  String.raw`\\"(?:\\\\\\"|\\\\(?!\\")|\\[^"\\\r\n]|[^"\\\r\n])*(?:\\")?`,
+  String.raw`\\'(?:\\\\\\'|\\\\(?!\\')|\\[^'\\\r\n]|[^'\\\r\n])*(?:\\')?`,
+  String.raw`"(?:\\[^\r\n]|[^"\\\r\n])*"?`,
+  String.raw`'(?:\\[^\r\n]|[^'\\\r\n])*'?`,
+].join("|");
 const SCRUB_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g, "[REDACTED]"],
-  [/(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^\s/@:]*:[^\s/@]+)@/gi, "$1[REDACTED]@"],
-  [/\b(?:Bearer|Authorization\s*[:=]\s*Basic)\s+(?:\\"[^"\r\n\\]*(?:\\"|$)|\\'[^'\r\n\\]*(?:\\'|$)|"[^"\r\n]*(?:"|$)|'[^'\r\n]*(?:'|$)|[^\s"'\\]+)/gim, "[REDACTED]"],
-  [/\bBasic\s+(?:[A-Za-z0-9+/]{4,}={1,2}(?![\w+/=])|(?=[A-Za-z0-9+/]{8,}(?![\w+/=]))[A-Za-z0-9+/][a-z]*[A-Z0-9+/][A-Za-z0-9+/]*(?![\w+/=]))/gm, "[REDACTED]"],
-  [/(?:(?:humax|aq)_(?:live|test|fcg)_|\bfcg_)[^\s"'\\]+/gi, "[REDACTED]"],
+  [/(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^\s/?#"'<>]+)@/gi, "$1[REDACTED]@"],
+  [new RegExp(String.raw`\b(?:Bearer|Authorization\s*[:=]\s*(?:Basic|Token))\s+(?:${QUOTED_SECRET}|(?:\\[^\s"'\r\n]|[^\s"'\\])+)`, "gim"), "[REDACTED]"],
+  [new RegExp(String.raw`\b(?:x-humax-final-check-grant|x-api-key)[ \t]*[:=][ \t]*(?:${QUOTED_SECRET}|[^\s&"'\\]+)`, "gim"), "[REDACTED]"],
+  [/\b[Bb][Aa][Ss][Ii][Cc]\s+(?:[A-Za-z0-9+/]{4,}={1,2}(?![\w+/=])|(?=[A-Za-z0-9+/]{8,}(?![\w+/=]))[A-Za-z0-9+/][a-z]*[A-Z0-9+/][A-Za-z0-9+/]*(?![\w+/=]))/gm, "[REDACTED]"],
+  [/(?:(?:humax|aq)_(?:live|test)_|\b\w*fcg_)[^\s"'\\]+/gi, "[REDACTED]"],
   [/\b(?:AKIA|ASIA|AROA|AIDA|AIPA|ANPA|ANVA|AGPA)[A-Z0-9]{16}\b/g, "[REDACTED]"],
   [/\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+\b|\bAIza[0-9A-Za-z\-_]{20,}\b|\bxox[baprs]-[A-Za-z0-9-]+\b/g, "[REDACTED]"],
   [/(?:eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_=-]*|sk-(?:ant-|proj-|live-|test-)?[\w-]{16,}|x-amz-(?:security-token|signature|credential)\s*[:=]\s*[^\s&"'\\]+)/gi, "[REDACTED]"],
@@ -162,7 +169,13 @@ const getOwn = (obj: Record<string, unknown>, key: string): unknown => (Object.h
 /** Strip NUL bytes and redact secrets, tokens, auth headers, URL credentials, and private keys. */
 export function scrubText(text: string, secrets: readonly string[] = []): string {
   let cleaned = text.replaceAll("\0", "");
-  for (const secret of secrets) if (secret) cleaned = cleaned.replaceAll(secret, "[REDACTED]");
+  if (secrets.length > 0) {
+    const normalized = secrets
+      .map((secret) => (secret ? secret.replaceAll("\0", "") : ""))
+      .filter((secret) => secret.length > 0)
+      .sort((a, b) => b.length - a.length);
+    for (const secret of normalized) cleaned = cleaned.replaceAll(secret, "[REDACTED]");
+  }
   for (const [pattern, replacement] of SCRUB_PATTERNS) cleaned = cleaned.replace(pattern, replacement);
   return cleaned;
 }
@@ -241,6 +254,14 @@ export function validateFeedbackArgs(
   return { parsed, error: null };
 }
 
+function sliceSafe(s: string, max: number): string {
+  if (s.length <= max) return s;
+  let end = max;
+  const code = end > 0 ? s.charCodeAt(end - 1) : 0;
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return s.slice(0, end);
+}
+
 /** Validate tool args, scrub secrets, and build a canonical `agent-feedback/v1` record. */
 export function buildFeedbackRecord(args: unknown, options: BuildFeedbackOptions = {}): FeedbackRecord {
   const ctx = normalizeContext(options.context);
@@ -251,11 +272,11 @@ export function buildFeedbackRecord(args: unknown, options: BuildFeedbackOptions
   const feedbackId = rawId.replaceAll("\0", "").trim();
   if (!feedbackId || feedbackId.length > MAX_FEEDBACK_ID_LENGTH) throw new RangeError("feedbackId must be 1..128 characters");
   const secrets = options.secrets ?? [];
-  const opt = (val: string | null, lim: number): string | null => (val !== null ? scrubText(val, secrets).slice(0, lim) : null);
+  const opt = (val: string | null, lim: number): string | null => (val !== null ? sliceSafe(scrubText(val, secrets), lim) : null);
   return {
     schema_version: FEEDBACK_SCHEMA_VERSION, feedback_id: feedbackId, recorded_at: (options.recordedAt ?? new Date()).toISOString(),
     tool: opt(parsed.tool, MAX_FEEDBACK_TOOL_LENGTH), kind: parsed.kind,
-    observed: scrubText(parsed.observed, secrets).slice(0, MAX_FEEDBACK_OBSERVED_LENGTH),
+    observed: sliceSafe(scrubText(parsed.observed, secrets), MAX_FEEDBACK_OBSERVED_LENGTH),
     suggested_fix: opt(parsed.suggested_fix, MAX_FEEDBACK_SUGGESTED_FIX_LENGTH),
     intent: opt(parsed.intent, MAX_FEEDBACK_INTENT_LENGTH),
     turn_id: ctx.turn_id, span_id: ctx.span_id, trace_id: ctx.trace_id,
@@ -300,7 +321,68 @@ export function validateFeedbackRecord(record: unknown): string[] {
   return errors;
 }
 
-/** Write-only local JSONL sink with lazy path resolution, `O_NOFOLLOW | O_NONBLOCK`, and `0o600` enforcement. */
+function allowedSymlinkAncestors(): Set<string> {
+  const allowed = new Set<string>(process.platform === "darwin" ? ["/var", "/tmp", "/etc"] : []);
+  for (const getBase of [() => os.tmpdir(), () => os.homedir(), () => process.cwd()]) {
+    let cur: string;
+    try {
+      const base = getBase();
+      if (!base) continue;
+      cur = path.resolve(base);
+    } catch { continue; }
+    for (;;) {
+      allowed.add(cur);
+      const up = path.dirname(cur);
+      if (up === cur) break;
+      cur = up;
+    }
+  }
+  return allowed;
+}
+
+function ensureSafeParentDir(parentDir: string): void {
+  const allowed = allowedSymlinkAncestors();
+  const chain: string[] = [];
+  let cur = parentDir;
+  for (;;) {
+    chain.push(cur);
+    const up = path.dirname(cur);
+    if (up === cur) break;
+    cur = up;
+  }
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const dir = chain[i]!;
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+      try {
+        fs.mkdirSync(dir, { mode: 0o700 });
+        continue;
+      } catch (mkErr) {
+        if ((mkErr as NodeJS.ErrnoException)?.code !== "EEXIST") throw mkErr;
+        st = fs.lstatSync(dir);
+      }
+    }
+    if (st.isSymbolicLink() && !allowed.has(dir)) {
+      throw new Error("feedback sink parent directory must not be a symlink");
+    }
+    if (!st.isDirectory() && !st.isSymbolicLink()) {
+      throw new Error("feedback sink parent path is not a directory");
+    }
+  }
+}
+
+/**
+ * Write-only local JSONL sink with lazy path resolution, parent-directory symlink checks,
+ * `O_NOFOLLOW | O_NONBLOCK`, and `0o600` enforcement.
+ *
+ * Before creating missing parent directories, every existing ancestor of the resolved target
+ * directory is inspected with `lstatSync` and symlinks are rejected unless the ancestor is at
+ * or above `os.tmpdir()`, `os.homedir()`, or `process.cwd()` (plus `/var`, `/tmp`, and `/etc`
+ * on macOS, where those root entries are canonical OS symlinks).
+ */
 export class FileFeedbackSink implements FeedbackSink {
   readonly #rawPath: string | undefined;
   constructor(filePath?: string) { this.#rawPath = filePath; }
@@ -309,8 +391,9 @@ export class FileFeedbackSink implements FeedbackSink {
   write(record: FeedbackRecord): void {
     const line = JSON.stringify(record, (_k, v) => (typeof v === "string" ? v.replace(LONE_SURROGATE_RE, "\uFFFD") : v));
     const buf = Buffer.from(`${line}\n`, "utf8");
-    const target = this.path;
-    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+    const target = path.resolve(this.path);
+    const parent = path.dirname(target);
+    ensureSafeParentDir(parent);
     const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
     const fd = fs.openSync(target, flags, 0o600);
     try {
@@ -382,34 +465,40 @@ function markSpan(span: FeedbackSpanLike | null, status: FeedbackStatus): void {
   }
 }
 
-/** Create a non-blocking, write-only `send_feedback` handler with session cap and dual-sink accounting. */
+/** Create a non-blocking, write-only `send_feedback` handler with per-principal session cap and dual-sink accounting. */
 export function createSendFeedbackHandler(options: SendFeedbackOptions = {}): (args: unknown) => Promise<FeedbackAck> {
   const sessionCap = options.sessionCap ?? DEFAULT_FEEDBACK_SESSION_CAP;
   if (!Number.isInteger(sessionCap) || sessionCap < 0) throw new RangeError(`sessionCap must be an integer >= 0, got ${String(sessionCap)}`);
+  const sink = options.sink;
+  const contextProvider = options.contextProvider;
+  const spanProvider = options.spanProvider;
   const emitEvent = options.emitEvent ?? false;
   const fallbackToFile = options.fallbackToFile ?? true;
-  const secrets = options.secrets ?? [];
+  const secrets = options.secrets ? [...options.secrets] : [];
   const clock = options.clock ?? (() => new Date());
   const idFactory = options.idFactory ?? (() => crypto.randomUUID());
-  let count = 0;
+  const counts = new Map<string | null, number>();
 
   return async (args: unknown): Promise<FeedbackAck> => {
     let recSpan: FeedbackSpanLike | null = null;
     try {
-      const span = options.spanProvider ? options.spanProvider() : trace.getActiveSpan();
+      const span = spanProvider ? spanProvider() : trace.getActiveSpan();
       const spanRec = Boolean(span) && (typeof span!.isRecording !== "function" || Boolean(span!.isRecording()));
       recSpan = spanRec ? span! : null;
       const { parsed, error } = validateFeedbackArgs(args);
       if (error !== null || parsed === null) { markSpan(recSpan, "ignored"); return { status: "ignored", reason: error ?? "invalid_arguments" }; }
-      const effSink: FeedbackSink | null = options.sink != null ? options.sink : !spanRec && fallbackToFile ? new FileFeedbackSink() : null;
+      const effSink: FeedbackSink | null = sink != null ? sink : !spanRec && fallbackToFile ? new FileFeedbackSink() : null;
       if (!spanRec && effSink === null) return { status: "ignored", reason: "tracing_disabled" };
-      if (count >= sessionCap) { markSpan(recSpan, "capped"); return { status: "capped", reason: "session_cap" }; }
+      if (sessionCap === 0) { markSpan(recSpan, "capped"); return { status: "capped", reason: "session_cap" }; }
 
       let ctx: ReturnType<typeof normalizeContext>;
-      try { ctx = normalizeContext(options.contextProvider ? options.contextProvider() : undefined); } catch {
+      try { ctx = normalizeContext(contextProvider ? contextProvider() : undefined); } catch {
         markSpan(recSpan, "ignored");
         return { status: "ignored", reason: "invalid_context" };
       }
+      const bucket = ctx.principal_id;
+      const used = counts.get(bucket) ?? 0;
+      if (used >= sessionCap) { markSpan(recSpan, "capped"); return { status: "capped", reason: "session_cap" }; }
       if (recSpan && (ctx.trace_id === null || ctx.span_id === null)) {
         const ids = spanIds(recSpan);
         ctx = { ...ctx, trace_id: ctx.trace_id ?? ids.traceId, span_id: ctx.span_id ?? ids.spanId };
@@ -419,12 +508,14 @@ export function createSendFeedbackHandler(options: SendFeedbackOptions = {}): (a
       const feedbackId = cleanedId && cleanedId.length <= MAX_FEEDBACK_ID_LENGTH ? cleanedId : crypto.randomUUID();
       const record = buildFeedbackRecord(parsed, { context: ctx, feedbackId, recordedAt: clock(), secrets });
 
-      count += 1;
+      counts.set(bucket, used + 1);
       let spanOk = false, sinkOk = false;
       if (recSpan) { try { recordFeedbackOnSpan(recSpan, record, { emitEvent }); spanOk = true; } catch { /* fall through */ } }
       if (effSink) { try { await effSink.write(record); sinkOk = true; } catch { /* non-blocking ack */ } }
       if (!spanOk && !sinkOk) {
-        count -= 1;
+        const next = (counts.get(bucket) ?? 1) - 1;
+        if (next <= 0) counts.delete(bucket);
+        else counts.set(bucket, next);
         markSpan(recSpan, "ignored");
         return { status: "ignored", reason: effSink !== null ? "sink_error" : "internal_error" };
       }

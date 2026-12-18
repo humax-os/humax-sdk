@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { summaryLines, compareLines } from "../src/report.js";
 import { aqMain, main, PROG } from "../src/cli.js";
-import { setConfig, type Client } from "../src/index.js";
+import { AQError, setConfig, type Client } from "../src/index.js";
 import { AGENT, BASE, comparison, DS, experiment, FakeAQ, fakeClient, RESULT, SC1, SCORING_PROBLEMS, Sink,
          withScoringProblem } from "./fake.js";
 
@@ -298,6 +298,89 @@ describe("aq-js eval run", () => {
     expect(gateErr.text).toContain("invalid float value");
     expect(aq.calls).toHaveLength(0);
   });
+
+  it.each([
+    "--repeats=0",
+    "--repeats=-1",
+    "--repeats=1.5",
+    "--repeats=Infinity",
+    "--repeats=99999999999999999999",
+    "--dataset-version=0",
+    "--dataset-version=-2",
+    "--dataset-version=1.5",
+    "--allow-errors=-1",
+    "--allow-errors=1.5",
+    "--allow-errors=NaN",
+    "--allow-errors=99999999999999999999",
+  ])("rejects invalid integer flag %s with exit 2 before calling API", async (flag) => {
+    const aq = new FakeAQ();
+    const [code, , err] = await run(aq, ["--scorer", "Short", flag]);
+    expect(code).toBe(2);
+    expect(err).toContain(flag.split("=")[0]);
+    expect(aq.calls).toHaveLength(0);
+  });
+
+  it("handles null-prototype and throwing-getter rejections in main() without crashing", async () => {
+    const throwingToString = {
+      toString() {
+        throw new Error("boom");
+      },
+    };
+    const throwingErr = new Error("hidden");
+    Object.defineProperty(throwingErr, "message", {
+      get() {
+        throw new Error("getter boom");
+      },
+    });
+    const throwingAqErr = new AQError("hidden");
+    Object.defineProperty(throwingAqErr, "message", {
+      get() {
+        throw new Error("aq getter boom");
+      },
+    });
+
+    for (const bad of [Object.create(null), throwingToString, throwingErr, throwingAqErr]) {
+      const aq = new FakeAQ();
+      const client = fakeClient(aq);
+      vi.spyOn(client, "agent").mockRejectedValue(bad);
+      const [code, , err] = await run(aq, ["--scorer", "Short"], client);
+      expect(code).toBe(2);
+      expect(err).toContain("Error:");
+    }
+  });
+
+  it("rejects oversized, blank, and NUL-containing --system-prompt-file before calling API", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aq-prompt-"));
+    try {
+      const oversizedBytes = join(dir, "huge.txt");
+      writeFileSync(oversizedBytes, "");
+      truncateSync(oversizedBytes, 300_000);
+
+      const oversizedChars = join(dir, "long.txt");
+      writeFileSync(oversizedChars, "a".repeat(50_001));
+
+      const blank = join(dir, "blank.txt");
+      writeFileSync(blank, "   \n\t  ");
+
+      const withNul = join(dir, "nul.txt");
+      writeFileSync(withNul, "Be helpful.\0");
+
+      for (const [file, pattern] of [
+        [oversizedBytes, /too large/i],
+        [oversizedChars, /50,000/],
+        [blank, /50,000|not text/i],
+        [withNul, /50,000|NUL/i],
+      ] as const) {
+        const aq = new FakeAQ();
+        const [code, , err] = await run(aq, ["--scorer", "Short", "--system-prompt-file", file]);
+        expect(code).toBe(2);
+        expect(err).toMatch(pattern);
+        expect(aq.calls).toHaveLength(0);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 
@@ -380,5 +463,115 @@ describe("public package name, license, humax-js and deprecated aq-js CLI", () =
     const parsed = JSON.parse(out.text) as { exit_code: number };
     expect(parsed.exit_code).toBe(0);
     expect(err.text).toContain("deprecated");
+  });
+
+  it("rejects non-regular --system-prompt-file paths such as /dev/zero or directories", async () => {
+    const aq = new FakeAQ();
+    for (const target of ["/dev/zero", "/tmp"]) {
+      const out = new Sink();
+      const err = new Sink();
+      const code = await main([...BASE_ARGS, "--system-prompt-file", target], {
+        out,
+        err,
+        client: fakeClient(aq),
+        handleSignals: false,
+      });
+      expect(code, target).toBe(2);
+      expect(err.text, target).toContain("regular file");
+    }
+  });
+});
+
+describe("report output resilience", () => {
+  it("isolates failing report-file writes so JUnit and JSON still emit and keeps regression exit codes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aq-cli-iso-"));
+    try {
+      const badReport = join(tmpdir(), "no-such-dir-aq-sdk-ts-iso", "report.md");
+      const junitPath = join(dir, "junit.xml");
+
+      const aqOk = new FakeAQ();
+      const [okCode, okOut, okErr] = await run(aqOk, [
+        "--scorer", "States the value", "--report-file", badReport, "--junit", junitPath, "--json",
+      ]);
+      expect(okCode).toBe(3);
+      expect(okErr).toContain("The report could not be written:");
+      expect(readFileSync(junitPath, "utf8")).toContain("<testsuites");
+      const okPayload = JSON.parse(okOut);
+      expect(okPayload.exit_code).toBe(3);
+      expect(okPayload.reason).toContain("could not be written");
+
+      const aqReg = new FakeAQ();
+      aqReg.compare = comparison("regression");
+      const junitReg = join(dir, "junit-reg.xml");
+      const [regCode, regOut, regErr] = await run(aqReg, [
+        "--compare-to", "current", "--fail-on", "regression",
+        "--report-file", badReport, "--junit", junitReg, "--json",
+      ]);
+      expect(regCode).toBe(1);
+      expect(regErr).toContain("The report could not be written:");
+      expect(readFileSync(junitReg, "utf8")).toContain('failures="1"');
+      expect(JSON.parse(regOut).exit_code).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("writes all outputs without TypeError when API returns malformed report fields", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aq-cli-mal-"));
+    try {
+      const reportPath = join(dir, "report.md");
+      const junitPath = join(dir, "junit.xml");
+      const aq = new FakeAQ();
+      (aq.result.summary as Record<string, unknown>).scorers = [
+        null,
+        { scorer_id: SC1, name: "States the value", mean: "0.5", pass_rate: 1e308, scored: 3, errors: 0, pending: 0 },
+      ];
+      (aq.compare as Record<string, unknown>).base = null;
+      (aq.compare.scorers as unknown[]).push(null);
+
+      const [code, out, err] = await run(aq, [
+        "--compare-to", "current", "--fail-on", "regression",
+        "--report-file", reportPath, "--junit", junitPath, "--json",
+      ]);
+      expect(code).toBe(3);
+      expect(err).not.toContain("TypeError");
+      expect(readFileSync(reportPath, "utf8")).not.toMatch(/NaN|Infinity/);
+      expect(readFileSync(junitPath, "utf8")).toContain("<testsuites");
+      expect(JSON.parse(out).exit_code).toBe(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates unexpected formatter errors without dropping remaining outputs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aq-cli-throw-"));
+    try {
+      const reportPath = join(dir, "report.md");
+      const junitPath = join(dir, "junit.xml");
+      const aq = new FakeAQ();
+      const client = fakeClient(aq);
+      const poisoned = experiment(RESULT, "ok");
+      let hits = 0;
+      Object.defineProperty(poisoned, "summary", {
+        enumerable: true,
+        get() {
+          hits += 1;
+          if (hits === 2) throw new TypeError("getter exploded");
+          return experiment(RESULT, "ok").summary;
+        },
+      });
+      vi.spyOn(client, "wait").mockResolvedValue(poisoned);
+      const [code, out, err] = await run(aq, [
+        "--scorer", "States the value", "--report-file", reportPath, "--junit", junitPath, "--json",
+      ], client);
+      expect(code).toBe(3);
+      expect(err).toContain("getter exploded");
+      expect(readFileSync(junitPath, "utf8")).toContain("<testsuites");
+      const throwPayload = JSON.parse(out);
+      expect(throwPayload.exit_code).toBe(3);
+      expect(throwPayload.reason).toContain("could not be written");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

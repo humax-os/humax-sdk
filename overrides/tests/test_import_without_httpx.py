@@ -1,4 +1,4 @@
-"""Verify humax_overrides and aq_overrides import cleanly when httpx is unavailable."""
+"""Verify humax_overrides and aq_overrides import cleanly when httpx and httpx2 are unavailable."""
 from __future__ import annotations
 
 import subprocess
@@ -11,23 +11,30 @@ PROBE = """
 import importlib
 import sys
 
-class _BlockHttpx:
+BLOCKED = ("httpx", "httpx2")
+
+def _is_blocked(name: str) -> bool:
+    return any(name == pkg or name.startswith(f"{pkg}.") for pkg in BLOCKED)
+
+class _BlockHttp:
     def find_spec(self, fullname, path, target=None):
-        if fullname == "httpx" or fullname.startswith("httpx."):
-            raise ModuleNotFoundError("No module named 'httpx'", name=fullname)
+        if _is_blocked(fullname):
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
         return None
 
 for name in list(sys.modules):
-    if name == "httpx" or name.startswith("httpx."):
+    if _is_blocked(name):
         del sys.modules[name]
-sys.modules["httpx"] = None
-sys.meta_path.insert(0, _BlockHttpx())
+for pkg in BLOCKED:
+    sys.modules[pkg] = None
+sys.meta_path.insert(0, _BlockHttp())
 
 import humax_overrides
 import aq_overrides
 from humax_overrides import fail_open
 
 assert fail_open.httpx is None
+assert fail_open.httpx2 is None
 assert fail_open._SyncStreamBase is not fail_open._AsyncStreamBase
 assert fail_open._SyncStreamBase is not object
 assert fail_open._AsyncStreamBase is not object
@@ -47,7 +54,7 @@ for cls in (humax_overrides.FailOpenTransport, humax_overrides.AsyncFailOpenTran
     except ImportError as exc:
         assert "httpx" in str(exc)
     else:
-        raise AssertionError(f"{cls.__name__} should require httpx")
+        raise AssertionError(f"{cls.__name__} should require httpx or httpx2")
 
 wrapped = humax_overrides.wrap_fail_open(
     lambda url: f"ok:{url}",

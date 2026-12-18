@@ -54,6 +54,62 @@ export function ioAttributes(input: unknown, output: unknown): Attributes {
   return out;
 }
 
+const HIDDEN_BLOCKS = new Set(["reasoning", "thinking", "redacted_thinking"]);
+const OMIT = Symbol("omit");
+
+function isHiddenBlock(value: object): boolean {
+  const type = (value as { type?: unknown }).type;
+  return typeof type === "string" && HIDDEN_BLOCKS.has(type);
+}
+
+function stripHiddenValue(value: unknown, seen: Set<unknown>): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return value;
+  if (isHiddenBlock(value)) return OMIT;
+  seen.add(value);
+  try {
+    const target = typeof (value as { toJSON?: unknown }).toJSON === "function"
+      ? (value as { toJSON: () => unknown }).toJSON()
+      : value;
+    if (target !== value) return stripHiddenValue(target, seen);
+    if (Array.isArray(target)) {
+      let changed = false;
+      const out: unknown[] = [];
+      for (const item of target) {
+        const next = stripHiddenValue(item, seen);
+        if (next === OMIT) { changed = true; continue; }
+        if (next !== item) changed = true;
+        out.push(next);
+      }
+      return changed ? out : target;
+    }
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(target)) {
+      const next = stripHiddenValue(v, seen);
+      if (next === OMIT) { changed = true; continue; }
+      if (next !== v) changed = true;
+      if (k === "__proto__") {
+        Object.defineProperty(out, k, { value: next, enumerable: true, configurable: true, writable: true });
+      } else {
+        out[k] = next;
+      }
+    }
+    return changed ? out : target;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function stripHidden(value: unknown): unknown {
+  try {
+    const stripped = stripHiddenValue(value, new Set());
+    return stripped === OMIT ? undefined : stripped;
+  } catch {
+    return undefined;
+  }
+}
+
 function partsOf(content: unknown): Record<string, unknown>[] {
   if (content === null || content === undefined) return [];
   if (typeof content === "string") return content ? [{ type: "text", content }] : [];
@@ -63,6 +119,7 @@ function partsOf(content: unknown): Record<string, unknown>[] {
     if (typeof block === "string") parts.push({ type: "text", content: block });
     else if (block && typeof block === "object") {
       const b = block as Record<string, unknown>;
+      if (isHiddenBlock(b)) continue;
       if (typeof b.text === "string") parts.push({ type: "text", content: b.text });
       else if (typeof b.refusal === "string") parts.push({ type: "text", content: b.refusal });
     }
@@ -78,7 +135,8 @@ function fromLangChain(m: Record<string, any>): Record<string, any> | null {
   const kind = typeof m.getType === "function" ? m.getType()
     : typeof m._getType === "function" ? m._getType() : undefined;
   if (kind) {
-    return { role: ROLES[kind] ?? kind, content: m.content, tool_calls: m.tool_calls, tool_call_id: m.tool_call_id };
+    const role = typeof kind === "string" && Object.hasOwn(ROLES, kind) ? ROLES[kind] : kind;
+    return { role, content: m.content, tool_calls: m.tool_calls, tool_call_id: m.tool_call_id };
   }
   if (m.lc === 1 && Array.isArray(m.id) && m.kwargs) {
     const cls = safeString(m.id[m.id.length - 1] ?? "");
@@ -141,7 +199,7 @@ function collectMessages(value: unknown, defaultRole: string, seen: Set<unknown>
                                            response: text(item.output) }] });
         continue;
       }
-      if (item.type === "reasoning") continue;
+      if (isHiddenBlock(item)) continue;
       if (!("role" in item) && !("content" in item)) continue;
       const role = safeString(item.role ?? defaultRole);
       if (role === "tool" && item.tool_call_id) {
@@ -209,7 +267,7 @@ export function llmAttributes(call: LLMCall): Attributes {
     const serialized = safeJson(outMessages);
     if (serialized !== undefined) out["gen_ai.output.messages"] = serialized;
   }
-  Object.assign(out, ioAttributes(call.input, call.output));
+  Object.assign(out, ioAttributes(call.input, stripHidden(call.output)));
   const input = count(call.inputTokens);
   const output = count(call.outputTokens);
   const total = count(call.totalTokens) ?? (input !== null && output !== null ? input + output : null);

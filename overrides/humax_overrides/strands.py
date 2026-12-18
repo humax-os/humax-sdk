@@ -439,15 +439,19 @@ def cheap_first(resolved: Resolved, receipts: CallReceipts, build_agent: Callabl
     if check is None:
         raise OverrideError(f"The agent has no accept check named {routing.accept_kind}.")
     cheap = resolved.routed_settings(routing.cheap_model_id)
-    result = build_agent(receipt_model(_model(cheap, model_class, extra), receipts, MAIN_NODE, cheap,
-                                       routing_step="cheap", escalated=False))(prompt)
-    score = _score(check, result)
-    if score is not None and score >= routing.threshold:  # type: ignore[operator]
-        return result, RoutedAnswer(False, score, routing.cheap_model_id, routing.mode)
-    strong = resolved.routed_settings(routing.strong_model_id)
-    result = build_agent(receipt_model(_model(strong, model_class, extra), receipts, MAIN_NODE, strong,
-                                       routing_step="strong", escalated=True))(prompt)
-    return result, RoutedAnswer(True, score, routing.strong_model_id, routing.mode)
+    try:
+        result = build_agent(receipt_model(_model(cheap, model_class, extra), receipts, MAIN_NODE, cheap,
+                                           routing_step="cheap", escalated=False))(prompt)
+        receipts._drain()
+        score = _score(check, result)
+        if score is not None and score >= routing.threshold:  # type: ignore[operator]
+            return result, RoutedAnswer(False, score, routing.cheap_model_id, routing.mode)
+        strong = resolved.routed_settings(routing.strong_model_id)
+        result = build_agent(receipt_model(_model(strong, model_class, extra), receipts, MAIN_NODE, strong,
+                                           routing_step="strong", escalated=True))(prompt)
+        return result, RoutedAnswer(True, score, routing.strong_model_id, routing.mode)
+    finally:
+        receipts._drain()
 
 
 def strong_first_stepdown(resolved: Resolved, receipts: CallReceipts, build_agent: Callable[[Any], Any], prompt: Any,

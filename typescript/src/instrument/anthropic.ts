@@ -62,6 +62,7 @@ const CLIENTS = new Map<string, [provider?: string, regionField?: string]>([
 ]);
 // Content larger than this per attribute loses its earliest messages first, as the SDK's own spans do.
 const MAX_CONTENT_CHARS = 750_000;
+const MAX_CONTENT_BLOCKS = 10_000;
 // The fields of a tool definition a span can carry in full: the recorded form keeps them, or they do not change
 // what the model is offered.
 const TOOL_FIELDS = new Set(["name", "description", "input_schema", "type", "cache_control", "eager_input_streaming"]);
@@ -71,19 +72,51 @@ const GEO = /^[a-z]{2,16}$/;
 const RECORDED_BLOCKS = new Set(["text", "tool_use", "server_tool_use", "tool_result"]);
 const BLOCK_KIND = /^[a-z_]{1,40}$/;
 const WRAPPED = Symbol.for("aq.sdk.anthropic.wrapped");
+const WRAPPED_CONFIG = new WeakMap<object, { cfg: Config; snapshot: WrapAnthropicOptions }>();
 const STREAM = createContextKey("aq-sdk-ts.anthropic.stream");
 
 const isObj = (value: unknown): value is Obj => typeof value === "object" && value !== null;
+const isIterable = (value: unknown): value is Iterable<unknown> =>
+  value != null && typeof (value as Iterable<unknown>)[Symbol.iterator] === "function";
 const get = (obj: unknown, key: string): any => (isObj(obj) ? obj[key] : undefined);
 const count = (value: unknown): number | undefined =>
   (typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined);
+
+function safeString(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      return "[unprintable]";
+    }
+  }
+}
 
 function json(value: unknown): string {
   try {
     return JSON.stringify(value) ?? "null";
   } catch {
-    return String(value);
+    return safeString(value);
   }
+}
+
+/** Split `piece` on `\n`, dropping lines longer than `MAX_CONTENT_CHARS` without buffering them unboundedly. */
+function feedLines(buf: string, drop: boolean, piece: string, onLine: (line: string) => void): [string, boolean] {
+  let start = 0;
+  for (let nl: number; (nl = piece.indexOf("\n", start)) >= 0; start = nl + 1) {
+    const seg = piece.slice(start, nl);
+    if (!drop && buf.length + seg.length <= MAX_CONTENT_CHARS) onLine(buf ? buf + seg : seg);
+    buf = "";
+    drop = false;
+  }
+  if (start < piece.length && !drop) {
+    const tail = piece.slice(start);
+    if (buf.length + tail.length > MAX_CONTENT_CHARS) return ["", true];
+    buf += tail;
+  }
+  return [buf, drop];
 }
 
 /** GenAI token counts. Input tokens include cache reads and writes, as the GenAI convention and the SDK count them. */
@@ -115,8 +148,9 @@ function parts(content: unknown, redact: Redact): Obj[] {
     const text = redact(content);
     return text != null ? [{ type: "text", content: text }] : [];
   }
+  if (!isIterable(content)) return [];
   const out: Obj[] = [];
-  for (const block of content as Iterable<unknown>) {
+  for (const block of content) {
     const kind = get(block, "type");
     if (kind === "text") {
       const text = redact(String(get(block, "text") || ""));
@@ -128,7 +162,9 @@ function parts(content: unknown, redact: Redact): Obj[] {
     } else if (kind === "tool_result") {
       const inner = get(block, "content");
       const text = typeof inner === "string" ? inner
-        : [...(inner ?? [])].filter((b) => get(b, "type") === "text").map((b) => String(get(b, "text") || "")).join("");
+        : isIterable(inner)
+          ? [...inner].filter((b) => get(b, "type") === "text").map((b) => String(get(b, "text") || "")).join("")
+          : "";
       const result = redact(text);
       out.push({ type: "tool_call_response", id: get(block, "tool_use_id") ?? null,
                  ...(result != null ? { response: result } : {}) });
@@ -455,6 +491,18 @@ class Call {
 /** The message a raw event stream builds: model, usage, text and tool calls. */
 class Accumulator {
   private readonly message: Obj = { content: [], usage: {} };
+  private readonly blocks = new Map<number, Obj>();
+  private lastBlock: Obj | undefined;
+  private nextIndex = 0;
+  private chars = 0;
+
+  private take(value: string): string {
+    if (!value || this.chars >= MAX_CONTENT_CHARS) return "";
+    const room = MAX_CONTENT_CHARS - this.chars;
+    const kept = value.length > room ? value.slice(0, room) : value;
+    this.chars += kept.length;
+    return kept;
+  }
 
   add(event: unknown): void {
     try {
@@ -465,16 +513,26 @@ class Accumulator {
         this.message.model = get(start, "model");
         this.message.usage = { ...get(start, "usage") };
       } else if (kind === "content_block_start") {
+        const key = count(get(event, "index")) ?? this.nextIndex;
+        if (!this.blocks.has(key) && this.blocks.size >= MAX_CONTENT_BLOCKS) return;
         const block: Obj = { ...get(event, "content_block") };
-        if (block.type === "tool_use" || block.type === "server_tool_use") block._json = "";
-        this.message.content.push(block);
-      } else if (kind === "content_block_delta" && this.message.content.length) {
+        if (block.type === "text") block.text = this.take(String(block.text || ""));
+        else if (block.type === "tool_use" || block.type === "server_tool_use") block._json = "";
+        this.blocks.set(key, block);
+        this.lastBlock = block;
+        if (key >= this.nextIndex) this.nextIndex = key + 1;
+      } else if (kind === "content_block_delta") {
+        const rawIndex = get(event, "index");
+        const index = count(rawIndex);
+        const block = index !== undefined ? this.blocks.get(index) : (rawIndex == null ? this.lastBlock : undefined);
+        if (!block) return;
         const delta = get(event, "delta");
-        const block = this.message.content.at(-1);
         if (get(delta, "type") === "text_delta") {
-          block.text = String(block.text || "") + String(delta.text || "");
+          const piece = this.take(String(delta.text || ""));
+          if (piece) block.text = String(block.text || "") + piece;
         } else if (get(delta, "type") === "input_json_delta") {
-          block._json = String(block._json ?? "") + String(delta.partial_json || "");
+          const piece = this.take(String(delta.partial_json || ""));
+          if (piece) block._json = String(block._json ?? "") + piece;
         }
       } else if (kind === "message_delta") {
         this.message.stop_reason = get(get(event, "delta"), "stop_reason");
@@ -488,7 +546,8 @@ class Accumulator {
   }
 
   result(): Obj {
-    for (const block of this.message.content) {
+    const content = [...this.blocks.entries()].sort(([a], [b]) => a - b).map(([, block]) => block);
+    for (const block of content) {
       if (!("_json" in block)) continue;
       const text = block._json;
       delete block._json;
@@ -498,6 +557,7 @@ class Accumulator {
         block.input = text;
       }
     }
+    this.message.content = content;
     return this.message;
   }
 }
@@ -506,11 +566,23 @@ class Accumulator {
 function observe(stream: any, call: Call): void {
   const iterate = stream[Symbol.asyncIterator];
   const seen = new Accumulator();
+  const signal = stream?.controller?.signal;
   let observed = false;
+  const onAbort = (): void => {
+    if (!observed) call.finish(undefined);
+  };
+  if (signal?.aborted) {
+    call.finish(undefined);
+    return;
+  }
+  if (signal && typeof signal.addEventListener === "function") {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
   stream[Symbol.asyncIterator] = function (this: unknown) {
     const source = iterate.call(this);
     if (observed) return source;
     observed = true;
+    try { signal?.removeEventListener?.("abort", onAbort); } catch { /* ignore */ }
     const iterator = {
       async next(...args: unknown[]) {
         let result;
@@ -560,7 +632,15 @@ function finished(result: any, call: Call, params: Obj): any {
 /** Pass-through tap on `_responseProps().response.body` for streamed thread/toolRunner requests. */
 function tapSseProps(props: any, call: Call, isSettled: () => boolean): void {
   const body = props?.response?.body;
-  if (!body || typeof body.getReader !== "function") return;
+  if (!body || typeof body.getReader !== "function") {
+    if (!isSettled()) call.finish(undefined);
+    return;
+  }
+  const signal = props?.controller?.signal;
+  if (signal?.aborted) {
+    if (!isSettled()) call.finish(undefined);
+    return;
+  }
   const desc = Object.getOwnPropertyDescriptor(props.response, "body");
   if (desc && !desc.configurable) {
     if (!isSettled()) call.finish(undefined);
@@ -574,7 +654,13 @@ function tapSseProps(props: any, call: Call, isSettled: () => boolean): void {
     return;
   }
   const acc = new Accumulator(), decoder = new TextDecoder("utf-8");
-  let text = "", isErrEvent = false, sseError: unknown, installed = false, aborted = false;
+  let text = "", textDrop = false, isErrEvent = false, sseError: unknown, installed = false, aborted = false, started = false;
+  const detachAbort = (): void => {
+    try { signal?.removeEventListener?.("abort", onAbort); } catch { /* ignore */ }
+  };
+  const onAbort = (): void => {
+    if (!started) done();
+  };
   const parseLine = (line: string): void => {
     if (line.startsWith("event:")) isErrEvent = line.slice(6).trim() === "error";
     else if (line.startsWith("data:")) {
@@ -592,20 +678,24 @@ function tapSseProps(props: any, call: Call, isSettled: () => boolean): void {
   };
   const feed = (chunk?: unknown, flush = false): void => {
     try {
-      if (typeof chunk === "string") text += chunk;
-      else if (chunk) text += decoder.decode(chunk as Uint8Array, { stream: !flush });
+      let piece = "";
+      if (typeof chunk === "string") piece = chunk;
+      else if (chunk) piece = decoder.decode(chunk as Uint8Array, { stream: !flush });
       else if (flush) {
-        try { text += decoder.decode(); } catch { /* ignore trailing decoder failure */ }
+        try { piece = decoder.decode(); } catch { /* ignore trailing decoder failure */ }
       }
-      for (let nl: number; (nl = text.indexOf("\n")) >= 0; text = text.slice(nl + 1)) {
-        parseLine(text.slice(0, nl).replace(/\r$/, ""));
+      if (piece) [text, textDrop] = feedLines(text, textDrop, piece, (line) => parseLine(line.replace(/\r$/, "")));
+      if (flush) {
+        if (!textDrop && text) parseLine(text.replace(/\r$/, ""));
+        text = "";
+        textDrop = false;
       }
-      if (flush && text) { parseLine(text.replace(/\r$/, "")); text = ""; }
     } catch {
       // Telemetry decoding errors must never break the caller's stream.
     }
   };
   const done = (err?: unknown): void => {
+    detachAbort();
     if (aborted || isSettled()) return;
     feed(undefined, true);
     const isAbort = err instanceof Error && err.name === "AbortError";
@@ -616,6 +706,10 @@ function tapSseProps(props: any, call: Call, isSettled: () => boolean): void {
   const wrapped = new ReadableStream({
     async pull(ctrl) {
       if (!installed || aborted) return;
+      if (!started) {
+        started = true;
+        detachAbort();
+      }
       let step: any;
       try {
         step = await reader.read();
@@ -639,6 +733,13 @@ function tapSseProps(props: any, call: Call, isSettled: () => boolean): void {
     aborted = true;
     try { reader.releaseLock(); } catch { /* ignore lock release failure */ }
     if (!isSettled()) call.finish(undefined);
+    return;
+  }
+  if (signal && typeof signal.addEventListener === "function") {
+    try {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    } catch { /* ignore */ }
   }
 }
 
@@ -646,12 +747,22 @@ function tapSseProps(props: any, call: Call, isSettled: () => boolean): void {
  * The promise of a call, with the span ended when it settles. The SDK's promise reads the response
  * only when it is awaited, and has `withResponse` and `asResponse`. This keeps both.
  */
-function later(promise: any, call: Call, params: Obj): any {
+function later(
+  promise: any,
+  call: Call,
+  params: Obj,
+  isHandled?: () => boolean,
+  raw?: { set: boolean; value: any },
+): any {
   let settled: Promise<any> | undefined;
+  const done = (): boolean => Boolean(settled) || Boolean(isHandled?.());
   const traced = (): Promise<any> => (settled ??= Promise.resolve(promise.then(
-    (value: any) => finished(value, call, params),
+    (value: any) => {
+      if (!isHandled?.()) finished(raw?.set ? raw.value : value, call, params);
+      return value;
+    },
     (error: unknown) => {
-      call.fail(error);
+      if (!isHandled?.()) call.fail(error);
       throw error;
     })));
   return new Proxy(promise, {
@@ -661,15 +772,37 @@ function later(promise: any, call: Call, params: Obj): any {
       if (prop === "finally") return (onEnd?: any) => traced().finally(onEnd);
       const value = Reflect.get(target, prop, target);
       if (typeof value !== "function" || prop === "constructor") return value;
-      if (prop === "withResponse") return (...args: any[]) => traced().then(() => value.apply(target, args));
+      if (prop === "withResponse" || prop === "parse") return (...args: any[]) => traced().then(() => value.apply(target, args));
+      if (prop === "_thenUnwrap") {
+        return (transform: any, ...args: any[]) => {
+          const slot = raw ?? { set: false, value: undefined };
+          const wrapped = typeof transform === "function"
+            ? function (this: unknown, data: any, ...rest: any[]) {
+                if (!slot.set) {
+                  slot.set = true;
+                  slot.value = data;
+                }
+                return transform.call(this, data, ...rest);
+              }
+            : transform;
+          let next: any;
+          try {
+            next = value.call(target, wrapped, ...args);
+          } catch (error) {
+            if (!done()) call.fail(error);
+            throw error;
+          }
+          return later(next, call, params, done, slot);
+        };
+      }
       if (prop === "asResponse") {
         return (...args: any[]) => {
           const response = value.apply(target, args);
           // A raw response is not read here, so the span ends with the request only.
           Promise.resolve(response).then(() => {
-            if (!settled) call.finish(undefined);
+            if (!done()) call.finish(undefined);
           }, (error: unknown) => {
-            if (!settled) call.fail(error);
+            if (!done()) call.fail(error);
           });
           return response;
         };
@@ -677,11 +810,11 @@ function later(promise: any, call: Call, params: Obj): any {
       if (prop === "_responseProps") {
         return (...args: any[]) => Promise.resolve(value.apply(target, args)).then(
           (props: any) => {
-            if (!settled && params.stream === true) tapSseProps(props, call, () => Boolean(settled));
+            if (!done() && params.stream === true) tapSseProps(props, call, done);
             return props;
           },
           (error: unknown) => {
-            if (!settled) call.fail(error);
+            if (!done()) call.fail(error);
             throw error;
           },
         );
@@ -729,10 +862,13 @@ function wrapMessages(messages: any, cfg: Config): void {
   const create = messages.create;
   const stream = messages.stream;
   const parse = messages.parse;
+  // Pairs with `STREAM` so synchronous `stream()`/`parse()` -> `create()` calls share a span without a ContextManager.
+  let activeMark: Mark | undefined;
 
   messages.create = function (this: unknown, ...args: any[]) {
     const params: Obj = isObj(args[0]) ? args[0] : {};
-    const mark = context.active().getValue(STREAM) as Mark | undefined;
+    const ctxMark = context.active().getValue(STREAM) as Mark | undefined;
+    const mark = ctxMark?.pending ? ctxMark : activeMark;
     const taken = mark?.pending;
     if (mark) mark.pending = undefined;
     const call = taken ?? new Call(cfg, params);
@@ -751,6 +887,8 @@ function wrapMessages(messages: any, cfg: Config): void {
     const params: Obj = isObj(args[0]) ? args[0] : {};
     const call = new Call(cfg, params);
     const mark: Mark = { owner: call, pending: call };
+    const prev = activeMark;
+    activeMark = mark;
     let result;
     try {
       result = call.current(() => fn.apply(this, args), mark);
@@ -758,6 +896,8 @@ function wrapMessages(messages: any, cfg: Config): void {
       call.fail(error);
       mark.pending = undefined;
       throw error;
+    } finally {
+      activeMark = prev;
     }
     const unused = mark.pending;
     mark.pending = undefined;
@@ -785,7 +925,17 @@ export function wrapAnthropic<T extends AnthropicLike>(client: T, options: WrapA
   }
   const betaMessages: any = client?.beta?.messages;
   const betaNeedsWrap = betaMessages && typeof betaMessages.create === "function" && !betaMessages[WRAPPED];
-  if (messages[WRAPPED] && !betaNeedsWrap) return client;
+  if (messages[WRAPPED]) {
+    const saved = betaNeedsWrap ? WRAPPED_CONFIG.get(messages) : undefined;
+    if (saved) {
+      try {
+        wrapMessages(betaMessages, saved.cfg);
+      } catch {
+        // A read-only beta.messages stays untouched without stopping the client.
+      }
+    }
+    return client;
+  }
   const snapshot: WrapAnthropicOptions = { ...options };
   if (isObj(snapshot.fingerprint)) {
     const proto = Object.getPrototypeOf(snapshot.fingerprint);
@@ -801,6 +951,7 @@ export function wrapAnthropic<T extends AnthropicLike>(client: T, options: WrapA
     fingerprintAttrs,
   };
   wrapMessages(messages, cfg);
+  WRAPPED_CONFIG.set(messages, { cfg, snapshot });
   if (betaNeedsWrap) {
     try {
       wrapMessages(betaMessages, cfg);
@@ -935,9 +1086,12 @@ export class ModelCall {
   private events: Accumulator | null = null;
   private errorKind: string | undefined = undefined;
   private sseBuf = "";
+  private sseBufDrop = false;
   private sseDecoder = new TextDecoder("utf-8");
   private sseLastCr = false;
   private sseDataLines: string[] = [];
+  private sseDataChars = 0;
+  private sseDataDrop = false;
   private sseEventName: string | undefined = undefined;
   private finished = false;
 
@@ -950,9 +1104,10 @@ export class ModelCall {
   response(message: unknown): void {
     try {
       this.sseBuf = "";
+      this.sseBufDrop = false;
       this.sseDecoder = new TextDecoder("utf-8");
       this.sseLastCr = false;
-      this.sseDataLines = [];
+      this.resetSseData();
       this.sseEventName = undefined;
       this.events = null;
       this.message = message;
@@ -989,10 +1144,18 @@ export class ModelCall {
     this.sseEventName = undefined;
   }
 
-  private flushSseData(): void {
-    if (!this.sseDataLines.length) return;
-    const joined = this.sseDataLines.join("\n").trim();
+  private resetSseData(): void {
     this.sseDataLines = [];
+    this.sseDataChars = 0;
+    this.sseDataDrop = false;
+  }
+
+  private flushSseData(): void {
+    const lines = this.sseDataLines;
+    const dropped = this.sseDataDrop;
+    this.resetSseData();
+    if (dropped || !lines.length) return;
+    const joined = lines.join("\n").trim();
     if (!joined || joined === "[DONE]") return;
     const parsed = parseSseJson(joined);
     if (parsed !== SSE_MISSING && isObj(parsed) && !Array.isArray(parsed)) {
@@ -1002,13 +1165,16 @@ export class ModelCall {
 
   private flushSse(): void {
     const tail = this.sseDecoder.decode();
-    if (tail) this.sseBuf += tail.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-    if (this.sseBuf) {
-      const rest = this.sseBuf;
-      this.sseBuf = "";
-      this.sseLastCr = false;
-      for (const line of rest.split("\n")) this.sseLine(line);
+    if (tail) {
+      const normalized = tail.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      [this.sseBuf, this.sseBufDrop] = feedLines(this.sseBuf, this.sseBufDrop, normalized, (line) => this.sseLine(line));
     }
+    const rest = this.sseBuf;
+    const dropped = this.sseBufDrop;
+    this.sseBuf = "";
+    this.sseBufDrop = false;
+    this.sseLastCr = false;
+    if (!dropped && rest) this.sseLine(rest);
     this.flushSseData();
     this.sseEventName = undefined;
   }
@@ -1019,40 +1185,40 @@ export class ModelCall {
       const text = decodeSseLine(line);
       if (text === undefined || text.startsWith(":")) return;
       if (text.startsWith("event:")) {
+        this.flushSseData();
         this.sseEventName = text.slice(6).trim() || undefined;
         return;
       }
       if (text.startsWith("data:")) {
         const raw = text.slice(5);
         const piece = raw.startsWith(" ") ? raw.slice(1) : raw;
+        if (piece.length > MAX_CONTENT_CHARS) {
+          this.resetSseData();
+          this.sseDataDrop = true;
+          return;
+        }
         const stripped = piece.trim();
         if (stripped === "[DONE]") {
-          this.sseDataLines = [];
+          this.resetSseData();
           this.sseEventName = undefined;
           return;
         }
-        if (!this.sseDataLines.length) {
-          if (!stripped) return;
-          const parsed = parseSseJson(stripped);
-          if (parsed !== SSE_MISSING) {
-            if (isObj(parsed) && !Array.isArray(parsed)) this.dispatchSseObject(parsed);
-            return;
-          }
-          this.sseDataLines.push(piece);
+        if (!stripped) return;
+        const single = parseSseJson(stripped);
+        if (single !== SSE_MISSING) {
+          this.flushSseData();
+          if (isObj(single) && !Array.isArray(single)) this.dispatchSseObject(single);
+          return;
+        }
+        if (this.sseDataDrop) return;
+        const added = piece.length + (this.sseDataLines.length ? 1 : 0);
+        if (this.sseDataChars + added > MAX_CONTENT_CHARS) {
+          this.resetSseData();
+          this.sseDataDrop = true;
           return;
         }
         this.sseDataLines.push(piece);
-        const parsed = parseSseJson(this.sseDataLines.join("\n").trim());
-        if (parsed !== SSE_MISSING) {
-          this.sseDataLines = [];
-          if (isObj(parsed) && !Array.isArray(parsed)) this.dispatchSseObject(parsed);
-          return;
-        }
-        const single = parseSseJson(stripped);
-        if (single !== SSE_MISSING) {
-          this.sseDataLines = [];
-          if (isObj(single) && !Array.isArray(single)) this.dispatchSseObject(single);
-        }
+        this.sseDataChars += added;
         return;
       }
       if (text === "") {
@@ -1084,19 +1250,51 @@ export class ModelCall {
         }
       }
       this.sseLastCr = text.endsWith("\r");
-      this.sseBuf += text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-      for (let nl: number; (nl = this.sseBuf.indexOf("\n")) >= 0; this.sseBuf = this.sseBuf.slice(nl + 1)) {
-        this.sseLine(this.sseBuf.slice(0, nl));
-      }
+      const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      [this.sseBuf, this.sseBufDrop] = feedLines(this.sseBuf, this.sseBufDrop, normalized, (line) => this.sseLine(line));
     } catch {
       // Tracing never stops a model call.
     }
   }
 
   private makeSseFeeder(): { push: (raw: unknown) => void; finish: () => void } {
-    let inChunks = Boolean(this.sseBuf);
+    let inChunks = Boolean(this.sseBuf) || this.sseBufDrop;
+    let inLines = false;
     let pending: string | Uint8Array | undefined;
     let sawBlank = false;
+    let deferred: Array<string | Uint8Array> | undefined;
+    let deferredSize = 0;
+    const itemLen = (item: string | Uint8Array): number => (typeof item === "string" ? item.length : item.byteLength);
+    const takeDeferred = (): Array<string | Uint8Array> => {
+      const items = deferred ?? [];
+      deferred = undefined;
+      deferredSize = 0;
+      return items;
+    };
+    const replayAsChunks = (): void => {
+      inChunks = true;
+      sawBlank = false;
+      for (const entry of takeDeferred()) if (entry.length > 0) this.sseChunk(entry);
+    };
+    const flushDeferredAsLines = (): void => {
+      inLines = true;
+      for (const entry of takeDeferred()) this.sseLine(entry);
+    };
+    const queueLineItem = (item: string | Uint8Array): void => {
+      if (!isIncompleteDataLine(item) && isCompleteJsonDataLine(item)) {
+        this.sseLine(item);
+        pending = undefined;
+      } else {
+        pending = item;
+      }
+    };
+    const flushPendingLine = (): void => {
+      this.sseLine(pending!);
+      if (sawBlank) {
+        this.sseLine("");
+        sawBlank = false;
+      }
+    };
     return {
       push: (raw: unknown): void => {
         try {
@@ -1106,8 +1304,30 @@ export class ModelCall {
             this.sseChunk(item);
             return;
           }
+          if (deferred !== undefined) {
+            if (hasNewline(item) || (item.length > 0 && !startsSseField(item))) {
+              replayAsChunks();
+              if (item.length > 0) this.sseChunk(item);
+              return;
+            }
+            if (item.length === 0) {
+              deferred.push("");
+              deferredSize += 1;
+              if (deferredSize > MAX_CONTENT_CHARS) flushDeferredAsLines();
+              return;
+            }
+            const len = itemLen(item);
+            if (isCompleteJsonDataLine(item) || deferredSize + len > MAX_CONTENT_CHARS) {
+              flushDeferredAsLines();
+              queueLineItem(item);
+              return;
+            }
+            deferred.push(item);
+            deferredSize += len;
+            return;
+          }
           if (item.length === 0) {
-            if (pending !== undefined || this.sseDataLines.length > 0 || this.sseEventName !== undefined) {
+            if (pending !== undefined || this.sseDataLines.length > 0 || this.sseEventName !== undefined || this.sseDataDrop) {
               sawBlank = true;
             }
             return;
@@ -1133,27 +1353,34 @@ export class ModelCall {
               if (startsSseField(item)) this.sseLine("");
               sawBlank = false;
             }
-            if (!isIncompleteDataLine(item) && isCompleteJsonDataLine(item)) this.sseLine(item);
-            else pending = item;
-          } else if (startsSseField(item)
-                     || !(startsSseField(pending) && pending.length > 0)) {
-            this.sseLine(pending);
-            if (sawBlank) {
-              this.sseLine("");
-              sawBlank = false;
-            }
-            if (!isIncompleteDataLine(item) && isCompleteJsonDataLine(item)) {
-              this.sseLine(item);
-              pending = undefined;
-            } else {
-              pending = item;
-            }
+            queueLineItem(item);
           } else {
-            sawBlank = false;
-            inChunks = true;
-            this.sseChunk(pending);
-            pending = undefined;
-            this.sseChunk(item);
+            const pendingField = startsSseField(pending) && pending.length > 0;
+            const itemField = startsSseField(item);
+            const pendingIncomplete = pendingField && isIncompleteDataLine(pending);
+            if ((itemField && (inLines || !pendingIncomplete)) || !pendingField) {
+              if (pendingField && itemField && !pendingIncomplete) inLines = true;
+              flushPendingLine();
+              queueLineItem(item);
+            } else if (itemField) {
+              const len = itemLen(pending) + itemLen(item) + (sawBlank ? 1 : 0);
+              if (isCompleteJsonDataLine(item) || len > MAX_CONTENT_CHARS) {
+                inLines = true;
+                flushPendingLine();
+                queueLineItem(item);
+              } else {
+                deferred = sawBlank ? [pending, "", item] : [pending, item];
+                deferredSize = len;
+                pending = undefined;
+                sawBlank = false;
+              }
+            } else {
+              sawBlank = false;
+              inChunks = true;
+              this.sseChunk(pending);
+              pending = undefined;
+              this.sseChunk(item);
+            }
           }
         } catch {
           // Tracing never stops a model call.
@@ -1161,6 +1388,17 @@ export class ModelCall {
       },
       finish: (): void => {
         try {
+          if (deferred !== undefined) {
+            const dec = new TextDecoder("utf-8");
+            let joined = "";
+            for (const entry of deferred) {
+              if (entry.length === 0) continue;
+              joined += typeof entry === "string" ? entry : dec.decode(entry, { stream: true });
+            }
+            joined += dec.decode();
+            if (isCompleteJsonDataLine(joined)) replayAsChunks();
+            else flushDeferredAsLines();
+          }
           if (pending !== undefined) this.sseLine(pending);
           if (sawBlank) this.sseLine("");
           if (inChunks) this.flushSse();
@@ -1288,9 +1526,13 @@ export class ToolCall {
   /** Record what the tool returned. Pass `error` (string or `{ error }`) to mark a returned failure. */
   result(value: unknown, errorOrOptions?: string | { error?: string | null } | null): void {
     this.resultValue = value;
-    if (typeof errorOrOptions === "string") this.errorText = errorOrOptions;
-    else if (isObj(errorOrOptions) && errorOrOptions.error != null) this.errorText = String(errorOrOptions.error);
-    else this.errorText = undefined;
+    try {
+      if (typeof errorOrOptions === "string") this.errorText = errorOrOptions;
+      else if (isObj(errorOrOptions) && errorOrOptions.error != null) this.errorText = safeString(errorOrOptions.error);
+      else this.errorText = undefined;
+    } catch {
+      this.errorText = undefined;
+    }
   }
 
   /** @internal */

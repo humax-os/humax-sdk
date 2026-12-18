@@ -1,6 +1,7 @@
 /** A small client for the AQ routes the SDK and CLI use. Only a key with the right scopes works. */
 import { assertSafeEndpoint, Config, FINAL_CHECK_GRANT_HEADER, getConfig, resolveFinalCheckGrant } from "./config.js";
-import { AQError } from "./errors.js";
+import { AQError, safeErrorText } from "./errors.js";
+import { scrubText } from "./feedback.js";
 import type {
   AgentTask, Comparison, ConnectedAgent, Dataset, DevelopmentCheck, Experiment, Row, RowScope, Scorer, TaskVerdict,
 } from "./types.js";
@@ -10,7 +11,26 @@ export const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4
 export const TERMINAL = new Set(["completed", "stopped_budget", "failed", "cancelled", "interrupted"]);
 const RETRY_AFTER_CAP_S = 30;
 const MAX_TIMER_MS = 0x7fff_ffff;
+const MAX_ERROR_DETAIL_CHARS = 1000;
+const MAX_STRING_DETAIL_CHARS = 300;
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+const INVALID_HEADER_VALUE = /[\x00-\x1f\x7f-\x9f]|[^\x00-\xff]/;
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const RETRY_AFTER_SECONDS = /^\d+(?:\.\d+)?$/;
+const HTTP_MONTH = "(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)";
+const HTTP_TIME = "\\d{2}:\\d{2}:\\d{2}";
+const IMF_FIXDATE = new RegExp(`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \\d{2} ${HTTP_MONTH} \\d{4} ${HTTP_TIME} GMT$`);
+const RFC850_DATE = new RegExp(
+  `^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \\d{2}-${HTTP_MONTH}-\\d{2} ${HTTP_TIME} GMT$`,
+);
+const ASCTIME_DATE = new RegExp(`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) ${HTTP_MONTH} (?: \\d|\\d{2}) ${HTTP_TIME} \\d{4}$`);
+
+function assertNonNegativeFinite(value: unknown, name: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new AQError(`${name} must be a finite, non-negative number.`, "Pass 0 or a positive number of milliseconds.");
+  }
+  return value;
+}
 
 function encodeSegment(value: string, name: string): string {
   if (typeof value !== "string" || value === "" || value === "." || value === ".." || CONTROL_CHARS.test(value)) {
@@ -20,11 +40,55 @@ function encodeSegment(value: string, name: string): string {
 }
 
 function setHeader(headers: Record<string, string>, name: string, value: string): void {
+  if (typeof name !== "string" || !HEADER_NAME.test(name)) {
+    throw new AQError(
+      "Request header name is not valid.",
+      "Use standard HTTP header names without spaces, colons, or control characters.",
+    );
+  }
+  if (typeof value !== "string" || INVALID_HEADER_VALUE.test(value)) {
+    throw new AQError(
+      `Request header ${name} must contain only valid ISO-8859-1 header characters without control characters.`,
+      "Remove control characters and non-Latin-1 characters from the header value.",
+    );
+  }
   const target = name.toLowerCase();
   for (const key of Object.keys(headers)) {
     if (key.toLowerCase() === target) delete headers[key];
   }
   headers[name] = value;
+}
+
+function cleanErrorText(value: string, maxChars: number, secrets: readonly string[] = []): string {
+  return scrubText(value, secrets).slice(0, maxChars);
+}
+
+function parseRetryAfterSeconds(header: string | null): number {
+  const raw = header?.trim() ?? "";
+  let wait = 10;
+  if (raw) {
+    if (RETRY_AFTER_SECONDS.test(raw)) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) wait = parsed;
+    } else if (IMF_FIXDATE.test(raw) || RFC850_DATE.test(raw)) {
+      const targetMs = Date.parse(raw);
+      if (Number.isFinite(targetMs)) wait = (targetMs - Date.now()) / 1000;
+    } else if (ASCTIME_DATE.test(raw)) {
+      const targetMs = Date.parse(`${raw} GMT`);
+      if (Number.isFinite(targetMs)) wait = (targetMs - Date.now()) / 1000;
+    }
+  }
+  return Math.min(Math.max(wait, 1), RETRY_AFTER_CAP_S);
+}
+
+async function cancelBody(resp: Response): Promise<void> {
+  const body = resp.body;
+  if (!body || body.locked || resp.bodyUsed || typeof body.cancel !== "function") return;
+  try {
+    await body.cancel();
+  } catch {
+    // Best-effort release so HTTP keep-alive connections can be reused.
+  }
 }
 
 /** How many rows one page of `GET /v1/datasets/{id}/rows` asks for. Tests may lower it. */
@@ -86,7 +150,7 @@ export interface RequestOptions extends CallOptions {
   retryServerErrors?: boolean;
 }
 
-async function toError(resp: Response): Promise<AQError> {
+async function toError(resp: Response, secrets: readonly string[] = []): Promise<AQError> {
   let message = `AQ answered ${resp.status}.`;
   let fix: string | null = null;
   let code: string | null = null;
@@ -97,16 +161,19 @@ async function toError(resp: Response): Promise<AQError> {
     detail = undefined;
   }
   if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-    const d = detail as { message?: string; fix?: string | null; code?: string | null };
-    message = d.message || message;
-    fix = d.fix ?? null;
-    code = d.code ?? null;
+    const d = detail as { message?: unknown; fix?: unknown; code?: unknown };
+    if (typeof d.message === "string" && d.message) {
+      message = cleanErrorText(d.message, MAX_ERROR_DETAIL_CHARS, secrets) || message;
+    }
+    fix = typeof d.fix === "string" ? cleanErrorText(d.fix, MAX_ERROR_DETAIL_CHARS, secrets) : null;
+    code = typeof d.code === "string" ? cleanErrorText(d.code, MAX_ERROR_DETAIL_CHARS, secrets) : null;
   } else if (typeof detail === "string") {
-    message = detail.slice(0, 300);
+    message = cleanErrorText(detail, MAX_STRING_DETAIL_CHARS, secrets) || message;
   } else if (Array.isArray(detail) && detail.length) {
-    const first = (detail[0] && typeof detail[0] === "object" ? detail[0] : {}) as { loc?: unknown[]; msg?: string };
-    const where = (first.loc ?? []).slice(1).map(String).join(".");
-    message = `AQ did not accept the request. ${where}: ${first.msg ?? ""}`.trim();
+    const first = (detail[0] && typeof detail[0] === "object" ? detail[0] : {}) as { loc?: unknown; msg?: unknown };
+    const where = Array.isArray(first.loc) ? first.loc.slice(1).map(safeErrorText).join(".") : "";
+    const msg = typeof first.msg === "string" ? first.msg : "";
+    message = cleanErrorText(`AQ did not accept the request. ${where}: ${msg}`.trim(), MAX_ERROR_DETAIL_CHARS, secrets);
     fix = "Check the values you pass.";
   }
   if (resp.status === 401 && fix === null) {
@@ -124,7 +191,8 @@ export class Client {
   constructor(options: ClientOptions = {}) {
     this.config = options.config ?? getConfig();
     this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
-    this.timeoutMs = options.timeoutMs ?? 60_000;
+    const timeoutMs = options.timeoutMs === undefined ? 60_000 : assertNonNegativeFinite(options.timeoutMs, "timeoutMs");
+    this.timeoutMs = Math.min(timeoutMs, MAX_TIMER_MS);
     this.sleep = options.sleep ?? defaultSleep;
   }
 
@@ -173,6 +241,13 @@ export class Client {
   /** One call. Rate limits wait and retry. A server error retries only for reads. */
   async request<T = any>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
     let attempts = 0;
+    if (typeof this.config.apiKey !== "string" || INVALID_HEADER_VALUE.test(this.config.apiKey)) {
+      throw new AQError(
+        "The Humax OS API key must contain only valid ISO-8859-1 characters without control characters.",
+        "Pass a single-line Humax OS API key without control or non-Latin-1 characters.",
+        { code: "invalid_api_key" },
+      );
+    }
     const headers: Record<string, string> = {};
     setHeader(headers, "Authorization", `Bearer ${this.config.apiKey}`);
     setHeader(headers, "User-Agent", `aq-sdk-ts/${VERSION}`);
@@ -187,10 +262,21 @@ export class Client {
     if (grant !== null) {
       setHeader(headers, FINAL_CHECK_GRANT_HEADER, grant);
     }
+    const secrets = [this.config.apiKey, ...(grant ? [grant] : [])].filter((s) => s.length >= 8);
     const callerSignal = options.signal;
-    const reqTimeout = options.timeoutMs;
-    if (reqTimeout !== undefined && (typeof reqTimeout !== "number" || !Number.isFinite(reqTimeout) || reqTimeout < 0)) {
-      throw new AQError("timeoutMs must be a finite, non-negative number.", "Pass 0 or a positive number of milliseconds.");
+    const reqTimeout = options.timeoutMs === undefined ? undefined : assertNonNegativeFinite(options.timeoutMs, "timeoutMs");
+    const targetUrl = this.url(path, options.params);
+    let serializedBody: string | undefined;
+    if (options.body !== undefined) {
+      try {
+        serializedBody = JSON.stringify(options.body);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : "value is not JSON-serializable";
+        throw new AQError(
+          `Request body could not be encoded as JSON: ${reason}.`,
+          "Pass a JSON-serializable value without circular references or BigInt values.",
+        );
+      }
     }
     const reqDeadline = reqTimeout !== undefined ? performance.now() + reqTimeout : null;
     const abortError = (): AQError => new AQError("The request was stopped.", null, { code: "stopped" });
@@ -224,10 +310,10 @@ export class Client {
       };
       let resp: Response;
       try {
-        resp = await this.fetchImpl(this.url(path, options.params), {
+        resp = await this.fetchImpl(targetUrl, {
           method,
           headers,
-          body: options.body === undefined ? undefined : JSON.stringify(options.body),
+          body: serializedBody,
           signal,
           redirect: "manual",
         });
@@ -243,21 +329,22 @@ export class Client {
           "Check the address and your network, then run it again.");
       }
       if (resp.status === 429 && attempts <= 5) {
-        let wait = Number.parseFloat(resp.headers.get("Retry-After") ?? "10");
-        if (!Number.isFinite(wait)) wait = 10;
-        await retryWait(Math.min(Math.max(wait, 1), RETRY_AFTER_CAP_S) * 1000);
+        const waitMs = parseRetryAfterSeconds(resp.headers.get("Retry-After")) * 1000;
+        await cancelBody(resp);
+        await retryWait(waitMs);
         continue;
       }
       if ([502, 503, 504].includes(resp.status) && options.retryServerErrors && attempts < 3) {
+        await cancelBody(resp);
         await retryWait(attempts * 1000);
         continue;
       }
       if (resp.status >= 300) {
-        const err = await toError(resp);
+        const err = await toError(resp, secrets);
         checkAborted();
         throw err;
       }
-      if (resp.status === 204) return undefined as T;
+      if (resp.status === 204 || resp.status === 205) return undefined as T;
       try {
         return (await resp.json()) as T;
       } catch {
@@ -296,15 +383,60 @@ export class Client {
   async rows(datasetId: string, version?: number | null, split?: RowScope,
              options: { finalCheckGrant?: string | null } = {}): Promise<Row[]> {
     const encodedId = encodeSegment(datasetId, "datasetId");
+    const size = paging.size;
+    if (typeof size !== "number" || !Number.isInteger(size) || size <= 0) {
+      throw new AQError("Page size must be a positive integer.", "Set paging.size to an integer greater than 0.");
+    }
     const grant = resolveFinalCheckGrant(options.finalCheckGrant, { allowEnv: split === "held_out" });
     const callOptions: CallOptions = grant !== null ? { finalCheckGrant: grant } : {};
     const rows: Row[] = [];
-    const size = paging.size;
+    const seenIds = new Set<string | number>();
+    let prevNoIdPage: string | null = null;
     for (;;) {
-      const page = await this.get<Row[]>(`/v1/datasets/${encodedId}/rows`,
+      const page = await this.get<unknown>(`/v1/datasets/${encodedId}/rows`,
         { version: version ?? undefined, split, limit: size, offset: rows.length }, callOptions);
-      rows.push(...page);
+      if (!Array.isArray(page)) {
+        throw new AQError(
+          "AQ returned an invalid dataset rows response.",
+          "Check the AQ endpoint address and confirm it points to Humax OS.",
+          { code: "invalid_response" },
+        );
+      }
+      for (const row of page) rows.push(row as Row);
       if (page.length < size) return rows;
+      let allHaveIds = true;
+      let added = 0;
+      for (const row of page) {
+        const id = row && typeof row === "object" ? (row as { id?: unknown }).id : undefined;
+        if ((typeof id === "string" && id !== "") || (typeof id === "number" && Number.isFinite(id))) {
+          if (!seenIds.has(id)) {
+            seenIds.add(id);
+            added += 1;
+          }
+        } else {
+          allHaveIds = false;
+        }
+      }
+      if (allHaveIds) {
+        prevNoIdPage = null;
+        if (added === 0) {
+          throw new AQError(
+            "AQ repeated the same page of dataset rows without advancing.",
+            "Check that the AQ server supports offset pagination for dataset rows.",
+            { code: "invalid_response" },
+          );
+        }
+      } else {
+        const sig = JSON.stringify(page);
+        if (sig === prevNoIdPage) {
+          throw new AQError(
+            "AQ repeated the same page of dataset rows without advancing.",
+            "Check that the AQ server supports offset pagination for dataset rows.",
+            { code: "invalid_response" },
+          );
+        }
+        prevNoIdPage = sig;
+      }
     }
   }
 
@@ -470,14 +602,8 @@ export class Client {
 
   /** Poll until the experiment ends. By default, a timeout or a stop on the caller's side cancels it in AQ. */
   async wait(experimentId: string, options: WaitOptions = {}): Promise<Experiment> {
-    const pollMs = options.pollMs === undefined ? 3000 : options.pollMs;
-    const timeoutMs = options.timeoutMs === undefined ? 3_600_000 : options.timeoutMs;
-    if (typeof pollMs !== "number" || !Number.isFinite(pollMs) || pollMs < 0) {
-      throw new AQError("pollMs must be a finite, non-negative number.", "Pass 0 or a positive number of milliseconds.");
-    }
-    if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
-      throw new AQError("timeoutMs must be a finite, non-negative number.", "Pass 0 or a positive number of milliseconds.");
-    }
+    const pollMs = options.pollMs === undefined ? 3000 : assertNonNegativeFinite(options.pollMs, "pollMs");
+    const timeoutMs = options.timeoutMs === undefined ? 3_600_000 : assertNonNegativeFinite(options.timeoutMs, "timeoutMs");
     const cancelOnInterrupt = options.cancelOnInterrupt ?? true;
     const deadline = performance.now() + timeoutMs;
     const stopped = async (): Promise<never> => {

@@ -40,6 +40,7 @@ it is given, so ``humax_overrides`` keeps no required dependencies.
 """
 from __future__ import annotations
 
+import codecs
 import contextvars
 import hashlib
 import inspect
@@ -88,6 +89,8 @@ _CLIENTS: dict[str, tuple[str | None, str | None]] = {
 }
 # Content larger than this per attribute loses its earliest messages first, as the SDK's own spans do.
 MAX_CONTENT_CHARS = 750_000
+_MAX_CONTENT_BLOCKS = 10_000
+_UNSET: Any = object()
 _WRAPPED = "_aq_wrapped"
 # Where the Claude API ran a request (``usage.inference_geo``), such as ``global`` or ``us``.
 _GEO = re.compile(r"[a-z]{2,16}\Z")
@@ -503,7 +506,7 @@ def _tool_definitions(tools: Any, redact: Callable[[str], str | None]) -> tuple[
     if not items or len(text) > MAX_CONTENT_CHARS:
         return None
     redacted = redact(text)  # an error here is a redaction error, so the span then carries no content at all
-    if redacted is None:
+    if not isinstance(redacted, str):
         return None
     try:
         kept = [d["name"] for d in json.loads(redacted) if isinstance(d["parameters"], dict)]
@@ -612,7 +615,7 @@ def _not_recorded(params: Mapping[str, Any], tools_recorded: bool = False) -> di
 
 
 def _request_attributes(cfg: _Config, params: Mapping[str, Any], resolved: Resolved, *,
-                        operation: str = "chat") -> dict[str, Any]:
+                        operation: str = "chat", run_id: Any = _UNSET) -> dict[str, Any]:
     out: dict[str, Any] = {"gen_ai.operation.name": operation}
     if cfg.provider:
         out["gen_ai.provider.name"] = cfg.provider
@@ -628,7 +631,8 @@ def _request_attributes(cfg: _Config, params: Mapping[str, Any], resolved: Resol
                       ("top_p", "gen_ai.request.top_p")):
         if _number(params.get(key)) is not None:
             out[name] = params[key]
-    out.update(_identity(_agent_name(cfg.agent_name, cfg.env), _run_id(cfg.env), cfg.task_id))
+    resolved_run_id = _run_id(cfg.env) if run_id is _UNSET else run_id
+    out.update(_identity(_agent_name(cfg.agent_name, cfg.env), resolved_run_id, cfg.task_id))
     if cfg.fingerprint_attributes:
         out.update(cfg.fingerprint_attributes)
     out.update(resolved.span_attributes())
@@ -676,6 +680,9 @@ class _ChosenIds:
 
     def choose(self, trace_id: int, span_id: int) -> None:
         self.local.trace_id, self.local.span_id = trace_id, span_id
+
+    def clear(self) -> None:
+        self.local.trace_id = self.local.span_id = None
 
     def generate_trace_id(self) -> int:
         chosen = getattr(self.local, "trace_id", None)
@@ -730,10 +737,26 @@ def _receipt_usage(usage: Any) -> tuple[int | None, int | None]:
     return tokens_in, _count(_get(usage, "output_tokens"))
 
 
-def _materialize_iterable(value: Any) -> Any:
-    if not value or isinstance(value, (str, bytes, bytearray, list, tuple, Mapping)):
+def _materialize_iterable(value: Any, *, iter_only: bool = False) -> Any:
+    if not value or isinstance(value, (str, bytes, bytearray, memoryview, list, tuple, Mapping)):
         return value
-    return list(value) if isinstance(value, Iterable) else value
+    return list(value) if isinstance(value, Iterator if iter_only else Iterable) else value
+
+
+def _materialize_content(seq: Any, *, is_messages: bool) -> Any:
+    seq = _materialize_iterable(seq, iter_only=not is_messages)
+    if not isinstance(seq, (list, tuple)):
+        return seq
+    out: list[Any] | None = None
+    for i, item in enumerate(seq):
+        if not isinstance(item, Mapping) or "content" not in item or (not is_messages and item.get("type") != "tool_result"):
+            continue
+        content = item["content"]
+        mat = _materialize_content(content, is_messages=False) if is_messages else _materialize_iterable(content, iter_only=True)
+        if mat is not content:
+            out = list(seq) if out is None else out
+            out[i] = {**item, "content": mat}
+    return seq if out is None else (tuple(out) if isinstance(seq, tuple) else out)
 
 
 def _materialize_params(params: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -742,7 +765,7 @@ def _materialize_params(params: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     for key in ("messages", "system"):
         if key in params:
             value = params[key]
-            materialized = _materialize_iterable(value)
+            materialized = _materialize_content(value, is_messages=True) if key == "messages" else _materialize_iterable(value)
             if materialized is not value:
                 if not changed:
                     out = dict(params)
@@ -787,6 +810,15 @@ class _Call:
         if self.done:
             return
         self.done = True
+        try:
+            self._record(message)
+        except Exception:
+            log.warning("aq_overrides could not record the receipt of a model call", exc_info=True)
+        finally:
+            if self.span is not None:
+                _end(self.span, lambda: _response_attributes(self.cfg, message))
+
+    def _record(self, message: Any) -> None:
         usage = _get(message, "usage")
         span = self.span if self.span is not None else _NoSpan()
         if self._record_fn is not None:
@@ -799,13 +831,11 @@ class _Call:
             current = self._run
             if current is not None:
                 current.last = self.resolved
+                if self.span is not None and current.trace_id is None:
+                    current.trace_id = _trace_id(self.span)
                 tokens_in, tokens_out = _receipt_usage(usage)
                 current.receipts.record_settings(self.resolved, MAIN_NODE, tokens_in=tokens_in,
                                                  tokens_out=tokens_out, span=span)
-                if self.span is not None and current.trace_id is None:
-                    current.trace_id = _trace_id(self.span)
-        if self.span is not None:
-            _end(self.span, lambda: _response_attributes(self.cfg, message))
 
     def fail(self, exc: BaseException | None, message: Any = None, error: str | None = None) -> None:
         if self.done:
@@ -856,6 +886,9 @@ def _record_exception(span: Any, exc: BaseException, redact: Callable[[str], str
         # The customer's redaction failed, so neither the message nor the stacktrace leaves the process.
         span.set_attribute("aq.redaction.failed", True)
     else:
+        if any(v is not None and not isinstance(v, str) for v in (message, stacktrace)):
+            span.set_attribute("aq.redaction.failed", True)
+            message = stacktrace = None
         if message is not None:
             attributes["exception.message"] = message
         if stacktrace is not None:
@@ -898,6 +931,19 @@ class _Accumulator:
     def __init__(self) -> None:
         self.message: dict[str, Any] = {"content": [], "usage": {}}
         self._blocks: dict[int, dict[str, Any]] = {}
+        self._chars, self._ignored_chars, self._max_idx = 0, 0, -1
+
+    def _take(self, value: str, *, ignored: bool = False) -> str:
+        used = self._ignored_chars if ignored else self._chars
+        if not value or used >= MAX_CONTENT_CHARS:
+            return ""
+        room = MAX_CONTENT_CHARS - used
+        kept = value[:room] if len(value) > room else value
+        if ignored:
+            self._ignored_chars += len(kept)
+        else:
+            self._chars += len(kept)
+        return kept
 
     def _resolve_block(self, event: Any) -> dict[str, Any] | None:
         raw_index = _get(event, "index")
@@ -910,8 +956,15 @@ class _Accumulator:
         kind = _get(event, "type")
         if kind == "message_start":
             start = _get(event, "message")
-            self.message.update({k: _get(start, k) for k in ("id", "model")})
-            self.message["usage"] = dict(_plain(_get(start, "usage")) or {})
+            usage = _plain(_get(start, "usage"))
+            self._blocks = {}
+            self._chars, self._ignored_chars, self._max_idx = 0, 0, -1
+            self.message = {
+                "id": _get(start, "id"),
+                "model": _get(start, "model"),
+                "content": [],
+                "usage": dict(usage) if isinstance(usage, Mapping) else {},
+            }
         elif kind == "content_block_start":
             block = _plain(_get(event, "content_block")) or {}
             block = dict(block) if isinstance(block, Mapping) else {}
@@ -922,22 +975,31 @@ class _Accumulator:
                 idx = len(self._blocks)
                 while idx in self._blocks:
                     idx += 1
+            if idx not in self._blocks and len(self._blocks) >= _MAX_CONTENT_BLOCKS:
+                return
+            for k in ("text", "thinking", "signature", "_json"):
+                if isinstance(block.get(k), str):
+                    block[k] = self._take(block[k], ignored=k in ("thinking", "signature"))
             self._blocks[idx] = block
-            self.message["content"] = [self._blocks[k] for k in sorted(self._blocks)]
+            if idx > self._max_idx:
+                self.message["content"].append(block)
+                self._max_idx = idx
+            else:
+                self.message["content"] = [self._blocks[k] for k in sorted(self._blocks)]
         elif kind == "content_block_delta":
             block = self._resolve_block(event)
             if block is None:
                 return
             delta = _get(event, "delta")
             delta_type = _get(delta, "type")
-            if delta_type == "text_delta":
-                block["text"] = str(block.get("text") or "") + str(_get(delta, "text") or "")
-            elif delta_type == "input_json_delta":
-                block["_json"] = block.get("_json", "") + str(_get(delta, "partial_json") or "")
-            elif delta_type == "thinking_delta":
-                block["thinking"] = str(block.get("thinking") or "") + str(_get(delta, "thinking") or "")
-            elif delta_type == "signature_delta":
-                block["signature"] = str(block.get("signature") or "") + str(_get(delta, "signature") or "")
+            for dt, key, dkey in (("text_delta", "text", "text"), ("input_json_delta", "_json", "partial_json"),
+                                  ("thinking_delta", "thinking", "thinking"), ("signature_delta", "signature", "signature")):
+                if delta_type == dt:
+                    piece = self._take(str(_get(delta, dkey) or ""), ignored=key in ("thinking", "signature"))
+                    if piece:
+                        prev = block.get(key)
+                        block[key] = (prev if isinstance(prev, str) else "" if key == "_json" else str(prev or "")) + piece
+                    break
         elif kind == "message_delta":
             stop_reason = _get(_get(event, "delta"), "stop_reason")
             if stop_reason is not None:
@@ -951,6 +1013,8 @@ class _Accumulator:
         for block in self.message["content"]:
             if "_json" in block:
                 text = block.pop("_json")
+                if not isinstance(text, str):
+                    continue
                 try:
                     block["input"] = json.loads(text) if text else block.get("input")
                 except ValueError:
@@ -971,17 +1035,24 @@ class _Stream:
         return getattr(self._inner, name)
 
     def _observe(self, event: Any) -> None:
-        kind = _error_type(event)
-        if kind is not None:
-            self._error = kind
-        else:
-            self._acc.add(event)
+        try:
+            kind = _error_type(event)
+            if kind is not None:
+                self._error = kind
+            else:
+                self._acc.add(event)
+        except Exception:
+            log.warning("aq_overrides could not read a stream event", exc_info=True)
 
     def _finish(self, exc: BaseException | None = None) -> None:
         if self._ended:
             return
         self._ended = True
-        message = self._acc.result()
+        try:
+            message: Any = self._acc.result()
+        except Exception:
+            log.warning("aq_overrides could not assemble the stream response", exc_info=True)
+            message = None
         if exc is not None:
             if self._error is not None:
                 self._call.fail(exc, message, self._error)
@@ -1062,17 +1133,24 @@ class _AsyncStream:
         return getattr(self._inner, name)
 
     def _observe(self, event: Any) -> None:
-        kind = _error_type(event)
-        if kind is not None:
-            self._error = kind
-        else:
-            self._acc.add(event)
+        try:
+            kind = _error_type(event)
+            if kind is not None:
+                self._error = kind
+            else:
+                self._acc.add(event)
+        except Exception:
+            log.warning("aq_overrides could not read a stream event", exc_info=True)
 
     def _finish(self, exc: BaseException | None = None) -> None:
         if self._ended:
             return
         self._ended = True
-        message = self._acc.result()
+        try:
+            message: Any = self._acc.result()
+        except Exception:
+            log.warning("aq_overrides could not assemble the stream response", exc_info=True)
+            message = None
         if exc is not None:
             if self._error is not None:
                 self._call.fail(exc, message, self._error)
@@ -1083,11 +1161,12 @@ class _AsyncStream:
         else:
             self._call.finish(message)
 
-    async def _close(self, exc: BaseException | None = None) -> None:
+    async def _close(self, exc: BaseException | None = None, *, prefer_aclose: bool = False) -> None:
         close_exc = exc
         try:
-            close = getattr(self._inner, "close", None) or getattr(self._inner, "aclose", None)
-            if callable(close):
+            names = ("aclose", "close") if prefer_aclose else ("close", "aclose")
+            close = next((fn for n in names if callable(fn := getattr(self._inner, n, None))), None)
+            if close is not None:
                 res = close()
                 if inspect.isawaitable(res):
                     await res
@@ -1141,14 +1220,15 @@ class _AsyncStream:
     async def close(self) -> None:
         await self._close()
 
+    async def aclose(self) -> None:
+        await self._close(prefer_aclose=True)
+
 
 def _snapshot(stream: Any) -> Any:
     """The message an SDK ``MessageStream`` has built so far, or None before its first event."""
-    getter = getattr(stream, "_current_snapshot_or_none", None)
-    if callable(getter):
-        return getter()
     try:
-        return stream.current_message_snapshot
+        getter = getattr(stream, "_current_snapshot_or_none", None)
+        return getter() if callable(getter) else stream.current_message_snapshot
     except Exception:
         return None
 
@@ -1172,10 +1252,15 @@ class _StreamManager:
         return self._stream
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        exit_exc = exc
         try:
             return self._inner.__exit__(exc_type, exc, tb)
+        except BaseException as err:
+            if exit_exc is None:
+                exit_exc = err
+            raise
         finally:
-            self._end(exc)
+            self._end(exit_exc)
 
     async def __aenter__(self) -> Any:
         try:
@@ -1187,10 +1272,15 @@ class _StreamManager:
         return self._stream
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        exit_exc = exc
         try:
             return await self._inner.__aexit__(exc_type, exc, tb)
+        except BaseException as err:
+            if exit_exc is None:
+                exit_exc = err
+            raise
         finally:
-            self._end(exc)
+            self._end(exit_exc)
 
     def _end(self, exc: BaseException | None) -> None:
         message = _snapshot(self._stream) if self._stream is not None else None
@@ -1224,11 +1314,14 @@ class _Batches:
     def with_raw_response(self) -> _RawBatches:
         return _RawBatches(self)
 
+    @property
+    def with_streaming_response(self) -> _StreamingBatches:
+        return _StreamingBatches(self)
+
     def create(self, *args: Any, requests: Iterable[Any], **kwargs: Any) -> Any:
         return self._create(args, requests, kwargs, raw=False)
 
-    def _create(self, args: tuple[Any, ...], requests: Iterable[Any], kwargs: Mapping[str, Any], *, raw: bool) -> Any:
-        is_raw = raw or _response_mark(kwargs) in ("raw", "true")
+    def _plan_requests(self, requests: Iterable[Any]) -> tuple[list[Any], list[Any]]:
         requests = list(requests)
         planned = []
         changed = []
@@ -1244,60 +1337,95 @@ class _Batches:
                 ({**(dict(r) if isinstance(r, Mapping) else {"custom_id": custom_id}), "params": sent} if mod else r)
                 for r, (custom_id, sent, _), mod in zip(requests, planned, changed, strict=True)
             ]
+        return requests, planned
+
+    @staticmethod
+    def _record_run(current: Run | None, planned: list[Any]) -> None:
+        if current is not None and (applied := next((r for _, _, r in reversed(planned) if r.overrides_applied), None)):
+            current.last = applied
+
+    def _create(self, args: tuple[Any, ...], requests: Iterable[Any], kwargs: Mapping[str, Any], *, raw: bool) -> Any:
+        current, run_id = _RUN.get(), _run_id(self._cfg.env)
+        mark = _response_mark(kwargs)
+        is_raw, is_stream = raw or mark in ("raw", "true"), not raw and mark == "stream"
+        requests, planned = self._plan_requests(requests)
         target = self._inner.with_raw_response if raw else self._inner
         started = time.time_ns()
         try:
             result = target.create(*args, requests=requests, **kwargs)
         except BaseException as exc:
-            self._failed(exc, started)
+            self._failed(exc, started, run_id=run_id)
             raise
         if inspect.isawaitable(result):
-            return self._acreate(result, planned, started, is_raw)
-        self._submitted(result, planned, started, is_raw=is_raw)
+            return self._acreate(result, planned, started, is_raw, is_stream, current, run_id)
+        if is_stream:
+            return _wrap_streaming_batch_create(result, self, planned, started, current, run_id)
+        self._submitted(result, planned, started, is_raw=is_raw, current=current, run_id=run_id)
         return result
 
-    def _submitted(self, result: Any, planned: list[Any], started: int, *, is_raw: bool = False) -> None:
+    def _create_streaming(self, args: tuple[Any, ...], requests: Iterable[Any], kwargs: Mapping[str, Any]) -> Any:
+        current, run_id = _RUN.get(), _run_id(self._cfg.env)
+        items, planned = self._plan_requests(requests)
+        call = _BatchCall(self, planned, time.time_ns(), current, run_id)
+        try:
+            manager = self._inner.with_streaming_response.create(*args, requests=items, **kwargs)
+        except BaseException as exc:
+            call.fail(exc)
+            raise
+        return _StreamingResponseManager(manager, call)  # type: ignore[arg-type]
+
+    def _submitted(self, result: Any, planned: list[Any], started: int, *, is_raw: bool = False,
+                   current: Run | None = None, run_id: Any = _UNSET) -> None:
+        self._record_run(current, planned)
         try:
             batch = result.parse() if is_raw else result
-            self._request_spans(batch, planned, started)
+            self._request_spans(batch, planned, started, run_id=run_id)
         except Exception:
             log.warning("aq_overrides could not record the requests of a batch", exc_info=True)
 
-    async def _acreate(self, awaitable: Any, planned: list[Any], started: int, is_raw: bool = False) -> Any:
+    async def _acreate(self, awaitable: Any, planned: list[Any], started: int, is_raw: bool = False,
+                       is_stream: bool = False, current: Run | None = None, run_id: Any = _UNSET) -> Any:
         try:
             result = await awaitable
         except BaseException as exc:
-            self._failed(exc, started)
+            self._failed(exc, started, run_id=run_id)
             raise
+        if is_stream:
+            return _wrap_streaming_batch_create(result, self, planned, started, current, run_id)
         batch = result
         if is_raw:
             try:
                 parsed = result.parse()
                 batch = await parsed if inspect.isawaitable(parsed) else parsed
             except Exception:
+                self._record_run(current, planned)
                 log.warning("aq_overrides could not record the requests of a batch", exc_info=True)
                 return result
-        self._submitted(batch, planned, started, is_raw=False)
+        self._submitted(batch, planned, started, is_raw=False, current=current, run_id=run_id)
         return result
 
-    def _failed(self, exc: BaseException, started: int) -> None:
-        tracer = _tracer(self._cfg.tracer_provider)
-        if tracer is None:
-            return
-        from opentelemetry.trace import Status, StatusCode
-        span = tracer.start_span("anthropic.batch.create", start_time=started,
-                                 attributes={"aq.batch": True, **_identity(
-                                     _agent_name(self._cfg.agent_name, self._cfg.env), _run_id(self._cfg.env),
-                                     self._cfg.task_id)})
+    def _failed(self, exc: BaseException, started: int, *, run_id: Any = _UNSET) -> None:
+        span = None
         try:
+            tracer = _tracer(self._cfg.tracer_provider)
+            if tracer is None:
+                return
+            from opentelemetry.trace import Status, StatusCode
+            rid = _run_id(self._cfg.env) if run_id is _UNSET else run_id
+            span = tracer.start_span("anthropic.batch.create", start_time=started, attributes={
+                "aq.batch": True, **_identity(_agent_name(self._cfg.agent_name, self._cfg.env), rid, self._cfg.task_id)})
             _record_exception(span, exc, self._cfg.redact)
             span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
         except Exception:
             log.warning("aq_overrides could not record the failure of a batch request", exc_info=True)
         finally:
-            span.end()
+            if span is not None:
+                try:
+                    span.end()
+                except Exception:
+                    log.warning("aq_overrides could not end the failure span of a batch request", exc_info=True)
 
-    def _request_spans(self, batch: Any, planned: list[Any], started: int) -> None:
+    def _request_spans(self, batch: Any, planned: list[Any], started: int, *, run_id: Any = _UNSET) -> None:
         """One root span per request, with IDs from the batch and custom IDs, so the result can join it."""
         tracer = _tracer(self._cfg.tracer_provider)
         batch_id = _get(batch, "id")
@@ -1308,13 +1436,17 @@ class _Batches:
         links = [trace.Link(caller)] if caller.is_valid else None
         chooser = getattr(tracer, "id_generator", None)
         for custom_id, params, resolved in planned:
-            attributes = _request_attributes(self._cfg, params, resolved, operation="invoke_agent")
+            attributes = _request_attributes(self._cfg, params, resolved, operation="invoke_agent", run_id=run_id)
             attributes.update({"aq.batch": True, "aq.batch.id": str(batch_id), "aq.batch.custom_id": custom_id})
             if isinstance(chooser, _ChosenIds):
                 chooser.choose(*_batch_ids(str(batch_id), custom_id))
-            span = tracer.start_span(f"batch_request {custom_id}", context=trace.set_span_in_context(
-                trace.INVALID_SPAN), kind=trace.SpanKind.CLIENT, attributes=attributes, links=links,
-                start_time=started)
+            try:
+                span = tracer.start_span(f"batch_request {custom_id}", context=trace.set_span_in_context(
+                    trace.INVALID_SPAN), kind=trace.SpanKind.CLIENT, attributes=attributes, links=links,
+                    start_time=started)
+            finally:
+                if isinstance(chooser, _ChosenIds):
+                    chooser.clear()
             span.end()
 
     def results(self, *args: Any, **kwargs: Any) -> Any:
@@ -1322,12 +1454,17 @@ class _Batches:
 
     def _results(self, args: tuple[Any, ...], kwargs: Mapping[str, Any], *, raw: bool) -> Any:
         batch_id = str(args[0] if args else kwargs.get("message_batch_id"))
-        is_raw = raw or _response_mark(kwargs) in ("raw", "true")
+        is_raw = raw or _response_mark(kwargs) in ("raw", "true", "stream")
         target = self._inner.with_raw_response if raw else self._inner
         result = target.results(*args, **kwargs)
         if inspect.isawaitable(result):
             return self._aresults(result, batch_id, is_raw)
         return _wrap_raw_results(result, self._cfg, batch_id) if is_raw else _Results(result, self._cfg, batch_id)
+
+    def _results_streaming(self, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> Any:
+        batch_id = str(args[0] if args else kwargs.get("message_batch_id"))
+        return _StreamingBatchResultsManager(self._inner.with_streaming_response.results(*args, **kwargs),
+                                             self._cfg, batch_id)
 
     async def _aresults(self, awaitable: Any, batch_id: str, is_raw: bool = False) -> Any:
         awaited = await awaitable
@@ -1350,6 +1487,114 @@ class _RawBatches:
 
     def results(self, *args: Any, **kwargs: Any) -> Any:
         return self._batches._results(args, kwargs, raw=True)
+
+
+class _BatchCall:
+    """Adapter letting :class:`_StreamingResponseManager` trace ``batches.with_streaming_response.create``."""
+
+    params: Mapping[str, Any] = {}
+
+    def __init__(self, batches: _Batches, planned: list[Any], started: int,
+                 current: Run | None = None, run_id: Any = _UNSET) -> None:
+        self._batches, self._planned, self._started = batches, planned, started
+        self._run, self._run_id = current, run_id
+
+    def current(self) -> Any:
+        self._started = time.time_ns()
+        return _current(None)
+
+    def finish(self, batch: Any) -> None:
+        if batch is None:
+            self._batches._record_run(self._run, self._planned)
+            return
+        self.fail(None, batch)
+
+    def fail(self, exc: BaseException | None, batch: Any = None, error: str | None = None) -> None:
+        if batch is not None:
+            self._batches._submitted(batch, self._planned, self._started, is_raw=False,
+                                     current=self._run, run_id=self._run_id)
+        elif exc is not None:
+            self._batches._failed(exc, self._started, run_id=self._run_id)
+
+
+def _wrap_streaming_batch_create(response: Any, batches: _Batches, planned: list[Any], started: int,
+                                 current: Run | None = None, run_id: Any = _UNSET) -> Any:
+    try:
+        tap = _ResponseTap(response, {})
+    except Exception:
+        return response
+    call, done = _BatchCall(batches, planned, started, current, run_id), False
+
+    def emit() -> None:
+        nonlocal done
+        if done:
+            return
+        done = True
+        mgr = _StreamingResponseManager(None, call)  # type: ignore[arg-type]
+        mgr._stream = tap
+        mgr._end(None)
+
+    close = getattr(response, "close", None)
+    if callable(close):
+        def traced_close(*args: Any, **kwargs: Any) -> Any:
+            try:
+                res = close(*args, **kwargs)
+            except BaseException:
+                emit()
+                raise
+            if not inspect.isawaitable(res):
+                emit()
+                return res
+
+            async def _aclose() -> Any:
+                try:
+                    return await res
+                finally:
+                    emit()
+            return _aclose()
+        try:
+            response.close = traced_close
+        except Exception:
+            pass
+    return response
+
+
+class _StreamingBatchResultsManager:
+    """Context manager for ``messages.batches.with_streaming_response.results``."""
+
+    def __init__(self, inner: Any, cfg: _Config, batch_id: str) -> None:
+        self._inner, self._cfg, self._batch_id = inner, cfg, batch_id
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __enter__(self) -> Any:
+        return _wrap_raw_results(self._inner.__enter__(), self._cfg, self._batch_id)
+
+    def __exit__(self, *args: Any) -> Any:
+        return self._inner.__exit__(*args)
+
+    async def __aenter__(self) -> Any:
+        return _wrap_raw_results(await self._inner.__aenter__(), self._cfg, self._batch_id, is_async=True)
+
+    async def __aexit__(self, *args: Any) -> Any:
+        return await self._inner.__aexit__(*args)
+
+
+class _StreamingBatches:
+    """``messages.batches.with_streaming_response``: traces batch calls while returning the SDK response."""
+
+    def __init__(self, batches: _Batches) -> None:
+        self._batches = batches
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._batches._inner.with_streaming_response, name)
+
+    def create(self, *args: Any, requests: Iterable[Any], **kwargs: Any) -> Any:
+        return self._batches._create_streaming(args, requests, kwargs)
+
+    def results(self, *args: Any, **kwargs: Any) -> Any:
+        return self._batches._results_streaming(args, kwargs)
 
 
 def _wrap_raw_results(response: Any, cfg: _Config, batch_id: str, *, is_async: bool = False) -> Any:
@@ -1514,7 +1759,8 @@ class _Messages:
     @property
     def batches(self) -> _Batches:
         if self._plan_fn is not None:
-            return self._target().batches
+            inner, cfg, _, _, _ = self._plan_fn(self._beta)
+            return _Batches(inner.batches, cfg)
         if self._batches is None:
             self._batches = _Batches(self._inner.batches, self._cfg)
         return self._batches
@@ -1539,10 +1785,10 @@ class _Messages:
         The caller always gets that response object as the SDK made it.
         """
         inner, call = self._begin(params)
-        target = inner.with_raw_response if raw else inner
-        method = getattr(target, method_name)
-        mark = "raw" if raw else _response_mark(call.params)
         try:
+            target = inner.with_raw_response if raw else inner
+            method = getattr(target, method_name)
+            mark = "raw" if raw else _response_mark(call.params)
             with call.current():
                 result = method(*args, **call.params)
         except BaseException as exc:
@@ -1607,8 +1853,6 @@ class _RawMessages:
 
     @property
     def batches(self) -> Any:
-        if self._messages._plan_fn is not None:
-            return self._messages._target().with_raw_response.batches
         return self._messages.batches.with_raw_response
 
     def create(self, *args: Any, **params: Any) -> Any:
@@ -1624,10 +1868,14 @@ class _ResponseTap:
     def __init__(self, response: Any, params: Mapping[str, Any]) -> None:
         headers = getattr(response, "headers", None)
         ct = str(headers.get("content-type") or "").lower() if hasattr(headers, "get") else ""
+        enc = str(headers.get("content-encoding") or "").lower() if hasattr(headers, "get") else ""
+        self._encoded = any(part.strip() not in ("", "identity") for part in enc.split(","))
+        self._in_decoded = 0
         self._streaming = bool(getattr(response, "_is_sse_stream", False) or params.get("stream") is True
                                or "text/event-stream" in ct)
         self._acc, self._buf, self._chunks = _Accumulator(), bytearray(), []
         self._data_lines: list[str] = []
+        self._buf_drop, self._data_chars, self._data_drop = False, 0, False
         self._event_name: str | None = None
         self._last_chunk_ended_cr = False
         self._bytes_seen = 0
@@ -1639,6 +1887,8 @@ class _ResponseTap:
         if http is not None:
             for name, fn in (("iter_bytes", lambda o: self._wrap_iter(o, is_async=False)),
                              ("aiter_bytes", lambda o: self._wrap_iter(o, is_async=True)),
+                             ("iter_raw", lambda o: self._wrap_iter(o, is_async=False, is_raw=True)),
+                             ("aiter_raw", lambda o: self._wrap_iter(o, is_async=True, is_raw=True)),
                              ("read", self._wrap_call), ("aread", self._wrap_call)):
                 self._intercept(http, name, fn)
 
@@ -1677,31 +1927,45 @@ class _ResponseTap:
             return _awaited()
         return wrapped
 
-    def _wrap_iter(self, orig: Any, *, is_async: bool) -> Any:
+    def _wrap_iter(self, orig: Any, *, is_async: bool, is_raw: bool = False) -> Any:
         def sync_iter(*args: Any, **kwargs: Any) -> Iterator[bytes]:
             offset = 0
+            observe = not is_raw or (self._in_decoded == 0 and not self._encoded)
+            if not is_raw:
+                self._in_decoded += 1
             try:
                 for chunk in orig(*args, **kwargs):
-                    offset = self._observe(offset, chunk)
+                    if observe and isinstance(chunk, (bytes, bytearray)):
+                        offset = self._observe(offset, chunk)
                     yield chunk
             except GeneratorExit:
                 raise
             except BaseException as exc:
                 self.exc = exc
                 raise
+            finally:
+                if not is_raw:
+                    self._in_decoded -= 1
 
         def async_iter(*args: Any, **kwargs: Any) -> Any:
             async def _agen() -> Any:
                 offset = 0
+                observe = not is_raw or (self._in_decoded == 0 and not self._encoded)
+                if not is_raw:
+                    self._in_decoded += 1
                 try:
                     async for chunk in orig(*args, **kwargs):
-                        offset = self._observe(offset, chunk)
+                        if observe and isinstance(chunk, (bytes, bytearray)):
+                            offset = self._observe(offset, chunk)
                         yield chunk
                 except GeneratorExit:
                     raise
                 except BaseException as exc:
                     self.exc = exc
                     raise
+                finally:
+                    if not is_raw:
+                        self._in_decoded -= 1
             return _agen()
         return async_iter if is_async else sync_iter
 
@@ -1725,11 +1989,17 @@ class _ResponseTap:
         if self._last_chunk_ended_cr and chunk.startswith(b"\n"):
             chunk = chunk[1:]
         self._last_chunk_ended_cr = chunk.endswith(b"\r")
-        self._buf.extend(chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
-        while (nl := self._buf.find(b"\n")) >= 0:
-            line = bytes(self._buf[:nl]).decode("utf-8", errors="replace")
-            del self._buf[:nl + 1]
-            self._sse_line(line)
+        self._buf_drop = _feed_sse_bytes(
+            self._buf, self._buf_drop, bytes(chunk).replace(b"\r\n", b"\n").replace(b"\r", b"\n"),
+            self._sse_line, on_drop=self._drop_sse_prefix)
+
+    def _drop_sse_prefix(self, prefix: bytes) -> None:
+        if prefix.startswith(b"data:"):
+            self._data_lines.clear()
+            self._data_chars = 0
+            self._data_drop = True
+        elif prefix.startswith(b"event:"):
+            self._event_name = None
 
     def _sse_line(self, line: str) -> None:
         if line.startswith(":"):
@@ -1738,7 +2008,17 @@ class _ResponseTap:
             self._event_name = line[6:].strip() or None
             return
         if line.startswith("data:"):
-            self._data_lines.append(line[5:].removeprefix(" "))
+            if self._data_drop:
+                return
+            piece = line[5:].removeprefix(" ")
+            added = len(piece) + (1 if self._data_lines else 0)
+            if self._data_chars + added > MAX_CONTENT_CHARS:
+                self._data_lines.clear()
+                self._data_chars = 0
+                self._data_drop = True
+                return
+            self._data_lines.append(piece)
+            self._data_chars += added
             return
         if line == "":
             self._flush_sse_data()
@@ -1746,7 +2026,11 @@ class _ResponseTap:
     def _flush_sse_data(self) -> None:
         event_name = self._event_name
         self._event_name = None
-        if not self._data_lines:
+        dropped = self._data_drop
+        self._data_drop = False
+        self._data_chars = 0
+        if dropped or not self._data_lines:
+            self._data_lines.clear()
             if event_name == "error" and self.error is None:
                 self.error = "error"
             return
@@ -1767,16 +2051,22 @@ class _ResponseTap:
             if kind is not None:
                 self.error = kind
             else:
-                self._acc.add(event)
+                try:
+                    self._acc.add(event)
+                except Exception:
+                    log.warning("aq_overrides could not read a stream event", exc_info=True)
         elif event_name == "error" and self.error is None:
             self.error = "error"
 
     def _flush_sse(self) -> None:
+        dropped, self._buf_drop = self._buf_drop, False
         if self._buf:
             line = bytes(self._buf).decode("utf-8", errors="replace")
             self._buf.clear()
             self._last_chunk_ended_cr = False
-            self._sse_line(line)
+            if not dropped:
+                self._sse_line(line)
+        self._last_chunk_ended_cr = False
         self._flush_sse_data()
 
     def finish(self) -> Any:
@@ -1801,28 +2091,49 @@ class _StreamingResponseManager(_StreamManager):
     """Context manager for ``messages.with_streaming_response`` that traces reads without changing ``response``."""
 
     def __enter__(self) -> Any:
+        entered = False
         try:
             with self._call.current():
                 response = self._inner.__enter__()
+            entered = True
             self._stream = _ResponseTap(response, self._call.params)
         except BaseException as exc:
-            self._call.fail(exc)
+            try:
+                if entered:
+                    self._inner.__exit__(type(exc), exc, exc.__traceback__)
+            except Exception:
+                log.warning("aq_overrides could not close the streaming response", exc_info=True)
+            finally:
+                self._call.fail(exc)
             raise
         return response
 
     async def __aenter__(self) -> Any:
+        entered = False
         try:
             with self._call.current():
                 response = await self._inner.__aenter__()
+            entered = True
             self._stream = _ResponseTap(response, self._call.params)
         except BaseException as exc:
-            self._call.fail(exc)
+            try:
+                if entered:
+                    await self._inner.__aexit__(type(exc), exc, exc.__traceback__)
+            except Exception:
+                log.warning("aq_overrides could not close the streaming response", exc_info=True)
+            finally:
+                self._call.fail(exc)
             raise
         return response
 
     def _end(self, exc: BaseException | None) -> None:
         tap = self._stream
-        message = tap.finish() if tap is not None else None
+        message = None
+        if tap is not None:
+            try:
+                message = tap.finish()
+            except Exception:
+                log.warning("aq_overrides could not read the streaming response", exc_info=True)
         err = exc if exc is not None else (tap.exc if tap is not None else None)
         err_kind = tap.error if tap is not None else None
         if err is not None or err_kind is not None:
@@ -1839,6 +2150,10 @@ class _StreamingMessages:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._messages._target().with_streaming_response, name)
+
+    @property
+    def batches(self) -> Any:
+        return self._messages.batches.with_streaming_response
 
     def create(self, *args: Any, **params: Any) -> Any:
         return self._open("create", args, params)
@@ -1898,17 +2213,70 @@ def _kind(client: Any) -> tuple[str | None, str | None]:
     return None, None
 
 
+_RESPONSE_MODES = ("with_raw_response", "with_streaming_response")
+
+
+class _ResponseModeProxy:
+    """Proxy for ``with_raw_response`` / ``with_streaming_response`` that keeps ``messages`` and ``beta`` wrapped."""
+
+    def __init__(self, inner_fn: Callable[[], Any], mode: str, *,
+                 messages: Any = None, beta_fn: Callable[[], Any] | None = None) -> None:
+        self._inner_fn, self._mode, self._messages, self._beta_fn = inner_fn, mode, messages, beta_fn
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name == "messages" and self._messages is not None:
+            return getattr(self._messages, self._mode)
+        if name == "beta" and self._beta_fn is not None:
+            beta = self._beta_fn()
+            if beta is not None:
+                return _ResponseModeProxy(lambda: getattr(self._inner_fn(), "beta"), self._mode, messages=beta.messages)
+        return getattr(self._inner_fn(), name)
+
+
+class _Beta:
+    """Proxy for a ``beta`` namespace whose ``messages`` cannot be replaced in place."""
+
+    def __init__(self, inner: Any, cfg: _Config) -> None:
+        self._inner = inner
+        msgs = inner.messages
+        self.messages = msgs if isinstance(msgs, _Messages) else _Messages(msgs, cfg)
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._inner, name)
+        if name in _RESPONSE_MODES:
+            return _ResponseModeProxy(lambda: attr, name, messages=self.messages)
+        return attr
+
+
 class _Client:
     """A wrapper whose ``messages`` cannot be replaced, with ``messages`` traced and the rest passed through."""
 
     def __init__(self, inner: Any, cfg: _Config) -> None:
         self._inner = inner
+        self._cfg = cfg
         self.messages = _Messages(inner.messages, cfg)
-        _wrap_beta(inner, cfg)
+        self._beta: _Beta | None = None
         setattr(self, _WRAPPED, cfg)
 
+    def _get_beta(self) -> _Beta | None:
+        beta = getattr(self._inner, "beta", None)
+        if getattr(beta, "messages", None) is None:
+            return None
+        if self._beta is None or self._beta._inner is not beta:
+            self._beta = _Beta(beta, self._cfg)
+        return self._beta
+
     def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+        if name == "beta":
+            beta = self._get_beta()
+            if beta is not None:
+                return beta
+        attr = getattr(self._inner, name)
+        if name in _RESPONSE_MODES:
+            return _ResponseModeProxy(lambda: attr, name, messages=self.messages, beta_fn=self._get_beta)
+        return attr
 
 
 def _config(*, agent_name: str | None = None, allowed_models: Iterable[str] = (),
@@ -1994,6 +2362,7 @@ class ModelCall:
         self._sse_buf = bytearray()
         self._sse_last_cr = False
         self._sse_data_lines: list[str] = []
+        self._sse_buf_drop, self._sse_data_chars, self._sse_data_drop = False, 0, False
         self._sse_event_name: str | None = None
 
     @property
@@ -2007,8 +2376,9 @@ class ModelCall:
         """The answer of a call that does not stream: the response JSON, parsed."""
         try:
             self._sse_buf.clear()
+            self._sse_buf_drop = False
             self._sse_last_cr = False
-            self._sse_data_lines.clear()
+            self._reset_sse_data()
             self._sse_event_name = None
             self._message, self._events, self._error = message, None, _error_type(message)
         except Exception:
@@ -2017,8 +2387,10 @@ class ModelCall:
     def event(self, data: Any) -> None:
         """One event of a streamed answer: a parsed ``data:`` object. ``message_start`` starts the answer again."""
         try:
-            if self._events is None or _get(data, "type") == "message_start":
+            if _get(data, "type") == "message_start":
                 self._events, self._error = _Accumulator(), None
+            elif self._events is None:
+                self._events = _Accumulator()
             self._error = _error_type(data) or self._error
             self._events.add(data)
         except Exception:
@@ -2031,67 +2403,88 @@ class ModelCall:
         if kind is not None and self._error is None:
             self._error = kind
 
-    def _flush_sse_data(self) -> None:
-        if not self._sse_data_lines:
-            return
-        joined = "\n".join(self._sse_data_lines).strip()
+    def _reset_sse_data(self, *, drop: bool = False) -> None:
         self._sse_data_lines.clear()
-        if not joined or joined == "[DONE]":
-            return
-        parsed = _parse_sse_json(joined)
+        self._sse_data_chars, self._sse_data_drop = 0, drop
+
+    def _flush_sse_data(self) -> None:
+        event_name, self._sse_event_name = self._sse_event_name, None
+        lines, dropped = list(self._sse_data_lines), self._sse_data_drop
+        self._reset_sse_data()
+        joined = "" if dropped or not lines else "\n".join(lines).strip()
+        parsed = _parse_sse_json(joined) if joined and joined != "[DONE]" else _SSE_MISSING
         if parsed is not _SSE_MISSING and isinstance(parsed, Mapping):
+            self._sse_event_name = event_name
             self._dispatch_sse_dict(parsed)
+        elif event_name == "error" and self._error is None:
+            self._error = "error"
 
     def _flush_sse(self) -> None:
+        dropped, self._sse_buf_drop = self._sse_buf_drop, False
         if self._sse_buf:
             line = bytes(self._sse_buf).decode("utf-8", errors="replace")
             self._sse_buf.clear()
             self._sse_last_cr = False
-            self.sse_line(line)
+            if not dropped:
+                self.sse_line(line)
+        self._sse_last_cr = False
         self._flush_sse_data()
         self._sse_event_name = None
+
+    def _drop_sse_prefix(self, prefix: str | bytes | bytearray | memoryview) -> None:
+        head = (bytes(prefix[:6]) if isinstance(prefix, (bytes, bytearray, memoryview))
+                else prefix[:6].encode("utf-8", errors="ignore"))
+        if head.startswith(b"data:"):
+            self._reset_sse_data(drop=True)
+        elif head.startswith(b"event:"):
+            if self._sse_data_lines or self._sse_data_drop:
+                self._flush_sse_data()
+            self._sse_event_name = None
 
     def sse_line(self, line: str | bytes) -> None:
         """One line of an SSE stream (``str`` or ``bytes``). Ignores comments/blanks/``[DONE]``/bad JSON fail-open."""
         try:
+            if isinstance(line, (str, bytes, bytearray, memoryview)) and len(line) > MAX_CONTENT_CHARS * 4:
+                self._drop_sse_prefix(line)
+                return
             text = _decode_sse_line(line)
             if text is None:
                 return
             if text.startswith(":"):
                 return
             if text.startswith("event:"):
+                if self._sse_data_lines or self._sse_data_drop:
+                    self._flush_sse_data()
                 self._sse_event_name = text[6:].strip() or None
                 return
             if text.startswith("data:"):
                 piece = text[5:].removeprefix(" ")
+                if len(piece) > MAX_CONTENT_CHARS:
+                    self._reset_sse_data(drop=True)
+                    return
                 stripped = piece.strip()
                 if stripped == "[DONE]":
-                    self._sse_data_lines.clear()
-                    self._sse_event_name = None
+                    self._flush_sse_data()
                     return
-                if not self._sse_data_lines:
-                    if not stripped:
-                        return
-                    parsed = _parse_sse_json(stripped)
-                    if parsed is not _SSE_MISSING:
-                        if isinstance(parsed, Mapping):
-                            self._dispatch_sse_dict(parsed)
-                        return
-                    self._sse_data_lines.append(piece)
-                    return
-                self._sse_data_lines.append(piece)
-                joined = "\n".join(self._sse_data_lines).strip()
-                parsed = _parse_sse_json(joined)
-                if parsed is not _SSE_MISSING:
-                    self._sse_data_lines.clear()
-                    if isinstance(parsed, Mapping):
-                        self._dispatch_sse_dict(parsed)
+                if not stripped:
                     return
                 single = _parse_sse_json(stripped)
                 if single is not _SSE_MISSING:
-                    self._sse_data_lines.clear()
+                    if self._sse_data_lines or self._sse_data_drop:
+                        self._flush_sse_data()
                     if isinstance(single, Mapping):
                         self._dispatch_sse_dict(single)
+                    else:
+                        if self._sse_event_name == "error" and self._error is None:
+                            self._error = "error"
+                        self._sse_event_name = None
+                    return
+                added = len(piece) + (1 if self._sse_data_lines else 0)
+                if self._sse_data_drop or self._sse_data_chars + added > MAX_CONTENT_CHARS:
+                    self._reset_sse_data(drop=True)
+                    return
+                self._sse_data_lines.append(piece)
+                self._sse_data_chars += added
                 return
             if text == "":
                 self._flush_sse_data()
@@ -2112,11 +2505,9 @@ class ModelCall:
                     self._sse_last_cr = False
                     return
             self._sse_last_cr = raw.endswith(b"\r")
-            self._sse_buf.extend(raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
-            while (nl := self._sse_buf.find(b"\n")) >= 0:
-                line = bytes(self._sse_buf[:nl]).decode("utf-8", errors="replace")
-                del self._sse_buf[:nl + 1]
-                self.sse_line(line)
+            self._sse_buf_drop = _feed_sse_bytes(
+                self._sse_buf, self._sse_buf_drop, raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n"),
+                self.sse_line, on_drop=self._drop_sse_prefix)
         except Exception:
             log.warning("humax_overrides could not process SSE chunk", exc_info=True)
 
@@ -2178,23 +2569,67 @@ class ModelCall:
         self.__exit__(kind, exc, tb)
 
 
+def _feed_sse_bytes(
+    buf: bytearray,
+    drop: bool,
+    data: bytes,
+    on_line: Callable[[str], None],
+    on_drop: Callable[[bytes], None] | None = None,
+) -> bool:
+    """Split normalized LF-delimited SSE bytes into ``on_line``, dropping lines over ``MAX_CONTENT_CHARS * 4``."""
+    limit, start = MAX_CONTENT_CHARS * 4, 0
+    while (nl := data.find(b"\n", start)) >= 0:
+        if not drop and len(buf) + nl - start <= limit:
+            seg = (bytes(buf) + data[start:nl]) if buf else data[start:nl]
+            buf.clear()
+            on_line(seg.decode("utf-8", errors="replace"))
+        else:
+            prefix = (bytes(buf[:6]) + data[start:min(nl, start + 6)])[:6] if not drop else b""
+            buf.clear()
+            if prefix and on_drop is not None:
+                on_drop(prefix)
+        drop, start = False, nl + 1
+    if start < len(data) and not drop:
+        if len(buf) + len(data) - start > limit:
+            prefix = (bytes(buf[:6]) + data[start:start + 6])[:6]
+            buf.clear()
+            if on_drop is not None:
+                on_drop(prefix)
+            return True
+        buf.extend(data[start:])
+    return drop
+
+
 class _SseFeeder:
     """Shared item-feeding and EOF-flushing state machine for :meth:`ModelCall.feed_sse` and :meth:`ModelCall.afeed_sse`."""
 
     def __init__(self, call: ModelCall) -> None:
         self._call = call
-        self._in_chunks = bool(call._sse_buf)
+        self._in_chunks, self._in_lines = bool(call._sse_buf) or call._sse_buf_drop, False
         self._pending: str | bytes | None = None
         self._saw_blank = False
+        self._deferred: list[str | bytes] | None = None
+        self._deferred_size = 0
 
-    def _starts_new_line(self, norm: str | bytes) -> bool:
-        pending = self._pending
-        assert pending is not None
-        if _is_partial_sse_prefix(pending) or _is_incomplete_data_line(pending):
-            return _starts_named_sse_field(norm)
-        if _starts_sse_field(pending):
-            return _starts_sse_field(norm)
-        return True
+    def _drain_deferred(self, *, as_chunks: bool) -> None:
+        items, self._deferred, self._deferred_size = self._deferred or [], None, 0
+        if as_chunks:
+            self._in_chunks, self._saw_blank = True, False
+        else:
+            self._in_lines = True
+        for entry in items:
+            if entry or not as_chunks:
+                (self._call.sse_chunk if as_chunks else self._call.sse_line)(entry)
+
+    def _flush_pending_and_queue(self, norm: str | bytes) -> None:
+        assert self._pending is not None
+        self._call.sse_line(self._pending)
+        if self._saw_blank:
+            self._call.sse_line("")
+            self._saw_blank = False
+        self._pending = None if _is_complete_json_data_line(norm) else norm
+        if self._pending is None:
+            self._call.sse_line(norm)
 
     def feed(self, item: Any) -> None:
         try:
@@ -2205,11 +2640,31 @@ class _SseFeeder:
             if self._in_chunks:
                 self._call.sse_chunk(norm)
                 return
+            has_nl = (b"\n" in norm or b"\r" in norm) if isinstance(norm, bytes) else ("\n" in norm or "\r" in norm)
+            if self._deferred is not None:
+                if has_nl or (norm and not _starts_sse_field(norm)):
+                    self._drain_deferred(as_chunks=True)
+                    if norm:
+                        self._call.sse_chunk(norm)
+                elif not norm:
+                    self._deferred.append("")
+                    self._deferred_size += 1
+                    if self._deferred_size > MAX_CONTENT_CHARS:
+                        self._drain_deferred(as_chunks=False)
+                elif self._deferred_size + len(norm) > MAX_CONTENT_CHARS or _is_complete_json_data_line(norm, object_only=True):
+                    self._drain_deferred(as_chunks=False)
+                    self._pending = None if _is_complete_json_data_line(norm) else norm
+                    if self._pending is None:
+                        self._call.sse_line(norm)
+                else:
+                    self._deferred.append(norm)
+                    self._deferred_size += len(norm)
+                return
             if len(norm) == 0:
-                if self._pending is not None or self._call._sse_data_lines or self._call._sse_event_name is not None:
+                if (self._pending is not None or self._call._sse_data_lines
+                        or self._call._sse_event_name is not None or self._call._sse_data_drop):
                     self._saw_blank = True
                 return
-            has_nl = (b"\n" in norm or b"\r" in norm) if isinstance(norm, bytes) else ("\n" in norm or "\r" in norm)
             if has_nl:
                 if self._pending is not None:
                     starts_new = (
@@ -2240,16 +2695,20 @@ class _SseFeeder:
                     self._call.sse_line(norm)
                 else:
                     self._pending = norm
-            elif self._starts_new_line(norm):
-                self._call.sse_line(self._pending)
-                if self._saw_blank:
-                    self._call.sse_line("")
-                    self._saw_blank = False
-                if not _is_incomplete_data_line(norm) and _is_complete_json_data_line(norm):
-                    self._call.sse_line(norm)
-                    self._pending = None
+            elif ((_starts_named_sse_field(norm) if _is_partial_sse_prefix(self._pending) else not _starts_sse_field(self._pending))
+                  or (_starts_sse_field(self._pending) and _starts_sse_field(norm)
+                      and (self._in_lines or not _is_incomplete_data_line(self._pending)))):
+                if _starts_sse_field(self._pending) and _starts_sse_field(norm):
+                    self._in_lines = True
+                self._flush_pending_and_queue(norm)
+            elif not _is_partial_sse_prefix(self._pending) and _starts_sse_field(norm):
+                total = len(self._pending) + len(norm) + (1 if self._saw_blank else 0)
+                if total > MAX_CONTENT_CHARS or _is_complete_json_data_line(norm, object_only=True):
+                    self._in_lines = True
+                    self._flush_pending_and_queue(norm)
                 else:
-                    self._pending = norm
+                    self._deferred = [self._pending, "", norm] if self._saw_blank else [self._pending, norm]
+                    self._deferred_size, self._pending, self._saw_blank = total, None, False
             else:
                 self._saw_blank = False
                 self._in_chunks = True
@@ -2261,6 +2720,18 @@ class _SseFeeder:
 
     def flush(self) -> None:
         try:
+            if self._deferred is not None:
+                dec, parts = codecs.getincrementaldecoder("utf-8")(errors="replace"), []
+                for entry in self._deferred:
+                    if not entry:
+                        continue
+                    if isinstance(entry, str):
+                        parts.extend((dec.decode(b"", final=True), entry))
+                        dec.reset()
+                    else:
+                        parts.append(dec.decode(entry, final=False))
+                parts.append(dec.decode(b"", final=True))
+                self._drain_deferred(as_chunks=_is_complete_json_data_line("".join(parts)))
             if self._pending is not None:
                 self._call.sse_line(self._pending)
                 self._pending = None
@@ -2340,21 +2811,30 @@ def _starts_sse_field(item: str | bytes) -> bool:
 
 
 def _is_incomplete_data_line(item: str | bytes) -> bool:
+    if len(item) > MAX_CONTENT_CHARS * 4:
+        return False
     text = _decode_sse_line(item)
     if text is None or not text.startswith("data:"):
         return False
     stripped = text[5:].removeprefix(" ").strip()
-    if not stripped or stripped == "[DONE]":
+    if not stripped or stripped == "[DONE]" or len(stripped) > MAX_CONTENT_CHARS:
         return False
     return _parse_sse_json(stripped) is _SSE_MISSING
 
 
-def _is_complete_json_data_line(item: str | bytes) -> bool:
+def _is_complete_json_data_line(item: str | bytes, *, object_only: bool = False) -> bool:
+    if len(item) > MAX_CONTENT_CHARS * 4:
+        return False
     text = _decode_sse_line(item)
     if text is None or not text.startswith("data:"):
         return False
     stripped = text[5:].removeprefix(" ").strip()
-    return bool(stripped) and stripped != "[DONE]" and _parse_sse_json(stripped) is not _SSE_MISSING
+    if not stripped or stripped == "[DONE]" or len(stripped) > MAX_CONTENT_CHARS:
+        return False
+    parsed = _parse_sse_json(stripped)
+    if parsed is _SSE_MISSING:
+        return False
+    return (isinstance(parsed, Mapping) and bool(parsed)) if object_only else True
 
 
 def _error_type(data: Any) -> str | None:
@@ -2388,6 +2868,8 @@ def _tool_text(cfg: _Config, key: str, value: Any) -> dict[str, Any]:
         return {"aq.redaction.failed": True}  # no content leaves the process
     if text is None:
         return {}
+    if not isinstance(text, str):
+        return {"aq.redaction.failed": True}
     if len(text) > MAX_CONTENT_CHARS:
         return {key: text[:MAX_CONTENT_CHARS], "aq.content.truncated": True}
     return {key: text}
@@ -2431,10 +2913,15 @@ class ToolCall:
         self._scope = _exit_scope(self._scope)
         if self._span is None:
             return
+        ended = False
         try:
             # The error text is redacted like the result. "" still marks the run failed.
-            error_attrs = {} if self._error is None else _tool_text(self._cfg, "error", str(self._error))
-            error = None if self._error is None else error_attrs.get("error", "")
+            try:
+                error_attrs = {} if self._error is None else _tool_text(self._cfg, "error", str(self._error))
+            except Exception:
+                error_attrs = {}
+            raw_err = None if self._error is None else error_attrs.get("error", "")
+            error = raw_err if raw_err is None or isinstance(raw_err, str) else ""
             result = self._result
 
             def attributes() -> dict[str, Any]:
@@ -2443,10 +2930,14 @@ class ToolCall:
                     out["aq.redaction.failed"] = True
                 return out
 
+            ended = True
             _end(self._span, attributes, exc, error, redact=self._cfg.redact)
         except Exception:
             # Tracing never stops a tool, and never hides the tool's own error.
             log.warning("humax_overrides could not end the span of a tool call", exc_info=True)
+        finally:
+            if not ended:
+                self._span.end()
 
     async def __aenter__(self) -> ToolCall:
         return self.__enter__()
@@ -2620,7 +3111,10 @@ class _BetaProxy:
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
             raise AttributeError(name)
-        return getattr(self._active_fn().beta, name)
+        attr = getattr(self._active_fn().beta, name)
+        if name in _RESPONSE_MODES:
+            return _ResponseModeProxy(lambda m=name: getattr(self._active_fn().beta, m), name, messages=self.messages)
+        return attr
 
 
 class _RoutedClient:
@@ -2657,6 +3151,9 @@ class _RoutedClient:
             raise AttributeError(name)
         raw_client, parent_cfg = self._ensure()
         attr = getattr(raw_client, name)
+        if name in _RESPONSE_MODES:
+            return _ResponseModeProxy(lambda m=name: getattr(self._ensure()[0], m), name,
+                                      messages=self.messages, beta_fn=lambda: self.beta)
         if name in ("with_options", "copy") and callable(attr):
             def derived(*args: Any, **kwargs: Any) -> _RoutedClient:
                 copied = attr(*args, **kwargs)
@@ -2797,6 +3294,9 @@ def _stepdown_client(resolved: Resolved, receipts: CallReceipts, client: Any = N
                 raise AttributeError(name)
             strong, raw, parent_cfg = self._active_entry()
             attr = getattr(raw, name)
+            if name in _RESPONSE_MODES:
+                return _ResponseModeProxy(lambda m=name: getattr(self._active(), m), name,
+                                          messages=self.messages, beta_fn=lambda: self.beta)
             if name in ("with_options", "copy") and callable(attr):
                 def derived(*args: Any, **kwargs: Any) -> StepdownClient:
                     copied = attr(*args, **kwargs)

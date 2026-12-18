@@ -7,6 +7,16 @@ export interface HumaxErrorOptions {
 
 export type AQErrorOptions = HumaxErrorOptions;
 
+/** Convert an arbitrary value to text without throwing on non-stringifiable objects. */
+export function safeErrorText(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return String(value);
+  } catch {
+    return "[unstringifiable]";
+  }
+}
+
 /** A problem with a plain message and, when there is one, a fix. */
 export class HumaxError extends Error {
   /** What happened. `error.message` holds the message and the fix together. */
@@ -19,12 +29,14 @@ export class HumaxError extends Error {
   readonly code: string | null;
 
   constructor(message: string, fix?: string | null, options: HumaxErrorOptions = {}) {
-    super(fix ? `${message} ${fix}` : message);
+    const safeMessage = safeErrorText(message);
+    const safeFix = fix === undefined || fix === null ? null : safeErrorText(fix);
+    super(safeFix ? `${safeMessage} ${safeFix}` : safeMessage);
     this.name = "HumaxError";
-    this.detail = message;
-    this.fix = fix ?? null;
+    this.detail = safeMessage;
+    this.fix = safeFix;
     this.status = options.status ?? null;
-    this.code = options.code ?? null;
+    this.code = options.code === undefined || options.code === null ? null : safeErrorText(options.code);
   }
 }
 

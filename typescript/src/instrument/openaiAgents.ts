@@ -86,7 +86,11 @@ export function attributesOf(data: AgentsSpan["spanData"]): Attributes {
     case "generation": {
       // Chat Completions stores the complete response in output, and some SDK versions omit spanData.usage.
       const completion = Array.isArray(data.output) ? data.output.find((item) => Array.isArray(item?.choices)) : undefined;
-      const usage = data.usage ?? completion?.usage;
+      const reported = data.usage;
+      const hasReported = reported != null && typeof reported === "object"
+        && (reported.input_tokens ?? reported.prompt_tokens ?? reported.output_tokens
+            ?? reported.completion_tokens ?? reported.total_tokens) != null;
+      const usage = hasReported ? reported : completion?.usage;
       return { ...llmAttributes({ model: data.model ?? completion?.model, input: data.input, output: data.output,
                                   responseId: completion?.id,
                                   inputTokens: usage?.input_tokens ?? usage?.prompt_tokens,

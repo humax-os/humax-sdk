@@ -68,8 +68,10 @@ async function langgraph(options: InstrumentOptions): Promise<object> {
   if (!CallbackManager[PATCHED]) {
     const original = CallbackManager._configureSync;
     CallbackManager._configureSync = function configureWithAQ(this: unknown, ...args: unknown[]) {
-      const made = original.apply(this, args) ?? new CallbackManager();
       const current = CallbackManager[PATCHED] as { name: string } | undefined;
+      const made = original.apply(this, args)
+        ?? (current ? original.call(this, [current], ...args.slice(1)) : undefined)
+        ?? new CallbackManager();
       if (current && !made.handlers.some((h: { name: string }) => h.name === current.name)) {
         made.addHandler(current, true);
       }

@@ -802,6 +802,197 @@ describe("wrapAnthropic", () => {
     expect(items).toEqual([weird]);
     expect(only().status.code).toBe(SpanStatusCode.UNSET);
   });
+
+  it("traces messages.stream and messages.parse as a single ended span without a registered context manager", async () => {
+    let started = 0;
+    trace.disable();
+    const localExporter = new InMemorySpanExporter();
+    new NodeTracerProvider({
+      spanProcessors: [
+        {
+          onStart(span) {
+            if (span.instrumentationScope.name === "aq-sdk-ts.anthropic") started += 1;
+          },
+          onEnd() {},
+          forceFlush: async () => {},
+          shutdown: async () => {},
+        },
+        new SimpleSpanProcessor(localExporter),
+      ],
+    }).register();
+    context.disable();
+    const finished = () => localExporter.getFinishedSpans()
+      .filter((s) => s.instrumentationScope.name === "aq-sdk-ts.anthropic");
+    const client = aq.wrapAnthropic(sdkClient());
+
+    await client.messages.stream(PARAMS).finalMessage();
+    expect(started).toBe(1);
+    expect(finished()).toHaveLength(1);
+    expect(finished()[0]!.attributes["gen_ai.usage.output_tokens"]).toBe(12);
+
+    started = 0;
+    localExporter.reset();
+    for await (const event of client.messages.stream(PARAMS)) void event;
+    expect(started).toBe(1);
+    expect(finished()).toHaveLength(1);
+    expect(finished()[0]!.attributes["gen_ai.usage.output_tokens"]).toBe(12);
+
+    started = 0;
+    localExporter.reset();
+    const parsed = await client.messages.parse(PARAMS);
+    expect(parsed.id).toBe("msg_1");
+    expect(started).toBe(1);
+    expect(finished()).toHaveLength(1);
+    expect(finished()[0]!.attributes["gen_ai.response.id"]).toBe("msg_1");
+  });
+
+  it("ends the span when a stream connect listener throws or a stream is aborted before iteration", async () => {
+    const client = aq.wrapAnthropic(sdkClient());
+
+    const s1 = client.messages.stream(PARAMS);
+    s1.on("connect", () => { throw new Error("connect boom"); });
+    await expect(s1.finalMessage()).rejects.toThrow("connect boom");
+    await vi.waitFor(() => expect(ours()).toHaveLength(1));
+
+    exporter.reset();
+    const thread = client.beta.messages.thread(PARAMS);
+    const s2 = thread.stream({ role: "user", content: "hi" });
+    s2.on("connect", () => { throw new Error("thread connect boom"); });
+    await expect(s2.finalMessage()).rejects.toThrow("thread connect boom");
+    await vi.waitFor(() => expect(ours()).toHaveLength(1));
+
+    exporter.reset();
+    const raw = await client.messages.create({ ...PARAMS, stream: true });
+    raw.controller.abort();
+    expect(only().status.code).toBe(SpanStatusCode.UNSET);
+
+    exporter.reset();
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const fakeAborted = aq.wrapAnthropic(fakeClient(async () => ({
+      controller: preAborted,
+      [Symbol.asyncIterator]: () => events(EVENTS),
+    })));
+    await fakeAborted.messages.create({ ...PARAMS, stream: true });
+    expect(only().status.code).toBe(SpanStatusCode.UNSET);
+
+    exporter.reset();
+    const propsAc = new AbortController();
+    const fakeProps = aq.wrapAnthropic(fakeClient(() => {
+      const p: any = Promise.resolve();
+      p._responseProps = async () => ({
+        controller: propsAc,
+        response: new Response(new ReadableStream({ start() {} })),
+      });
+      return p;
+    }));
+    await fakeProps.messages.create({ ...PARAMS, stream: true })._responseProps();
+    propsAc.abort();
+    expect(only().status.code).toBe(SpanStatusCode.UNSET);
+  });
+
+  it("ends the span when awaiting APIPromise parse or _thenUnwrap, or when a streamed body is missing", async () => {
+    const client = aq.wrapAnthropic(sdkClient());
+
+    const viaParse = await (client.messages.create(PARAMS) as any).parse();
+    expect(viaParse.id).toBe("msg_1");
+    expect(only().attributes["gen_ai.response.id"]).toBe("msg_1");
+
+    exporter.reset();
+    const viaUnwrap = await client.messages.create(PARAMS)._thenUnwrap((m) => m.id);
+    expect(viaUnwrap).toBe("msg_1");
+    expect(only().attributes["gen_ai.response.id"]).toBe("msg_1");
+
+    exporter.reset();
+    const viaChained = await client.messages.create(PARAMS)
+      ._thenUnwrap((m) => m.id)
+      ._thenUnwrap((id) => id.toUpperCase());
+    expect(viaChained).toBe("MSG_1");
+    expect(only().attributes["gen_ai.response.id"]).toBe("msg_1");
+
+    exporter.reset();
+    await expect(
+      client.messages.create(PARAMS)._thenUnwrap(() => { throw new Error("unwrap boom"); }),
+    ).rejects.toThrow("unwrap boom");
+    expect(only().status.code).toBe(SpanStatusCode.ERROR);
+
+    exporter.reset();
+    const unwrappedStream = await client.messages.create({ ...PARAMS, stream: true })._thenUnwrap((s) => s);
+    for await (const event of unwrappedStream) void event;
+    expect(only().attributes["gen_ai.usage.output_tokens"]).toBe(12);
+
+    exporter.reset();
+    await expect(
+      client.messages.create(PARAMS)._thenUnwrap(async () => { throw new Error("async unwrap boom"); }),
+    ).rejects.toThrow("async unwrap boom");
+    expect(only().status.code).toBe(SpanStatusCode.ERROR);
+
+    exporter.reset();
+    await expect(
+      client.messages.create({ ...PARAMS, stream: true })._thenUnwrap(async () => { throw new Error("async stream boom"); }),
+    ).rejects.toThrow("async stream boom");
+    expect(only().status.code).toBe(SpanStatusCode.ERROR);
+
+    exporter.reset();
+    await expect(
+      client.messages.create(PARAMS)._thenUnwrap((m) => m.id)._thenUnwrap(() => { throw new Error("chain boom"); }),
+    ).rejects.toThrow("chain boom");
+    expect(only().status.code).toBe(SpanStatusCode.ERROR);
+
+    exporter.reset();
+    await expect(
+      client.messages.create({ ...PARAMS, stream: true })._thenUnwrap((s) => s)._thenUnwrap(() => { throw new Error("chain stream boom"); }),
+    ).rejects.toThrow("chain stream boom");
+    expect(only().status.code).toBe(SpanStatusCode.ERROR);
+
+    exporter.reset();
+    const nullBodyClient = aq.wrapAnthropic(new Anthropic({
+      apiKey: "k", maxRetries: 0,
+      fetch: (async () => new Response(null, { status: 200, headers: { "content-type": "text/event-stream" } })) as any,
+    }));
+    const nullThread = nullBodyClient.beta.messages.thread(PARAMS);
+    await expect(nullThread.stream({ role: "user", content: "hi" }).finalMessage()).rejects.toThrow();
+    await vi.waitFor(() => expect(ours()).toHaveLength(1));
+
+    exporter.reset();
+    const noReader = aq.wrapAnthropic(fakeClient(() => {
+      const p: any = Promise.resolve();
+      p._responseProps = async () => ({ response: { body: {} } });
+      return p;
+    }));
+    await noReader.messages.create({ ...PARAMS, stream: true })._responseProps();
+    expect(only().status.code).toBe(SpanStatusCode.UNSET);
+  });
+
+  it("preserves original options and withOptions when beta.messages is attached later", async () => {
+    const redact = (text: string) => text.replace(QUESTION, "[MASKED]");
+    const custom: aq.AnthropicLike = { messages: { create: async () => message() } };
+    aq.wrapAnthropic(custom, { agentName: "first-agent", redact });
+    custom.beta = { messages: { create: async () => message() } };
+    aq.wrapAnthropic(custom, { agentName: "second-agent" });
+
+    await custom.beta.messages!.create(PARAMS);
+    const customSpan = only();
+    expect(customSpan.attributes["gen_ai.agent.name"]).toBe("first-agent");
+    expect(JSON.stringify(customSpan.attributes["gen_ai.input.messages"])).toContain("[MASKED]");
+    expect(JSON.stringify(customSpan.attributes["gen_ai.input.messages"])).not.toContain(QUESTION);
+
+    exporter.reset();
+    const sdk = aq.wrapAnthropic(sdkClient(), { agentName: "first-sdk", redact });
+    const firstWithOptions = sdk.withOptions;
+    (sdk.beta as any).messages = { create: async () => message() };
+    aq.wrapAnthropic(sdk, { agentName: "second-sdk" });
+    expect(sdk.withOptions).toBe(firstWithOptions);
+
+    await sdk.beta.messages.create(PARAMS);
+    const betaSpan = only();
+    expect(betaSpan.attributes["gen_ai.agent.name"]).toBe("first-sdk");
+    expect(JSON.stringify(betaSpan.attributes["gen_ai.input.messages"])).toContain("[MASKED]");
+
+    exporter.reset();
+    await sdk.withOptions({ timeout: 5_000 }).messages.create(PARAMS);
+    expect(only().attributes["gen_ai.agent.name"]).toBe("first-sdk");
+  });
 });
 
 function rawSseText(list: Array<Record<string, any>> = EVENTS): string {
@@ -1099,5 +1290,279 @@ describe("modelCall and toolCall", () => {
     expect(mClean!.status.code).toBe(SpanStatusCode.UNSET);
     expect(tClean!.status.code).toBe(SpanStatusCode.UNSET);
     expect(tErr!.status).toEqual({ code: SpanStatusCode.ERROR, message: "Error" });
+  });
+
+  it("does not flush an incomplete data line split before an SSE prefix across newline-free chunks", () => {
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      call.feedSse([
+        'data: {"type":"message_start","message":{"id"',
+        ':"msg_1","model":"claude-sonnet-4-6"',
+        ',"usage":{"input_tokens":100}}}\n\n',
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}\n\n',
+      ]);
+    });
+    const first = only();
+    expect(first.attributes["gen_ai.response.id"]).toBe("msg_1");
+    expect(first.attributes["gen_ai.usage.input_tokens"]).toBe(100);
+    expect(first.attributes["gen_ai.usage.output_tokens"]).toBe(7);
+
+    exporter.reset();
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      call.event(EVENTS[0]!);
+      call.event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+      call.feedSse([
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"',
+        'event: ok"',
+        '}}',
+      ]);
+    });
+    expect(content(only(), "gen_ai.output.messages")).toEqual([
+      { role: "assistant", parts: [{ type: "text", content: "event: ok" }] },
+    ]);
+
+    exporter.reset();
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      call.feedSse([
+        "event: message_start",
+        `data: ${JSON.stringify(EVENTS[0])}`,
+        "",
+        "event: content_block_start",
+        'data: {"type":"content_block_start","index":0,',
+        'data: "content_block":{"type":"text","text":"hi"}}',
+        "",
+        "event: message_delta",
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}',
+        "",
+      ]);
+    });
+    const multiLine = only();
+    expect(content(multiLine, "gen_ai.output.messages")).toEqual([
+      { role: "assistant", finish_reason: "end_turn", parts: [{ type: "text", content: "hi" }] },
+    ]);
+    expect(multiLine.attributes["gen_ai.usage.output_tokens"]).toBe(9);
+
+    exporter.reset();
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      call.feedSse([
+        "event: message_start",
+        "data: {bad",
+        "",
+        "event: message_delta",
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}',
+        "",
+      ]);
+    });
+    expect(only().attributes["gen_ai.usage.output_tokens"]).toBe(7);
+
+    exporter.reset();
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      call.feedSse([
+        "data: {bad",
+        "",
+        "event: message_delta",
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":11}}',
+        "",
+      ]);
+    });
+    expect(only().attributes["gen_ai.usage.output_tokens"]).toBe(11);
+
+    exporter.reset();
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      call.event(EVENTS[0]!);
+      call.feedSse([
+        'data: {"type":"message_delta",',
+        'data: "delta":{"stop_reason":"end_turn"},',
+        'data: "usage":{"output_tokens":13}}',
+        "",
+      ]);
+    });
+    expect(only().attributes["gen_ai.usage.output_tokens"]).toBe(13);
+
+    exporter.reset();
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      call.event(EVENTS[0]!);
+      call.event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+      call.feedSse([
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"',
+        'event: ok"}}',
+      ]);
+    });
+    expect(content(only(), "gen_ai.output.messages")).toEqual([
+      { role: "assistant", parts: [{ type: "text", content: "event: ok" }] },
+    ]);
+  });
+
+  it("parses consecutive malformed SSE data lines in linear time and bounds streaming buffers", async () => {
+    const origParse = JSON.parse;
+    let parsedChars = 0;
+    let maxParsed = 0;
+    vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+      const len = String(text).length;
+      parsedChars += len;
+      if (len > maxParsed) maxParsed = len;
+      return origParse(text, reviver);
+    });
+
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      for (let i = 0; i < 500; i++) call.sseLine("data: {bad json");
+      call.sseLine(`data: ${JSON.stringify(EVENTS[0])}`);
+      call.sseLine('data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},');
+      call.sseLine('data: "usage":{"output_tokens":9}}');
+      call.sseLine("");
+    });
+    expect(parsedChars).toBeLessThan(20_000);
+    expect(only().attributes["gen_ai.response.id"]).toBe("msg_1");
+    expect(only().attributes["gen_ai.usage.output_tokens"]).toBe(9);
+    vi.restoreAllMocks();
+
+    exporter.reset();
+    const big = "x".repeat(200_000);
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      for (let i = 0; i < 6; i++) call.sseLine(`data: {${big}`);
+      const bufferedData = ((call as any).sseDataLines as string[]).reduce((n, s) => n + s.length, 0);
+      expect(bufferedData).toBeLessThanOrEqual(750_000);
+      call.sseLine(`data: ${JSON.stringify(EVENTS[0])}`);
+
+      for (let i = 0; i < 6; i++) call.sseChunk(big);
+      expect(((call as any).sseBuf as string).length).toBeLessThanOrEqual(750_000);
+      call.sseChunk('\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":11}}\n');
+    });
+    expect(only().attributes["gen_ai.response.id"]).toBe("msg_1");
+    expect(only().attributes["gen_ai.usage.output_tokens"]).toBe(11);
+
+    exporter.reset();
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      call.event(EVENTS[0]!);
+      call.event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+      for (let i = 0; i < 6; i++) {
+        call.event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: big } });
+      }
+      expect(((call as any).events.result().content[0].text as string).length).toBeLessThanOrEqual(750_000);
+    });
+    expect(only().attributes["aq.content.truncated"]).toBe(true);
+
+    exporter.reset();
+    maxParsed = 0;
+    vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+      const len = String(text).length;
+      if (len > maxParsed) maxParsed = len;
+      return origParse(text, reviver);
+    });
+    const encoder = new TextEncoder();
+    const wrapped = aq.wrapAnthropic(fakeClient(() => {
+      const p: any = Promise.resolve();
+      p._responseProps = async () => ({
+        response: new Response(new ReadableStream<Uint8Array>({
+          start(ctrl) {
+            ctrl.enqueue(encoder.encode("data: "));
+            for (let i = 0; i < 6; i++) ctrl.enqueue(encoder.encode(big));
+            ctrl.enqueue(encoder.encode(`\ndata: ${JSON.stringify(EVENTS[0])}\n\n`));
+            ctrl.close();
+          },
+        })),
+      });
+      return p;
+    }));
+    const props = await wrapped.messages.create({ ...PARAMS, stream: true })._responseProps();
+    const reader = props.response.body.getReader();
+    let totalBytes = 0;
+    for (;;) {
+      const step = await reader.read();
+      if (step.done) break;
+      totalBytes += step.value.byteLength;
+    }
+    expect(totalBytes).toBeGreaterThan(1_200_000);
+    expect(maxParsed).toBeLessThanOrEqual(750_000);
+    expect(only().attributes["gen_ai.response.id"]).toBe("msg_1");
+  });
+
+  it("routes interleaved content_block_delta events by index and compacts sparse indices", () => {
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      call.event(EVENTS[0]!);
+      call.event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+      call.event({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "t1", name: "fn", input: {} } });
+      call.event({ type: "content_block_start", index: 2, content_block: { type: "text", text: "" } });
+      call.event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello" } });
+      call.event({ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"k":' } });
+      call.event({ type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "World" } });
+      call.event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "!" } });
+      call.event({ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '"v"}' } });
+    });
+    expect(content(only(), "gen_ai.output.messages")).toEqual([{
+      role: "assistant",
+      parts: [
+        { type: "text", content: "Hello!" },
+        { type: "tool_call", id: "t1", name: "fn", arguments: '{"k":"v"}' },
+        { type: "text", content: "World" },
+      ],
+    }]);
+
+    exporter.reset();
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      call.event(EVENTS[0]!);
+      call.event({ type: "content_block_start", index: 5, content_block: { type: "text", text: "five" } });
+      call.event({ type: "content_block_start", index: 2, content_block: { type: "text", text: "two" } });
+      call.event({ type: "content_block_start", index: 1_000_000, content_block: { type: "text", text: "big" } });
+      call.event({ type: "content_block_delta", index: 5, delta: { type: "text_delta", text: "!" } });
+      call.event({ type: "content_block_delta", index: 99, delta: { type: "text_delta", text: "ignored" } });
+    });
+    expect(content(only(), "gen_ai.output.messages")).toEqual([{
+      role: "assistant",
+      parts: [
+        { type: "text", content: "two" },
+        { type: "text", content: "five!" },
+        { type: "text", content: "big" },
+      ],
+    }]);
+
+    exporter.reset();
+    aq.modelCall({ ...PARAMS, stream: true }, (call) => {
+      call.event(EVENTS[0]!);
+      call.event({ type: "content_block_start", content_block: { type: "text", text: "a" } });
+      call.event({ type: "content_block_delta", delta: { type: "text_delta", text: "b" } });
+    });
+    expect(content(only(), "gen_ai.output.messages")).toEqual([{
+      role: "assistant",
+      parts: [{ type: "text", content: "ab" }],
+    }]);
+  });
+
+  it("handles unstringifiable ToolCall.result errors and non-iterable message content without redaction failure", () => {
+    const nullProto = Object.create(null);
+    const throwingToString = { toString() { throw new TypeError("no string"); } };
+    const throwingBoth = {
+      [Symbol.toPrimitive]() { throw new TypeError("no prim"); },
+      get [Symbol.toStringTag]() { throw new TypeError("no tag"); },
+    };
+    const throwingGetter = { get error(): string { throw new TypeError("no getter"); } };
+
+    expect(() => aq.toolCall("t1", {}, (t) => t.result("ok", { error: nullProto }))).not.toThrow();
+    expect(() => aq.toolCall("t2", {}, (t) => t.result("ok", { error: throwingToString as any }))).not.toThrow();
+    expect(() => aq.toolCall("t3", {}, (t) => t.result("ok", { error: throwingBoth as any }))).not.toThrow();
+    expect(() => aq.toolCall("t4", {}, (t) => t.result("ok", throwingGetter))).not.toThrow();
+
+    const toolSpans = ours();
+    expect(toolSpans).toHaveLength(4);
+    expect(toolSpans[0]!.status.code).toBe(SpanStatusCode.ERROR);
+    expect(toolSpans[1]!.status.code).toBe(SpanStatusCode.ERROR);
+    expect(toolSpans[2]!.status.code).toBe(SpanStatusCode.ERROR);
+    expect(toolSpans[3]!.status.code).toBe(SpanStatusCode.UNSET);
+
+    exporter.reset();
+    aq.modelCall({
+      ...PARAMS,
+      messages: [
+        { role: "user", content: 42 },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_1", content: 42 }] },
+        { role: "user", content: "ok" },
+      ],
+    }, (call) => call.response(message()));
+    const span = only();
+    expect(span.attributes).not.toHaveProperty("aq.redaction.failed");
+    expect(content(span, "gen_ai.input.messages")).toEqual([
+      { role: "user", parts: [{ type: "tool_call_response", id: "tu_1", response: "" }] },
+      { role: "user", parts: [{ type: "text", content: "ok" }] },
+    ]);
+    expect(span.attributes["aq.content.not_recorded"]).toBe('{"other":1}');
   });
 });

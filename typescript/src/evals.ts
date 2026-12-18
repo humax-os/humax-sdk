@@ -17,7 +17,7 @@ import { AQError, HumaxError, RegressionError } from "./errors.js";
 import { checkFingerprint, checkPrompt, checkVersion, FINGERPRINT_PARTS, FINGERPRINT_VERSION, SHA256_HEX, sha256Text,
          SPAN_PREFIX, type Fingerprint, type FingerprintPart, type UploadFingerprint } from "./fingerprints.js";
 import * as report from "./report.js";
-import { span } from "./tracing.js";
+import { safeString, span } from "./tracing.js";
 import type { Comparison, ConnectedAgent, Dataset, Experiment, ReportedScore, Row, RowScope,
               UploadResult } from "./types.js";
 import { SDK_VERSION } from "./version.js";
@@ -506,9 +506,58 @@ export function jsonable(value: unknown): unknown {
   }
 }
 
+function cloneValue<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  if (!Array.isArray(value) && !isPlainObject(value)) return value;
+  try {
+    return structuredClone(value);
+  } catch {
+    try {
+      return (Array.isArray(value) ? [...value] : { ...value }) as T;
+    } catch {
+      return value;
+    }
+  }
+}
+
+function assertPositiveInt(name: string, value: unknown, fix: string): void {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw new HumaxError(`${name} must be a whole number of 1 or more.`, fix);
+  }
+}
+
+function recordLeftOut(leftOut: Map<string, number>, what: string): void {
+  leftOut.set(what, (leftOut.get(what) ?? 0) + 1);
+}
+
+function isInstance<T>(value: unknown, ctor: abstract new (...args: any[]) => T): value is T {
+  try { return value instanceof ctor; } catch { return false; }
+}
+
+function readField(
+  getter: () => unknown,
+  leftOut: Map<string, number>,
+  label: string,
+  rethrow = false,
+): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: getter() };
+  } catch (err) {
+    if (rethrow) throw err;
+    recordLeftOut(leftOut, label);
+    return { ok: false };
+  }
+}
+
 function errorText(err: unknown): string {
-  const text = err instanceof Error ? `${err.name}: ${err.message}` : `Error: ${String(err)}`;
-  return text.slice(0, MAX_ERROR_CHARS);
+  if (isInstance(err, Error)) {
+    let name = "Error";
+    let message = "[unstringifiable]";
+    try { name = safeString(err.name); } catch { name = "Error"; }
+    try { message = safeString(err.message); } catch { message = "[unstringifiable]"; }
+    return `${name}: ${message}`.slice(0, MAX_ERROR_CHARS);
+  }
+  return `Error: ${safeString(err)}`.slice(0, MAX_ERROR_CHARS);
 }
 
 function validScore(value: unknown): value is number {
@@ -540,7 +589,7 @@ function reportScore(value: unknown): ReportedScore {
       };
     }
     const out: ReportedScore = { not_applicable: true };
-    if (value.reason != null) out.reason = String(value.reason).slice(0, MAX_REASON_CHARS);
+    if (value.reason != null) out.reason = safeString(value.reason).slice(0, MAX_REASON_CHARS);
     return out;
   }
   const { score, passed } = value;
@@ -551,9 +600,13 @@ function reportScore(value: unknown): ReportedScore {
       : badReturn(value);
   if (out.error !== undefined) return out;
   if (typeof passed === "boolean") out.passed = passed;
-  if (value.reason != null) out.reason = String(value.reason).slice(0, MAX_REASON_CHARS);
+  if (value.reason != null) out.reason = safeString(value.reason).slice(0, MAX_REASON_CHARS);
   return out;
 }
+
+const REGEX_KEYWORDS = new Set([
+  "return", "case", "throw", "in", "of", "instanceof", "typeof", "void", "delete", "new", "else", "do", "yield", "await",
+]);
 
 function skipString(src: string, start: number): number {
   const quote = src[start];
@@ -564,26 +617,114 @@ function skipString(src: string, start: number): number {
   return src.length - 1;
 }
 
-function stripComments(src: string): string {
-  let out = "";
-  for (let i = 0; i < src.length; i += 1) {
+function skipRegex(src: string, start: number): number {
+  let inClass = false;
+  for (let i = start + 1; i < src.length; i += 1) {
     const ch = src[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
+    if (ch === "\n" || ch === "\r") return -1;
+    if (ch === "\\") { i += 1; continue; }
+    if (ch === "[") inClass = true;
+    else if (ch === "]") inClass = false;
+    else if (ch === "/" && !inClass) return i;
+  }
+  return -1;
+}
+
+function scanTemplate(src: string, start: number): { out: string; end: number } {
+  const exprs: string[] = [];
+  let hasExpr = false;
+  let hasEscape = false;
+  for (let i = start + 1; i < src.length; i += 1) {
+    const ch = src[i];
+    if (ch === "\\") { hasEscape = true; i += 1; continue; }
+    if (ch === "$" && src[i + 1] === "{") {
+      hasExpr = true;
+      const sub = sanitizeRange(src, i + 2, true);
+      exprs.push(sub.out);
+      i = sub.next;
+    } else if (ch === "`") {
+      if (!hasExpr) {
+        return { out: !hasEscape && src.slice(start + 1, i) === "expected" ? '"expected"' : '""', end: i };
+      }
+      return { out: exprs.map((e) => `(${e})`).join(" "), end: i };
+    }
+  }
+  return { out: hasExpr ? exprs.map((e) => `(${e})`).join(" ") : '""', end: src.length - 1 };
+}
+
+function sanitizeRange(src: string, start: number, stopOnCloseBrace: boolean): { out: string; next: number } {
+  let out = "";
+  let braceDepth = 0;
+  let allowRegex = true;
+  let afterDot = false;
+  let lastWord = "";
+  const parenAllowsRegex: boolean[] = [];
+  for (let i = start; i < src.length; i += 1) {
+    const ch = src[i];
+    if (ch === "'" || ch === '"') {
       const end = skipString(src, i);
-      out += src.slice(i, end + 1);
-      i = end;
+      out += src.slice(i + 1, end) === "expected" ? '"expected"' : '""';
+      i = end; allowRegex = false; afterDot = false; lastWord = "";
+    } else if (ch === "`") {
+      const tpl = scanTemplate(src, i);
+      out += tpl.out;
+      i = tpl.end; allowRegex = false; afterDot = false; lastWord = "";
     } else if (ch === "/" && src[i + 1] === "/") {
-      while (i < src.length && src[i] !== "\n") i += 1;
+      while (i < src.length && src[i] !== "\n" && src[i] !== "\r") i += 1;
       i -= 1;
     } else if (ch === "/" && src[i + 1] === "*") {
       const end = src.indexOf("*/", i + 2);
       i = end === -1 ? src.length : end + 1;
       out += " ";
-    } else {
+    } else if (ch === "/" && allowRegex) {
+      let end = skipRegex(src, i);
+      if (end !== -1) {
+        while (end + 1 < src.length && /[a-z]/i.test(src[end + 1])) end += 1;
+        out += " /_/ ";
+        i = end; allowRegex = false; afterDot = false; lastWord = "";
+      } else {
+        out += ch; allowRegex = true; afterDot = false; lastWord = "";
+      }
+    } else if (ch === "{") {
+      braceDepth += 1; out += ch; allowRegex = true; afterDot = false; lastWord = "";
+    } else if (ch === "}") {
+      if (stopOnCloseBrace && braceDepth === 0) return { out, next: i };
+      braceDepth = Math.max(0, braceDepth - 1); out += ch; allowRegex = true; afterDot = false; lastWord = "";
+    } else if (ch === "(") {
+      parenAllowsRegex.push(lastWord === "if" || lastWord === "while" || lastWord === "for" || lastWord === "with");
+      out += ch; allowRegex = true; afterDot = false; lastWord = "";
+    } else if (ch === ")") {
+      out += ch; allowRegex = parenAllowsRegex.pop() ?? false; afterDot = false; lastWord = "";
+    } else if (ch === "[") {
+      out += ch; allowRegex = true; afterDot = false; lastWord = "";
+    } else if (ch === "]") {
+      out += ch; allowRegex = false; afterDot = false; lastWord = "";
+    } else if ((ch === "+" || ch === "-") && src[i + 1] === ch) {
+      out += ch + ch; i += 1; allowRegex = false; afterDot = false; lastWord = "";
+    } else if (ch === ".") {
+      out += ch; allowRegex = false; afterDot = true; lastWord = "";
+    } else if (/\s/.test(ch)) {
       out += ch;
+    } else if (/[A-Za-z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < src.length && /[A-Za-z0-9_$]/.test(src[end])) end += 1;
+      const word = src.slice(i, end);
+      out += word;
+      allowRegex = !afterDot && REGEX_KEYWORDS.has(word);
+      lastWord = afterDot ? "" : (word === "await" && lastWord === "for" ? "for" : word);
+      afterDot = false;
+      i = end - 1;
+    } else if (/\d/.test(ch)) {
+      let end = i + 1;
+      while (end < src.length && /[\d\w_]/.test(src[end])) end += 1;
+      out += src.slice(i, end);
+      allowRegex = false; afterDot = false; lastWord = "";
+      i = end - 1;
+    } else {
+      out += ch; allowRegex = true; afterDot = false; lastWord = "";
     }
   }
-  return out;
+  return { out, next: src.length - 1 };
 }
 
 function scanBalanced(src: string, start: number, open: string, close: string): number {
@@ -627,7 +768,8 @@ function destructuringHasExpected(pattern: string, body: string): boolean {
       continue;
     }
     const keyPart = splitTopLevel(splitTopLevel(entry, "=")[0].trim(), ":")[0].trim();
-    if (keyPart === "expected" || keyPart === '"expected"' || keyPart === "'expected'") return true;
+    if (keyPart === "expected" || keyPart === '"expected"') return true;
+    if (keyPart.startsWith("[") && keyPart.endsWith("]") && keyPart.slice(1, -1).trim() === '"expected"') return true;
   }
   return false;
 }
@@ -658,7 +800,7 @@ function scorerTakesExpected(fn: LocalScorerFn): boolean {
   let raw: string;
   try { raw = Function.prototype.toString.call(fn); } catch { return false; }
   if (!raw || /\{\s*\[native code\]\s*\}$/.test(raw)) return false;
-  const header = stripComments(raw).trim().replace(/^async\s+/, "").replace(/^function\s*\*?\s*/, "");
+  const header = sanitizeRange(raw, 0, false).out.trim().replace(/^async\s+/, "").replace(/^function\s*\*?\s*/, "");
   const openIdx = header.indexOf("(");
   const arrowIdx = header.indexOf("=>");
   let firstParam = "";
@@ -701,6 +843,12 @@ export async function resolvePlan(client: Client, dataset: string, options: {
   agent?: string | null; compareTo?: string | null; version?: number | null; repeats?: number | null;
   scorers: readonly string[]; agentHint?: string | null; hasLocalScorers?: boolean;
 }): Promise<Plan> {
+  if (options.version !== undefined && options.version !== null) {
+    assertPositiveInt("datasetVersion", options.version, "Pass a dataset version of 1 or more, or leave it out.");
+  }
+  if (options.repeats !== undefined && options.repeats !== null) {
+    assertPositiveInt("repeats", options.repeats, "Pass a positive whole number such as 1 or 3, or leave it out.");
+  }
   const ds = await client.dataset(dataset);
   let agentRow: ConnectedAgent | null = options.agent ? await client.agent(options.agent) : null;
   if (agentRow === null && options.agentHint) {
@@ -713,7 +861,7 @@ export async function resolvePlan(client: Client, dataset: string, options: {
   if (base !== null && agentRow === null && base.agent_id) {
     agentRow = (await client.agents()).find((a) => a.id === base.agent_id) ?? null;
   }
-  const version = options.version || (base ? base.dataset_version : ds.current_version);
+  const version = options.version ?? (base ? base.dataset_version : ds.current_version);
   let chosen: { id: string; name: string; kind?: string }[];
   if (options.scorers.length) {
     chosen = [];
@@ -730,7 +878,7 @@ export async function resolvePlan(client: Client, dataset: string, options: {
     throw new AQError("No scorer was named.", "Name at least one scorer, or compare to an experiment to reuse its scorers.");
   }
   return { dataset: ds, version, base, agent: agentRow, scorers: chosen,
-           repeats: options.repeats || (base ? base.repeats : 1) };
+           repeats: options.repeats ?? (base ? base.repeats : 1) };
 }
 
 export interface EvalOptions {
@@ -808,20 +956,19 @@ export class Eval {
   readonly #finalCheckGrant: string | null;
   private readonly validatedFingerprint: Fingerprint | null;
   private readonly localScorers: ReadonlyArray<readonly [name: string, fn: LocalScorerFn]>;
-  private readonly leftOut = new Map<string, number>();
 
   constructor(options: EvalOptions) {
     const scope = options.rowScope ?? "all";
     if (!ROW_SCOPES.includes(scope)) {
       throw new HumaxError(
-        `rowScope ${JSON.stringify(String(scope).slice(0, 40))} is not one of ${ROW_SCOPES.join(", ")}.`,
+        `rowScope ${JSON.stringify(safeString(scope).slice(0, 40))} is not one of ${ROW_SCOPES.join(", ")}.`,
         'Use "held_out" for the Final check rows, "development" for the Practice rows, or leave it out.',
       );
     }
     this.#finalCheckGrant = resolveFinalCheckGrant(options.finalCheckGrant, { allowEnv: false });
     if (options.model !== undefined && !validModel(options.model)) {
       throw new HumaxError(
-        `The model ${JSON.stringify(String(options.model).slice(0, 80))} is not a model ID.`,
+        `The model ${JSON.stringify(safeString(options.model).slice(0, 80))} is not a model ID.`,
         "Pass the model ID your task calls, such as vertex_ai/gemini-3.8-flash, or leave it out.",
       );
     }
@@ -866,6 +1013,9 @@ export class Eval {
         localEntries.push([name, fn]);
       }
     }
+    if (options.repeats !== undefined) {
+      assertPositiveInt("repeats", options.repeats, "Pass a positive whole number such as 1 or 3, or leave it out.");
+    }
     const rawConcurrency = options.concurrency === undefined ? 4 : options.concurrency;
     if (typeof rawConcurrency !== "number" || !Number.isFinite(rawConcurrency)) {
       throw new HumaxError(
@@ -883,35 +1033,36 @@ export class Eval {
     };
   }
 
-  private leaveOut(what: string): void {
-    this.leftOut.set(what, (this.leftOut.get(what) ?? 0) + 1);
-  }
-
-  private reportLeftOut(): void {
-    for (const [what, n] of [...this.leftOut.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+  private reportLeftOut(leftOut: Map<string, number>): void {
+    for (const [what, n] of [...leftOut.entries()].sort(([a], [b]) => a.localeCompare(b))) {
       this.say(`Left out ${what} on ${n} row${n !== 1 ? "s" : ""}. Humax OS shows it as unknown.`);
     }
   }
 
-  private extractUsage(out: TaskOutput, judge = false): Partial<UploadResult> {
+  private extractUsage(out: TaskOutput, leftOut: Map<string, number>, judge = false): Partial<UploadResult> {
     const fields: Partial<UploadResult> = {};
-    if (out.model !== undefined && out.model !== null) {
-      if (!validModel(out.model)) {
-        this.leaveOut(`the model ${JSON.stringify(String(out.model).slice(0, 80))}, which is not a model ID`);
-      } else if (!judge && this.options.model !== undefined && out.model !== this.options.model) {
-        this.leaveOut(`the model ${out.model}, which is not the model of this run (${this.options.model})`);
+    const read = (getter: () => unknown, label: string) => readField(getter, leftOut, label, judge);
+    const modelRes = read(() => out.model, "an unreadable model");
+    if (modelRes.ok && modelRes.value !== undefined && modelRes.value !== null) {
+      const model = modelRes.value;
+      if (!validModel(model)) {
+        recordLeftOut(leftOut, `the model ${JSON.stringify(safeString(model).slice(0, 80))}, which is not a model ID`);
+      } else if (!judge && this.options.model !== undefined && model !== this.options.model) {
+        recordLeftOut(leftOut, `the model ${model}, which is not the model of this run (${this.options.model})`);
       } else {
-        fields.model = out.model;
+        fields.model = model;
       }
     }
-    if (out.usage !== undefined && out.usage !== null && typeof out.usage === "object") {
-      const usage = out.usage as Record<string, unknown>;
+    const usageRes = read(() => out.usage, "unreadable token usage");
+    if (usageRes.ok && usageRes.value !== undefined && usageRes.value !== null && typeof usageRes.value === "object") {
+      const usage = usageRes.value as Record<string, unknown>;
       for (const [key, names] of USAGE_KEYS) {
         let raw: unknown = undefined;
         for (const name of names) {
-          const candidate = usage[name];
-          if (candidate !== undefined && candidate !== null) {
-            raw = candidate;
+          const candidateRes = read(() => usage[name], `an unreadable token count (${name})`);
+          if (!candidateRes.ok) continue;
+          if (candidateRes.value !== undefined && candidateRes.value !== null) {
+            raw = candidateRes.value;
             break;
           }
         }
@@ -919,21 +1070,26 @@ export class Eval {
         if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) {
           fields[key] = raw;
         } else {
-          this.leaveOut(`a token count that is not a whole number from 0 up (${String(raw).slice(0, 40)})`);
+          recordLeftOut(leftOut, `a token count that is not a whole number from 0 up (${safeString(raw).slice(0, 40)})`);
         }
       }
     }
-    if (!judge && out.promptSha256 !== undefined && out.promptSha256 !== null) {
-      if (typeof out.promptSha256 === "string" && PROMPT_HASH.test(out.promptSha256.toLowerCase())) {
-        fields.prompt_sha256 = out.promptSha256.toLowerCase();
-      } else {
-        this.leaveOut(`a prompt hash that is not 64 lowercase hex characters (${String(out.promptSha256).slice(0, 20)})`);
+    if (!judge) {
+      const hashRes = read(() => out.promptSha256, "an unreadable prompt hash");
+      if (hashRes.ok && hashRes.value !== undefined && hashRes.value !== null) {
+        const promptSha = hashRes.value;
+        if (typeof promptSha === "string" && PROMPT_HASH.test(promptSha.toLowerCase())) {
+          fields.prompt_sha256 = promptSha.toLowerCase();
+        } else {
+          recordLeftOut(leftOut, `a prompt hash that is not 64 lowercase hex characters (${safeString(promptSha).slice(0, 20)})`);
+        }
       }
     }
-    if (out.costUsd !== undefined && out.costUsd !== null) {
-      const cost = costText(out.costUsd);
+    const costRes = read(() => out.costUsd, "an unreadable cost");
+    if (costRes.ok && costRes.value !== undefined && costRes.value !== null) {
+      const cost = costText(costRes.value);
       if (cost === null) {
-        this.leaveOut(`a cost that is not an amount in US dollars from 0 up (${String(out.costUsd).slice(0, 40)})`);
+        recordLeftOut(leftOut, `a cost that is not an amount in US dollars from 0 up (${safeString(costRes.value).slice(0, 40)})`);
       } else {
         fields.cost_usd = cost;
       }
@@ -980,18 +1136,37 @@ export class Eval {
     return { scorerIds: ids, local };
   }
 
-  private async scoreLocal(fn: LocalScorerFn, ctx: LocalScorerContext): Promise<ReportedScore> {
+  private async scoreLocal(
+    fn: LocalScorerFn,
+    ctx: LocalScorerContext,
+    leftOut: Map<string, number>,
+  ): Promise<ReportedScore> {
     let value: unknown;
     try {
       value = await fn(ctx);
     } catch (err) {
-      if (err instanceof NotApplicable) {
+      if (isInstance(err, NotApplicable)) {
         const out: ReportedScore = { not_applicable: true };
-        if (err.message) out.reason = err.message.slice(0, MAX_REASON_CHARS);
+        let message: unknown;
+        let hasMessage = false;
+        try {
+          message = err.message;
+          hasMessage = Boolean(message);
+        } catch {
+          hasMessage = false;
+        }
+        if (hasMessage) {
+          const text = safeString(message);
+          if (text) out.reason = text.slice(0, MAX_REASON_CHARS);
+        }
         try {
           Object.assign(
             out,
-            this.extractUsage(new TaskOutput(null, { model: err.model, usage: err.usage, costUsd: err.costUsd }), true),
+            this.extractUsage(
+              new TaskOutput(null, { model: err.model, usage: err.usage, costUsd: err.costUsd }),
+              leftOut,
+              true,
+            ),
           );
         } catch (bad) {
           return { error: `Could not read the judge usage of NotApplicable: ${errorText(bad)}`.slice(0, MAX_ERROR_CHARS) };
@@ -1012,6 +1187,7 @@ export class Eval {
               usage: value.usage as TaskUsage | null | undefined,
               costUsd: costUsd as string | number | null | undefined,
             }),
+            leftOut,
             true,
           ),
         );
@@ -1022,38 +1198,41 @@ export class Eval {
     }
   }
 
-  private extractMetadata(value: unknown): Partial<UploadResult> {
+  private extractMetadata(value: unknown, leftOut: Map<string, number>): Partial<UploadResult> {
     if (!isPlainObject(value)) {
-      this.leaveOut(`metadata that is a ${Array.isArray(value) ? "array" : typeof value}, not an object`);
+      recordLeftOut(leftOut, `metadata that is a ${Array.isArray(value) ? "array" : typeof value}, not an object`);
       return {};
     }
     let text: string;
     try {
       text = JSON.stringify(sanitizeMetadataValue(value, new Set()));
     } catch (err) {
-      const kind = err instanceof Error ? err.name : "Error";
-      this.leaveOut(`metadata that is not JSON (${kind})`);
+      let kind = "Error";
+      if (isInstance(err, Error)) {
+        try { kind = safeString(err.name); } catch { kind = "Error"; }
+      }
+      recordLeftOut(leftOut, `metadata that is not JSON (${kind})`);
       return {};
     }
     if (text.length > MAX_METADATA_CHARS) {
-      this.leaveOut(`metadata longer than ${MAX_METADATA_CHARS.toLocaleString("en-US")} characters as JSON`);
+      recordLeftOut(leftOut, `metadata longer than ${MAX_METADATA_CHARS.toLocaleString("en-US")} characters as JSON`);
       return {};
     }
     return { metadata: JSON.parse(text) as Record<string, unknown> };
   }
 
-  private extractStopReason(value: unknown): Partial<UploadResult> {
+  private extractStopReason(value: unknown, leftOut: Map<string, number>): Partial<UploadResult> {
     if (typeof value !== "string") {
-      this.leaveOut(`non-string stop_reason (${typeof value})`);
+      recordLeftOut(leftOut, `non-string stop_reason (${typeof value})`);
       return {};
     }
     const cleaned = value.trim();
     if (!cleaned) {
-      this.leaveOut("blank stop_reason");
+      recordLeftOut(leftOut, "blank stop_reason");
       return {};
     }
     if (cleaned.length > MAX_STOP_REASON_CHARS) {
-      this.leaveOut(`stop_reason longer than ${MAX_STOP_REASON_CHARS} characters`);
+      recordLeftOut(leftOut, `stop_reason longer than ${MAX_STOP_REASON_CHARS} characters`);
       return {};
     }
     return { stop_reason: cleaned };
@@ -1090,6 +1269,7 @@ export class Eval {
     local: readonly ResolvedLocalScorer[],
     observeSpans: boolean,
     observations: RowFingerprintObservation[],
+    leftOut: Map<string, number>,
   ): Promise<UploadResult> {
     const started = performance.now();
     const result: UploadResult = { row_id: row.id, attempt, latency_ms: 0 };
@@ -1100,22 +1280,25 @@ export class Eval {
           const tracking = observeSpans && isSpanContextValid(ctx);
           const obs = tracking ? fpObserver.track(ctx.traceId, ctx.spanId) : null;
           try {
-            const value = await this.options.task(row.input);
+            const value = await this.options.task(cloneValue(row.input));
             if (obs) observations.push(obs);
             return value;
           } finally {
             if (tracking) fpObserver.untrack(ctx.traceId, ctx.spanId);
           }
         });
-      if (output instanceof TaskOutput) {
-        Object.assign(result, this.extractUsage(output));
-        if (output.metadata !== undefined && output.metadata !== null) {
-          Object.assign(result, this.extractMetadata(output.metadata));
+      if (isInstance(output, TaskOutput)) {
+        const taskOut = output;
+        Object.assign(result, this.extractUsage(taskOut, leftOut));
+        const metaRes = readField(() => taskOut.metadata, leftOut, "unreadable metadata");
+        if (metaRes.ok && metaRes.value !== undefined && metaRes.value !== null) {
+          Object.assign(result, this.extractMetadata(metaRes.value, leftOut));
         }
-        if (output.stopReason !== undefined && output.stopReason !== null) {
-          Object.assign(result, this.extractStopReason(output.stopReason));
+        const stopRes = readField(() => taskOut.stopReason, leftOut, "an unreadable stop_reason");
+        if (stopRes.ok && stopRes.value !== undefined && stopRes.value !== null) {
+          Object.assign(result, this.extractStopReason(stopRes.value, leftOut));
         }
-        output = output.output;
+        output = taskOut.output;
       }
       result.output = jsonable(output);
     } catch (err) {
@@ -1124,16 +1307,18 @@ export class Eval {
     }
     result.latency_ms = Math.trunc(performance.now() - started);
     if (local.length && result.status !== "error") {
-      const baseValues = { input: row.input, output: result.output, metadata: row.metadata ?? {} };
+      const rawMetadata = row.metadata ?? {};
       const scores: Record<string, ReportedScore> = {};
       for (const sc of local) {
         // On Final check rows, pass expected only to human-declared rule scorers (D-040).
         const isHeldOut = scope === "held_out" || row.split === "held_out";
         const hideExpected = isHeldOut && sc.decidesBy !== "rule";
         scores[sc.id] = await this.scoreLocal(sc.fn, {
-          ...baseValues,
-          expected: hideExpected ? undefined : row.expected,
-        });
+          input: cloneValue(row.input),
+          output: cloneValue(result.output),
+          metadata: cloneValue(rawMetadata),
+          expected: hideExpected ? undefined : cloneValue(row.expected),
+        }, leftOut);
       }
       result.scores = scores;
     }
@@ -1145,6 +1330,7 @@ export class Eval {
     scope: RowScope,
     local: readonly ResolvedLocalScorer[],
     observeSpans: boolean,
+    leftOut: Map<string, number>,
   ): Promise<{ results: UploadResult[]; observations: RowFingerprintObservation[] }> {
     const results: UploadResult[] = new Array(work.length);
     const observations: RowFingerprintObservation[] = [];
@@ -1153,7 +1339,7 @@ export class Eval {
       while (next < work.length) {
         const index = next++;
         const [row, attempt] = work[index];
-        results[index] = await this.runTask(row, attempt, scope, local, observeSpans, observations);
+        results[index] = await this.runTask(row, attempt, scope, local, observeSpans, observations, leftOut);
       }
     };
     const workers = Math.min(this.options.concurrency ?? 4, work.length);
@@ -1166,7 +1352,7 @@ export class Eval {
     const client = o.client ?? new Client();
     const scope: RowScope = o.rowScope ?? "all";
     const grant = resolveFinalCheckGrant(this.#finalCheckGrant, { allowEnv: scope === "held_out" });
-    this.leftOut.clear();
+    const leftOut = new Map<string, number>();
     const plan = await resolvePlan(client, o.dataset, {
       agent: o.agent, compareTo: o.compareTo, version: o.datasetVersion, repeats: o.repeats,
       scorers: o.scorers ?? [], agentHint: client.config.project, hasLocalScorers: this.localScorers.length > 0,
@@ -1207,13 +1393,13 @@ export class Eval {
     this.say(`Running ${label ?? "the task"} on ${rows.length} rows of ${ds.name} ` +
       `(version ${plan.version}), ${plan.repeats} attempt${plan.repeats !== 1 ? "s" : ""} each.`);
     const observeSpans = fp !== null && FINGERPRINT_PARTS.some((p) => fp[p] !== undefined) && fpObserver.ensureAttached();
-    const { results, observations } = await this.runAll(work, scope, local, observeSpans);
+    const { results, observations } = await this.runAll(work, scope, local, observeSpans, leftOut);
     if (fp !== null && observations.length) {
       const warning = fingerprintSpanWarning(fp, observations);
       if (warning) this.say(warning);
     }
     const failed = results.filter((r) => r.status === "error");
-    this.reportLeftOut();
+    this.reportLeftOut(leftOut);
     const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
     const body: Record<string, unknown> = {
       name: o.name || `SDK run on ${ds.name} ${stamp}`, dataset_id: ds.id, dataset_version: plan.version,

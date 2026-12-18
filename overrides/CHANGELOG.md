@@ -2,6 +2,14 @@
 
 All notable changes to `humax-overrides` are recorded here.
 
+## 0.1.2
+
+- **HTTPX 2 fail-open support:** `wrap_fail_open`, `FailOpenTransport`, and `AsyncFailOpenTransport` now work with `httpx2` alongside `httpx` 0.x (including newer sync and async `anthropic` and `openai` clients), while keeping `humax-overrides` zero-dependency.
+- **Anthropic adapter hardening:** Guarded call completion, stream cleanup, `ToolCall` spans, redaction return types, and batch failure spans so errors never leave spans open or leak raw values. Added `aclose()` on async streams, proxied `batches.with_streaming_response` and read-only `beta` / `with_raw_response` / `with_streaming_response` wrappers, tapped `iter_raw` / `aiter_raw`, cleared `_ChosenIds` on span-start failure, handled empty or non-object `event: error` frames, capped streaming SSE buffers and accumulator memory with separate budgets for recorded and ignored text, removed quadratic SSE re-parsing, preserved SSE line-versus-chunk framing, recorded `Run.last` on batch submission, materialized nested content iterators without mutating caller containers, and captured the starting `Run` before async batch calls.
+- **OpenAI Agents adapter hardening:** Fixed receipt deduplication for empty-output streams (including missing and sentinel IDs, mapping events, atomic marker cleanup, and leak-free pending-call tracking), preserved upstream stream exceptions during close or recording, stopped re-iteration after close or failed start, validated `requests` and mapping usage counts, checked inherited node reasoning effort in `resolve_for_agent`, awaited async accept checks in `cheap_first`, and checked `AQ_NON_PRODUCTION` and stamped `aq.describe` before inspecting agent objects in `describe_agent`.
+- **LangGraph adapter hardening:** Rejected extra keyword arguments that collide with resolved model settings, fixed fallback usage and multi-prompt `LLMResult` token summing, scoped cached-input masking per prompt and to the final retry attempt, prevented later zero-token deltas from overwriting positive counts or aborted streams from recording partial usage, proxied `generate` / `agenerate` and derivation methods, copied `CallbackManager` instances instead of unpacking them, preserved upstream stream errors on close failure, fixed concurrent `StepdownModel` turn monotonicity and in-flight gating, blocked iteration after close, rejected async graph callables in sync routing helpers, and deep-copied `additional_request_fields`.
+- **Deferred receipt draining:** `cheap_first` now drains deferred stream receipts and spans across the OpenAI Agents, LangGraph, and Strands adapters before checking, escalating, or returning.
+
 ## 0.1.1
 
 ### Security and isolation

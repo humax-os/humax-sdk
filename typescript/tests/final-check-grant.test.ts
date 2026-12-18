@@ -447,6 +447,16 @@ describe("D-040 Final check grant expected-answer handling for localScorers", ()
     ["const { expected } = ctx", (ctx: any) => { const { expected } = ctx; return ctx.output === expected; }],
     ["rest destructure reading expected", ({ output, ...rest }: any) => output === rest.expected],
     ["transpiled _a.expected access", function (_a: any) { const e = _a.expected; return _a.output === e; }],
+    ["regex char class with double slash", (ctx: any) => !/[//]/.test(ctx.output) && ctx.output === ctx.expected],
+    ["regex char class with slash star", (ctx: any) => { const r = /[/*]/; return !r.test(ctx.output) && ctx.output === ctx.expected; }],
+    ["regex containing quote before expected", (ctx: any) => !/"/.test(ctx.output) && ctx.output === ctx.expected],
+    ["backtick bracket access", (ctx: any) => ctx.output === ctx[`expected`]],
+    ["computed backtick destructure key", ({ output, [`expected`]: want }: any) => output === want],
+    ["computed quoted destructure key", ({ output, ["expected"]: want }: any) => output === want],
+    ["brace inside default string in body destructure", (ctx: any) => { const { expected = "}" } = ctx; return expected === ctx.output; }],
+    ["brace inside default object and string before expected", (ctx: any) => { const { a = { b: "}" }, expected } = ctx; return Boolean(a) && expected === ctx.output; }],
+    ["template interpolation reading expected", (ctx: any) => `${ctx.expected}` === ctx.output],
+    ["division before expected access", (ctx: any) => ctx.output.length / 2 > 0 && ctx.expected === ctx.output],
   ])("fails fast before running tasks when held_out rows have no expected for a rule scorer (%s)", async (_label, ruleFn) => {
     const ruleId = "5c000000-0000-0000-0000-000000000030";
     const aq = new FakeAQ();
@@ -635,5 +645,33 @@ describe("D-040 Final check grant expected-answer handling for localScorers", ()
     await expect(ev.run()).rejects.toThrow(/Clause rule.*0%/s);
     expect(taskCalls).toEqual([]);
     expect(aq.calls.some(([m, p]) => m === "POST" && p === "/v1/experiments/upload")).toBe(false);
+  });
+
+  it.each([
+    ["double-quoted string containing ctx.expected", (ctx: any) => Boolean(ctx.output) && "ctx.expected".length > 0],
+    ["single-quoted string containing ctx.expected", (ctx: any) => Boolean(ctx.output) && 'ctx.expected'.length > 0],
+    ["template literal text containing ctx.expected", (ctx: any) => Boolean(ctx.output) && `ctx.expected`.length > 0],
+    ["regex literal containing ctx.expected", (ctx: any) => !/ctx.expected/.test(ctx.output)],
+    ["regex after for await header containing ctx.expected", async (ctx: any) => { for await (const x of (ctx.a ?? [])) /ctx.expected/.test(x); return Boolean(ctx.output); }],
+    ["escaped interpolation in template literal", (ctx: any) => Boolean(ctx.output) && `\${ctx.expected}`.length > 0],
+    ["string containing destructuring of ctx", (ctx: any) => Boolean(ctx.output) && "const { expected } = ctx".length > 0],
+  ])("does not false-positive when held_out rule scorer only mentions expected in a literal (%s)", async (_label, ruleFn) => {
+    const ruleId = "5c000000-0000-0000-0000-000000000063";
+    const aq = new FakeAQ();
+    withHeldOutRow(aq, (rows) => {
+      rows[2].expected = null;
+      rows[2].expected_status = "none";
+    });
+    aq.scorers.push({ id: ruleId, name: "Literal rule", kind: "reported", decides_by: "rule" });
+    const { client } = makeRecordingClient(aq);
+    const [ev] = makeEval(client, {
+      task: () => "answer",
+      scorers: [],
+      localScorers: { "Literal rule": ruleFn },
+      rowScope: "held_out",
+      finalCheckGrant: "fcg_literal_only",
+    });
+    const result = await ev.run();
+    expect(result.experiment.id).toBe(aq.result.id);
   });
 });

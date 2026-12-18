@@ -6,7 +6,7 @@ import { z } from "zod";
 
 import * as aq from "../src/index.js";
 import { resetInstrument, AgentsProcessor, makeHandlerClass } from "../src/instrument/index.js";
-import { messages as genaiMessages, sessionAttributes, text as genaiText } from "../src/instrument/genai.js";
+import { llmAttributes, messages as genaiMessages, sessionAttributes, text as genaiText } from "../src/instrument/genai.js";
 import { attributesOf as agentsAttributes } from "../src/instrument/openaiAgents.js";
 import { attributesOf as langgraphAttributes } from "../src/instrument/langgraph.js";
 
@@ -219,6 +219,83 @@ describe("instrument openai-agents", () => {
     }] });
     expect(JSON.parse(String(refused["gen_ai.output.messages"])))
       .toEqual([{ role: "assistant", parts: [{ type: "text", content: "I cannot help with that." }] }]);
+  });
+
+  it("falls back to completion.usage when generation usage has no token counts", () => {
+    const completion = {
+      id: "c1",
+      choices: [{ message: { role: "assistant", content: "hello" } }],
+      usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+    };
+    const empty = agentsAttributes({ type: "generation", model: "gpt-x", output: [completion], usage: {} });
+    expect(empty).toMatchObject({
+      "gen_ai.usage.input_tokens": 10,
+      "gen_ai.usage.output_tokens": 2,
+      "llm.token_count.total": 12,
+    });
+    const nullish = agentsAttributes({
+      type: "generation",
+      model: "gpt-x",
+      output: [completion],
+      usage: { input_tokens: undefined, output_tokens: null },
+    });
+    expect(nullish).toMatchObject({
+      "gen_ai.usage.input_tokens": 10,
+      "gen_ai.usage.output_tokens": 2,
+      "llm.token_count.total": 12,
+    });
+  });
+
+  it("strips reasoning, thinking, and redacted_thinking blocks from output.value without mutating output", async () => {
+    const { AIMessage } = await import("@langchain/core/messages");
+    const responseOutput = [
+      { type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "hidden-reasoning" }] },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "visible-answer" }] },
+    ];
+    const responseAttrs = llmAttributes({ model: "gpt-x", output: responseOutput });
+    expect(String(responseAttrs["output.value"])).toContain("visible-answer");
+    expect(String(responseAttrs["output.value"])).not.toContain("hidden-reasoning");
+    expect(JSON.parse(String(responseAttrs["output.value"]))).toHaveLength(1);
+    expect(responseOutput).toHaveLength(2);
+
+    const anthropicOutput = [{
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "hidden-thought", signature: "sig-1" },
+        { type: "redacted_thinking", data: "hidden-redacted" },
+        { type: "text", text: "public-reply" },
+      ],
+    }];
+    const anthropicAttrs = llmAttributes({ model: "claude-x", output: anthropicOutput });
+    expect(String(anthropicAttrs["output.value"])).toContain("public-reply");
+    expect(String(anthropicAttrs["output.value"])).not.toContain("hidden-thought");
+    expect(String(anthropicAttrs["output.value"])).not.toContain("hidden-redacted");
+    expect(JSON.parse(String(anthropicAttrs["output.value"]))[0].content).toEqual([
+      { type: "text", text: "public-reply" },
+    ]);
+    expect(anthropicOutput[0].content).toHaveLength(3);
+
+    const aiMsg = new AIMessage({
+      content: [
+        { type: "thinking", thinking: "lc-secret" },
+        { type: "text", text: "lc-visible" },
+      ],
+    });
+    const lcAttrs = llmAttributes({ model: "claude-x", output: [aiMsg] });
+    expect(String(lcAttrs["output.value"])).toContain("lc-visible");
+    expect(String(lcAttrs["output.value"])).not.toContain("lc-secret");
+    expect(Array.isArray(aiMsg.content) && aiMsg.content).toHaveLength(2);
+
+    const onlyHidden = llmAttributes({ model: "gpt-x", output: { type: "reasoning", summary: [] } });
+    expect(onlyHidden).not.toHaveProperty("output.value");
+  });
+
+  it("ignores Object.prototype keys when mapping LangChain message roles", () => {
+    expect(genaiMessages({ getType: () => "constructor", content: "hi" })[0].role).toBe("constructor");
+    expect(genaiMessages({ getType: () => "toString", content: "hi" })[0].role).toBe("toString");
+    expect(genaiMessages({ _getType: () => "__proto__", content: "hi" })[0].role).toBe("__proto__");
+    expect(genaiMessages({ getType: () => "human", content: "hi" })[0].role).toBe("user");
+    expect(genaiMessages({ getType: () => Object.create(null), content: "hi" })[0].role).toBe("[unstringifiable]");
   });
 
   it("turns an agent run with a tool call into nested spans", async () => {
@@ -453,6 +530,37 @@ describe("instrument langgraph", () => {
     expect(llmSpan.attributes["graph.node.id"]).toBe("answer");
     // Every span belongs to the one trace of the graph run.
     expect(new Set(spans.map((s) => s.spanContext().traceId)).size).toBe(1);
+  });
+
+  it("preserves tags and metadata when langgraph runs without explicit callbacks", async () => {
+    const handler = await aq.instrument("langgraph");
+    const { CallbackManager } = await import("@langchain/core/callbacks/manager");
+    const configured = CallbackManager._configureSync(
+      undefined,
+      undefined,
+      ["inh-tag"],
+      ["loc-tag"],
+      { session_id: "sess-direct", team: "ops" },
+      { local_key: "local-val" },
+    )!;
+    expect(configured).toBeDefined();
+    expect(configured.handlers.filter((h) => h === handler)).toHaveLength(1);
+    expect(configured.inheritableHandlers).toContain(handler);
+    expect(configured.tags).toEqual(expect.arrayContaining(["inh-tag", "loc-tag"]));
+    expect(configured.inheritableTags).toEqual(["inh-tag"]);
+    expect(configured.metadata).toMatchObject({ session_id: "sess-direct", team: "ops", local_key: "local-val" });
+    expect(configured.inheritableMetadata).toMatchObject({ session_id: "sess-direct", team: "ops" });
+
+    const { FakeListChatModel } = await import("@langchain/core/utils/testing");
+    const { HumanMessage } = await import("@langchain/core/messages");
+    const llm = new FakeListChatModel({ responses: ["ok"] });
+    await llm.invoke([new HumanMessage("hi")], {
+      tags: ["run-tag"],
+      metadata: { session_id: "sess-invoke" },
+    });
+    const llmSpan = exporter.getFinishedSpans().find((s) => s.attributes["openinference.span.kind"] === "LLM")!;
+    expect(llmSpan.attributes["session.id"]).toBe("sess-invoke");
+    expect(JSON.parse(String(llmSpan.attributes["tag.tags"]))).toContain("run-tag");
   });
 
   it("handles cyclic values, unserializable tags, throwing hooks, and late child runs", async () => {

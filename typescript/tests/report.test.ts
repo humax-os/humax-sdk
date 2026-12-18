@@ -571,3 +571,269 @@ describe("report gate correctness and hidden pass-rate guards", () => {
     expect(xml).not.toContain("0.95");
   });
 });
+
+describe("report hardening (malformed inputs, escaping, and URL encoding)", () => {
+  it("encodes agent_id, baseId, and candidate.id in report.link and rejects invalid inputs", () => {
+    const cfg = new Config({ project: null, apiKey: "k", endpoint: "https://api.test", uiUrl: "https://ui.test" });
+    const weirdExp = experiment("cand/1?a=1&b=2#frag", "cand", { agent_id: "ag/ent 1?x=2#top" });
+    expect(report.link(cfg, weirdExp, "base/1&k=v#h")).toBe(
+      "https://ui.test/#/agents/ag%2Fent%201%3Fx%3D2%23top/compare?base=base%2F1%26k%3Dv%23h&candidate=cand%2F1%3Fa%3D1%26b%3D2%23frag",
+    );
+    expect(report.link(cfg, weirdExp, null)).toBe(
+      "https://ui.test/#/agents/ag%2Fent%201%3Fx%3D2%23top/experiments/cand%2F1%3Fa%3D1%26b%3D2%23frag",
+    );
+    expect(report.link(cfg, experiment("", "empty"), null)).toBeNull();
+    expect(report.link(cfg, experiment("cand", "cand", { agent_id: 123 as unknown as string }), null)).toBeNull();
+    expect(report.link(cfg, experiment(123 as unknown as string, "cand"), null)).toBeNull();
+    expect(report.link(cfg, experiment("cand", "cand"), 123 as unknown as string)).toBeNull();
+    expect(report.link(cfg, experiment("cand\uD800", "cand"), null)).toBeNull();
+    expect(report.link(cfg, experiment("cand", "cand"), "base\uD800")).toBeNull();
+    expect(report.link(null as unknown as Config, experiment("cand", "cand"), null)).toBeNull();
+    expect(report.link(cfg, null as unknown as Experiment, null)).toBeNull();
+    expect(report.link({ uiUrl: 42 } as unknown as Config, experiment("cand", "cand"), null)).toBeNull();
+  });
+
+  it("ignores prototype keys in THRESHOLD_METRIC_NAMES", () => {
+    const verdict = {
+      status: "unknown",
+      bar_version: 1,
+      experiment_id: "e",
+      thresholds: [
+        { metric: "toString", status: "meets" },
+        { metric: "constructor", status: "meets" },
+        { metric: "valueOf", status: "meets" },
+      ],
+    };
+    const lines = report.taskLines({ id: "t", name: "Task" }, verdict).join("\n");
+    expect(lines).not.toContain("function");
+    expect(lines).not.toContain("native code");
+    const md = report.prSummary({
+      exit_code: report.UNJUDGED,
+      task: { id: "t", name: "Task" },
+      task_verdict: verdict,
+    });
+    expect(md).not.toContain("function");
+    expect(md).not.toContain("native code");
+  });
+
+  it("strips illegal XML 1.0 characters and lone surrogates while keeping whitespace and astral pairs", () => {
+    const dirty = "ok\x00\x01\x08\t\n\x0B\x0C\r\x0E\x1F\uFFFE\uFFFFa\uD800b\uDC00c\uDC00\uD800\uD83D\uDE00<&>\"']]>end";
+    const xml = report.junitXml({
+      exit_code: report.UNJUDGED,
+      task: { id: "t\x00id", name: dirty },
+      reason: `why\x07${dirty}`,
+      task_verdict: {
+        status: "unknown",
+        bar_version: 1,
+        experiment_id: "e",
+        thresholds: [{ metric: "quality", scorer: dirty, status: "unknown", reason: dirty }],
+      },
+    });
+    expect(xml).not.toMatch(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/);
+    expect(xml).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    expect(xml).toContain("ok\t\n\rabc\uD83D\uDE00&lt;&amp;&gt;&quot;&apos;]]&gt;end");
+  });
+
+  it("strips ANSI escape sequences and escapes CR and tilde in prSummary", () => {
+    const ansi = "\x1b[31mred\x1b[0m \x1b]0;win\x07\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x1bM ~~strike~~ a\r\nb\rc\nd";
+    const md = report.prSummary({
+      exit_code: report.OK,
+      experiment: experiment("e", ansi),
+      reason: "~~~fence~~~",
+    });
+    expect(md).not.toContain("\x1b");
+    expect(md).not.toContain("\r");
+    expect(md).toContain("red link \\~\\~strike\\~\\~ a b c d");
+    expect(md).toContain("\\~\\~\\~fence\\~\\~\\~");
+  });
+
+  it("handles malformed items and non-finite numbers across rendering helpers without throwing", () => {
+    const nullProto = Object.create(null);
+    const badExp = {
+      id: "e",
+      name: nullProto,
+      status: "completed",
+      summary: {
+        rows: Number.NaN,
+        attempts: Number.POSITIVE_INFINITY,
+        scorers: [
+          null,
+          42,
+          { scorer_id: "s1", name: "S1", mean: "0.5", pass_rate: 1e308, errors: Number.NaN },
+          { scorer_id: "s2", name: "S2", mean: Number.NaN, pass_rate: Number.POSITIVE_INFINITY },
+          { scorer_id: "s3", name: "S3", mean: Number.NEGATIVE_INFINITY, pass_rate: Number.NEGATIVE_INFINITY },
+        ],
+      },
+      target: { commit_sha: 999 },
+      progress: "bad",
+    } as unknown as Experiment;
+    const sum = report.summaryLines(badExp).join("\n");
+    expect(sum).not.toMatch(/NaN|Infinity/);
+    expect(sum).toContain("mean unknown");
+    expect(sum).toContain("? rows, ? attempts");
+    expect(() => report.summaryLines({ ...badExp, summary: { scorers: "bad" } } as unknown as Experiment)).not.toThrow();
+    expect(() => report.summaryLines(null as unknown as Experiment)).not.toThrow();
+
+    const sanitized = report.sanitizeHiddenExperiment({
+      id: "e",
+      summary: { scorers: [null, { scorer_id: "s1", name: "S1", mean: 0.9, pass_rate: 0.8 }] },
+    } as unknown as Experiment);
+    expect(sanitized.summary?.scorers?.[1]).toMatchObject({ mean: null, pass_rate: null });
+
+    const badCmp = {
+      base: null,
+      candidate: null,
+      matched_rows: Number.NaN,
+      verdict: nullProto,
+      decision: 123,
+      note: { nested: true },
+      scorers: [
+        null,
+        {
+          scorer_id: "s1",
+          name: "S1",
+          status: "compared",
+          base_mean: "0.5",
+          candidate_mean: Number.NaN,
+          difference: Number.POSITIVE_INFINITY,
+          improved: Number.NaN,
+          regressed: Number.POSITIVE_INFINITY,
+          unchanged: Number.NaN,
+          excluded: Number.NEGATIVE_INFINITY,
+          verdict: "no_clear_difference",
+        },
+      ],
+    } as unknown as Comparison;
+    const cmpText = report.compareLines(badCmp).join("\n");
+    expect(cmpText).not.toMatch(/NaN|Infinity/);
+    expect(cmpText).toContain("unknown to unknown (unknown)");
+    expect(() => report.compareLines({ base: null, candidate: null, scorers: "bad" } as unknown as Comparison)).not.toThrow();
+    expect(() => report.compareLines(null as unknown as Comparison)).not.toThrow();
+
+    const badVerdict = {
+      status: "unknown",
+      bar_version: Number.NaN,
+      experiment_id: "e",
+      thresholds: [
+        null,
+        { metric: "quality", status: "unknown", observed: 1e308, bound: Number.NaN, value: Number.POSITIVE_INFINITY, cases: Number.NaN },
+      ],
+      requirements: [null, { code: "r1", status: "unknown" }],
+      adopt_waits_for: [null, { name: "j1", stage: "triage" }],
+      slices: [null, { dimension: "d", value: nullProto, status: "unknown", cases: Number.NaN }],
+    };
+    const taskText = report.taskLines({ id: "t", name: 123 as unknown as string }, badVerdict as never).join("\n");
+    expect(taskText).not.toMatch(/NaN|Infinity/);
+    expect(() => report.taskLines(null as never, { thresholds: "bad", requirements: "bad", slices: "bad" } as never)).not.toThrow();
+
+    const badSliceCmp = {
+      scorers: "bad",
+      slice_compare: {
+        dimensions: ["language"],
+        missing_dimensions: "bad",
+        discordance: 1e308,
+        tested: Number.NaN,
+        comparisons: Number.POSITIVE_INFINITY,
+        slices: [null, { dimension: "language", value: "en", rows: Number.NaN, result: "improvement", scorers: "bad" }],
+      },
+    } as unknown as Comparison;
+    const sliceText = report.sliceLines(badSliceCmp, ["language"]).join("\n");
+    expect(sliceText).not.toMatch(/NaN|Infinity/);
+    expect(sliceText).toContain("an unknown share");
+
+    const md = report.prSummary({
+      exit_code: report.OK,
+      experiment: badExp,
+      compare: badCmp,
+      task: { id: "t", name: 123 as unknown as string },
+      task_verdict: badVerdict as never,
+      slice_rule: "bad" as never,
+      reason: { not: "string" } as never,
+    });
+    expect(md).not.toMatch(/NaN|Infinity/);
+    expect(md).not.toContain("Caller-declared commit:");
+
+    const xml = report.junitXml({
+      exit_code: report.UNJUDGED,
+      task: { id: null as unknown as string, name: 123 as unknown as string },
+      experiment: { id: "exp-id", name: "exp-name" } as Experiment,
+      task_verdict: badVerdict as never,
+      reason: { not: "string" } as never,
+    });
+    expect(xml).not.toMatch(/NaN|Infinity/);
+    expect(xml).toContain('name="exp-name"');
+  });
+
+  it("fails closed in outcome helpers on malformed experiment or comparison entries", () => {
+    const baseExp = () => experiment(RESULT, "cand");
+    const baseCmp = () => comparison("no_clear_difference");
+    const opts = { compareWanted: true, failOn: "regression" as const };
+
+    expect(report.outcome(null as unknown as Experiment, null, null, { compareWanted: false, failOn: null }).code).toBe(report.UNJUDGED);
+    expect(report.outcome({ ...baseExp(), scorers: null } as unknown as Experiment, baseCmp(), null, opts).code).toBe(report.UNJUDGED);
+    expect(report.outcome({ ...baseExp(), scorers: [null] } as unknown as Experiment, baseCmp(), null, opts).code).toBe(report.UNJUDGED);
+    expect(report.outcome({ ...baseExp(), summary: { ...baseExp().summary, scorers: "bad" } } as unknown as Experiment, baseCmp(), null, opts).code).toBe(report.UNJUDGED);
+    expect(report.outcome({ ...baseExp(), summary: { ...baseExp().summary, scorers: [null] } } as unknown as Experiment, baseCmp(), null, opts).code).toBe(report.UNJUDGED);
+    expect(report.outcome(baseExp(), "bad" as unknown as Comparison, null, opts).code).toBe(report.UNJUDGED);
+    expect(report.outcome(baseExp(), { ...baseCmp(), scorers: null } as unknown as Comparison, null, opts).code).toBe(report.UNJUDGED);
+    expect(report.outcome(baseExp(), { ...baseCmp(), scorers: [null] } as unknown as Comparison, null, opts).code).toBe(report.UNJUDGED);
+    expect(report.outcome(baseExp(), { ...baseCmp(), base: null } as unknown as Comparison, null, opts).code).toBe(report.UNJUDGED);
+    expect(report.outcome(baseExp(), { ...baseCmp(), base: { ...baseCmp().base, summary: { ...baseCmp().base.summary, scorers: [null] } } } as unknown as Comparison, null, opts).code).toBe(report.UNJUDGED);
+    for (const badMean of ["0.5", Number.NaN, Number.POSITIVE_INFINITY]) {
+      const cmp = baseCmp();
+      (cmp.scorers[0] as Record<string, unknown>).base_mean = badMean;
+      expect(report.outcome(baseExp(), cmp, null, opts).code).toBe(report.UNJUDGED);
+    }
+
+    const regCmp = comparison("regression");
+    (regCmp as Record<string, unknown>).driven_by = "not-an-array";
+    expect(report.outcome(baseExp(), regCmp, null, opts)).toEqual({
+      code: report.REGRESSION,
+      reason: "Regression on a scorer.",
+    });
+
+    const sliceCmp: Comparison = { ...comparison("improvement"), slice_compare: sliced("regression") };
+    (sliceCmp as Record<string, unknown>).scorers = "bad";
+    expect(report.sliceOutcome(sliceCmp, ["language"]).code).toBe(report.REGRESSION);
+    expect(report.taskOutcome(null as unknown as Experiment, null).code).toBe(report.UNJUDGED);
+    expect(report.developmentOutcome(null as unknown as Experiment, null).code).toBe(report.UNJUDGED);
+
+    // Non-finite must_pass counters and non-stringifiable fields in taskLines, sliceLines, and outcome.
+    const np = Object.create(null);
+    const rendered = report.taskLines({ id: "t1", name: "Task" }, {
+      status: np,
+      bar_version: 1,
+      slice_metadata_status: np,
+      worst_slice: { dimension: np, value: np, status: np },
+      adopt_waits_for: [{ name: np, reason: np }],
+      thresholds: [{
+        metric: "must_pass",
+        category: np,
+        scorer: np,
+        failures: 0,
+        cases: 5,
+        bound: 0.1,
+        unresolved: Number.POSITIVE_INFINITY,
+        uncategorized_cases: "NaN",
+        undeclared_category_cases: np,
+        must_pass_status: np,
+        paired_quality_status: np,
+        status: np,
+      }],
+    } as any).join("\n");
+    expect(rendered).not.toMatch(/NaN|Infinity/);
+    expect(report.sliceLines(null, [np] as any)[0]).toContain("Slice rule:");
+
+    for (const hidden of [false, true]) {
+      const badExp = {
+        ...baseExp(),
+        status: np,
+        stop_reason: np,
+        ...(hidden ? { pass_rate_hidden: true } : {}),
+      } as unknown as Experiment;
+      const res = report.outcome(badExp, null, null, { compareWanted: false, failOn: null });
+      expect(res.code).toBe(report.UNJUDGED);
+      expect(res.reason).toContain("The experiment ended as");
+    }
+  });
+});

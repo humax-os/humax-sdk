@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import { jsonable } from "../src/evals.js";
-import { AQError, Eval, getDataset, getScorer, listDatasets, listScorers, RegressionError, setConfig,
+import { jsonable, resolvePlan } from "../src/evals.js";
+import { AQError, Client, Eval, getDataset, getScorer, listDatasets, listScorers, RegressionError, setConfig,
          type EvalOptions } from "../src/index.js";
 import { AGENT, BASE, comparison, DS, experiment, FakeAQ, fakeClient, RESULT, ROWS, SC1, SCORING_PROBLEMS, Sink,
-         withScoringProblem } from "./fake.js";
+         testConfig, withScoringProblem } from "./fake.js";
 
 afterEach(() => setConfig(null));
 
@@ -139,6 +139,111 @@ describe("Eval", () => {
       expect(() => new Eval({ dataset: "weather", task: (x) => x, concurrency })).toThrow(AQError);
     },
   );
+
+  it.each([
+    0,
+    -1,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+    "2" as unknown as number,
+    null as unknown as number,
+  ])("rejects invalid repeats in constructor and resolvePlan: %s", async (repeats) => {
+    expect(() => new Eval({ dataset: "weather", task: (x) => x, repeats })).toThrow(AQError);
+    if (repeats !== null) {
+      await expect(resolvePlan(fakeClient(new FakeAQ()), "weather", { scorers: ["Short"], repeats })).rejects.toThrow(AQError);
+    }
+  });
+
+  it("rejects zero or negative datasetVersion in resolvePlan instead of falling back to latest", async () => {
+    const client = fakeClient(new FakeAQ());
+    for (const version of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(resolvePlan(client, "weather", { scorers: ["Short"], version })).rejects.toThrow(AQError);
+    }
+  });
+
+  it("records unstringifiable and throwing-getter task errors without crashing the run", async () => {
+    const aq = new FakeAQ();
+    const throwingToString = {
+      toString() {
+        throw new Error("toString boom");
+      },
+    };
+    const throwingGetter = new Error("hidden");
+    Object.defineProperty(throwingGetter, "message", {
+      get() {
+        throw new Error("message boom");
+      },
+    });
+    const [ev] = make(aq, {
+      task: (value: any) => {
+        if (value.prompt === "question 1") throw Object.create(null);
+        if (value.prompt === "question 2") throw throwingToString;
+        throw throwingGetter;
+      },
+    });
+    const result = await ev.run();
+    const uploaded = aq.sent("POST", "/v1/experiments/upload").results;
+    expect(uploaded).toHaveLength(3);
+    expect(uploaded.every((r: any) => r.status === "error" && typeof r.error === "string" && r.error.length > 0)).toBe(true);
+    expect(result.errors).toHaveLength(3);
+  });
+
+  it("isolates mutable row inputs across repeats while preserving class instances and non-cloneable fields", async () => {
+    const aq = new FakeAQ();
+    const client = fakeClient(aq);
+    const sourceRows = [
+      { id: ROWS[0].id, input: { prompt: "q1", tags: ["a"], nested: { count: 0 } } },
+    ];
+    client.rows = async () => sourceRows;
+    const observed: Array<{ tags: string[]; count: number }> = [];
+    const [ev] = make(aq, {
+      client,
+      repeats: 2,
+      concurrency: 1,
+      task: (input: any) => {
+        observed.push({ tags: [...input.tags], count: input.nested.count });
+        input.tags.push("mutated");
+        input.nested.count += 1;
+        return "ok";
+      },
+    });
+    await ev.run();
+    expect(observed).toEqual([
+      { tags: ["a"], count: 0 },
+      { tags: ["a"], count: 0 },
+    ]);
+    expect(sourceRows[0].input).toEqual({ prompt: "q1", tags: ["a"], nested: { count: 0 } });
+
+    class Box {
+      constructor(readonly label: string) {}
+    }
+    const aq2 = new FakeAQ();
+    const client2 = fakeClient(aq2);
+    const helper = () => "hi";
+    client2.rows = async () => [
+      { id: ROWS[0].id, input: new Box("kept") },
+      { id: ROWS[1].id, input: { label: "fn", fn: helper } },
+    ];
+    const seenKinds: string[] = [];
+    const [ev2] = make(aq2, {
+      client: client2,
+      concurrency: 1,
+      task: (input: any) => {
+        if (input instanceof Box) {
+          seenKinds.push(`box:${input.label}`);
+        } else {
+          input.extra = true;
+          seenKinds.push(`fn:${input.fn()}`);
+        }
+        return "ok";
+      },
+    });
+    await ev2.run();
+    expect(seenKinds).toEqual(["box:kept", "fn:hi"]);
+  });
 
   it("takes the version, repeats and scorers from the compare_to experiment", async () => {
     const aq = new FakeAQ();
@@ -276,5 +381,46 @@ describe("datasets and scorers", () => {
     expect((await getDataset("weather", 1, client)).version).toBe(1);
     expect(new Set((await listScorers(client)).map((s) => s.name))).toEqual(new Set(["States the value", "Short"]));
     expect((await getScorer("Short", client)).kind).toBe("length");
+  });
+
+  it("passes explicit version 0 in getDataset instead of substituting current_version", async () => {
+    const fake = new FakeAQ();
+    const urls: string[] = [];
+    const client = new Client({
+      config: testConfig(),
+      fetch: async (input: string, init: RequestInit) => {
+        urls.push(input);
+        return fake.fetch(input, init);
+      },
+      sleep: async () => {},
+    });
+    const v0 = await getDataset("weather", 0, client);
+    expect(v0.version).toBe(0);
+    expect(urls.find((u) => u.includes("/rows"))).toContain("version=0");
+    expect((await getDataset("weather", null, client)).version).toBe(3);
+  });
+
+  it("rejects dataset and scorer helpers when unconfigured instead of throwing synchronously", async () => {
+    const keys = ["HUMAX_API_KEY", "HUMAX_ENDPOINT", "AQ_API_KEY", "AQ_ENDPOINT"];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    for (const k of keys) delete process.env[k];
+    setConfig(null);
+    try {
+      for (const invoke of [
+        () => listDatasets(),
+        () => listScorers(),
+        () => getScorer("Short"),
+        () => getDataset("weather"),
+      ]) {
+        let pending: Promise<unknown> | undefined;
+        expect(() => { pending = invoke(); }).not.toThrow();
+        await expect(pending).rejects.toBeInstanceOf(AQError);
+      }
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 });

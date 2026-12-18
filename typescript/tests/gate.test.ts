@@ -266,4 +266,68 @@ describe("multi-cloud CLI parity & gate command", () => {
     const parsed = parseGateArgs(["--experiment", "exp-1"]);
     expect(parsed !== "help" && parsed.experiment).toBe("exp-1");
   });
+
+  it.each(["agentcore_runtime", "bedrock_agent", "azure_foundry_agent", "gcp_agent_engine"])(
+    "rejects --http-pr-check on non-HTTP agent kind %s with exit 2 before starting a run",
+    async (kind) => {
+      const aq = setupGated(kind);
+      const [code, , err] = await runCli(aq, [
+        "gate", "--agent", "my-agent", "--budget", "1.00", "--http-pr-check", "--poll", "0",
+      ]);
+      expect(code).toBe(2);
+      expect(err).toContain("HTTP PR checks are off for this connected agent");
+      expect(aq.calls.some(([m]) => m === "POST")).toBe(false);
+    },
+  );
+
+  it.each(["--repeats=0", "--repeats=-1", "--dataset-version=0", "--dataset-version=-1"])(
+    "rejects invalid gate integer flag %s with exit 2 before calling API",
+    async (flag) => {
+      const aq = setupGated("agentcore_runtime");
+      const [code, , err] = await runCli(aq, [
+        "gate", "--agent", "my-agent", "--budget", "1.00", flag, "--poll", "0",
+      ]);
+      expect(code).toBe(2);
+      expect(err).toContain(flag.split("=")[0]);
+      expect(aq.calls).toHaveLength(0);
+    },
+  );
+
+  it("handles malformed gate verdict entries and isolates report-file write failures", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "aq-gate-mal-"));
+    const reportPath = join(dir, "report.md");
+    const junitPath = join(dir, "gate.xml");
+    const aq = setupGated("agentcore_runtime");
+    aq.tasks[0].name = 123;
+    aq.taskVerdict = {
+      status: "meets",
+      bar_version: 3,
+      experiment_id: RESULT,
+      thresholds: [null, { metric: "toString", status: "meets" }],
+      requirements: [null],
+      adopt_waits_for: [null],
+      slices: [null],
+    };
+    const [code, out, err] = await runCli(aq, [
+      "gate", "--experiment", RESULT, "--poll", "0", "--report-file", reportPath, "--junit", junitPath, "--json",
+    ]);
+    expect(code).toBe(3);
+    expect(err).not.toContain("TypeError");
+    expect(readFileSync(reportPath, "utf8")).not.toContain("native code");
+    expect(readFileSync(junitPath, "utf8")).toContain("<testsuites");
+    expect(JSON.parse(out).exit_code).toBe(3);
+
+    const badReport = join(tmpdir(), "no-such-dir-aq-sdk-ts-gate-iso", "report.md");
+    const junitIso = join(dir, "gate-iso.xml");
+    const aqIso = setupGated("agentcore_runtime");
+    const [isoCode, isoOut, isoErr] = await runCli(aqIso, [
+      "gate", "--experiment", RESULT, "--poll", "0", "--report-file", badReport, "--junit", junitIso, "--json",
+    ]);
+    expect(isoCode).toBe(3);
+    expect(isoErr).toContain("The report could not be written:");
+    expect(readFileSync(junitIso, "utf8")).toContain("<testsuites");
+    const isoPayload = JSON.parse(isoOut);
+    expect(isoPayload.exit_code).toBe(3);
+    expect(isoPayload.reason).toContain("could not be written");
+  });
 });

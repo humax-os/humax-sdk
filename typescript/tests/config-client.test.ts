@@ -594,4 +594,434 @@ describe("client", () => {
     expect(Object.keys(seen).filter((k) => k.toLowerCase() === "x-custom")).toEqual(["x-custom"]);
     expect(seen["x-custom"]).toBe("2");
   });
+
+  it("scrubs tokens, caps detail lengths, and handles non-stringifiable error fields and non-array loc", async () => {
+    const tokens = [
+      "humax_live_secret_token_val",
+      "aq_live_secret_token_val",
+      "Bearer synthetic_bearer_tok",
+      "fcg_synthetic_grant_tok",
+      ["sk", "synthetic1234567890abcdef"].join("-"),
+    ];
+    const aq = new FakeAQ();
+    aq.errors.set("GET /v1/datasets", [400, {
+      code: "bad_request",
+      message: `Rejected ${tokens.join(" ")}`,
+      fix: "Retry without humax_live_fix_secret or fcg_fix_secret",
+    }]);
+    const scrubbed = await rejected(fakeClient(aq).datasets());
+    for (const tok of tokens) {
+      expect(scrubbed.detail).not.toContain(tok);
+      expect(scrubbed.message).not.toContain(tok);
+    }
+    expect(scrubbed.fix).not.toContain("humax_live_fix_secret");
+    expect(scrubbed.fix).not.toContain("fcg_fix_secret");
+    expect(scrubbed.detail).toContain("[REDACTED]");
+
+    aq.errors.set("GET /v1/datasets", [400, "Leak aq_live_plain_secret"]);
+    const plain = await rejected(fakeClient(aq).datasets());
+    expect(plain.detail).not.toContain("aq_live_plain_secret");
+    expect(plain.detail).toContain("[REDACTED]");
+
+    aq.errors.set("GET /v1/datasets", [500, {
+      message: "m".repeat(5000),
+      fix: "f".repeat(5000),
+      code: "c".repeat(500),
+    }]);
+    const capped = await rejected(fakeClient(aq).datasets());
+    expect(capped.detail.length).toBeLessThanOrEqual(1000);
+    expect((capped.fix ?? "").length).toBeLessThanOrEqual(1000);
+
+    const boundaryToken = ["sk", "boundary1234567890abcdef"].join("-");
+    aq.errors.set("GET /v1/datasets", [400, { message: "a".repeat(995) + boundaryToken }]);
+    const boundary = await rejected(fakeClient(aq).datasets());
+    expect(boundary.detail.length).toBeLessThanOrEqual(1000);
+    expect(boundary.detail).not.toContain("sk-boundary");
+
+    aq.errors.set("GET /v1/datasets", [400, {
+      message: { toString: null },
+      fix: { toString: null },
+      code: { toString: null },
+    }]);
+    const badObj = await rejected(fakeClient(aq).datasets());
+    expect(badObj.status).toBe(400);
+    expect(typeof badObj.detail).toBe("string");
+    expect(badObj.fix).toBeNull();
+    expect(badObj.code).toBeNull();
+
+    aq.errors.set("GET /v1/datasets", [422, [{ loc: "body.field", msg: { toString: null } }]]);
+    const badLoc = await rejected(fakeClient(aq).datasets());
+    expect(badLoc.status).toBe(422);
+    expect(badLoc.detail).toContain("AQ did not accept the request.");
+
+    aq.errors.set("GET /v1/datasets", [422, [{ loc: ["body", { toString: null }], msg: "bad Bearer tok_secret" }]]);
+    const badLocItem = await rejected(fakeClient(aq).datasets());
+    expect(badLocItem.status).toBe(422);
+    expect(badLocItem.detail).not.toContain("tok_secret");
+
+    const direct = new AQError({ toString: null } as unknown as string, { toString: null } as unknown as string);
+    expect(typeof direct.message).toBe("string");
+    expect(typeof direct.detail).toBe("string");
+    expect(typeof direct.fix).toBe("string");
+  });
+
+  it("validates Client timeoutMs and clamps oversized timeouts to 32-bit timer max", async () => {
+    const config = new Config({ apiKey: "k", endpoint: "https://aq.test" });
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "5" as unknown as number]) {
+      expect(thrown(() => new Client({ config, timeoutMs: bad })).message).toContain("timeoutMs");
+    }
+
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const c = new Client({
+        config,
+        timeoutMs: 1e15,
+        fetch: async () => new Response("[]", { status: 200 }),
+      });
+      await c.datasets();
+      expect(timeoutSpy).toHaveBeenCalledWith(0x7fff_ffff);
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
+  it("fails immediately without retries on unserializable bodies, unstringifiable params, and invalid headers or apiKey", async () => {
+    let calls = 0;
+    const sleeps: number[] = [];
+    const fetch = async (): Promise<Response> => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    };
+    const sleep = async (ms: number): Promise<void> => { sleeps.push(ms); };
+    const c = new Client({ config: new Config({ apiKey: "k", endpoint: "https://aq.test" }), fetch, sleep });
+
+    const bigIntErr = await rejected(c.request("POST", "/v1/items", { body: { n: 1n }, retryServerErrors: true }));
+    expect(bigIntErr.message).not.toContain("ConnectError");
+    expect(bigIntErr.message).not.toContain("could not be reached");
+
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    const circErr = await rejected(c.post("/v1/items", circular));
+    expect(circErr.message).not.toContain("ConnectError");
+
+    await expect(c.get("/v1/items", { bad: { toString: null } as unknown as string })).rejects.toThrow();
+
+    const badKey = "k_secret\nX-Extra: 1";
+    const badKeyClient = new Client({ config: new Config({ apiKey: badKey, endpoint: "https://aq.test" }), fetch, sleep });
+    const keyErr = await rejected(badKeyClient.datasets());
+    expect(keyErr.message).not.toContain("k_secret");
+    expect(keyErr.message).not.toContain("ConnectError");
+
+    const hdrValErr = await rejected(c.get("/v1/items", {}, { headers: { "X-Custom": "val_secret\r\n" } }));
+    expect(hdrValErr.message).not.toContain("val_secret");
+
+    await rejected(c.get("/v1/items", {}, { headers: { "Bad Header": "ok" } }));
+    await rejected(c.get("/v1/items", {}, { headers: { "X-Null": "a\x00b" } }));
+
+    expect(calls).toBe(0);
+    expect(sleeps).toEqual([]);
+  });
+
+  it("cancels unconsumed response bodies before retrying 429 and 502/503/504 responses", async () => {
+    const events: string[] = [];
+    const makeStreamResp = (label: string, status: number, headers?: Record<string, string>): Response => {
+      const stream = new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode("retry")); },
+        cancel() { events.push(`cancel:${label}`); },
+      });
+      return new Response(stream, { status, headers });
+    };
+    const rejectingCancelResp = {
+      status: 503,
+      headers: new Headers(),
+      bodyUsed: false,
+      body: {
+        locked: false,
+        cancel: async () => {
+          events.push("cancel:503-reject");
+          throw new Error("cancel failed");
+        },
+      },
+    } as unknown as Response;
+
+    const queue = [
+      makeStreamResp("429", 429, { "Retry-After": "1" }),
+      makeStreamResp("502", 502),
+      new Response("[]", { status: 200 }),
+    ];
+    let idx = 0;
+    const c = new Client({
+      config: new Config({ apiKey: "k", endpoint: "https://aq.test" }),
+      fetch: async () => queue[idx++] ?? new Response("[]", { status: 200 }),
+      sleep: async () => { events.push("sleep"); },
+    });
+    expect(await c.datasets()).toEqual([]);
+    expect(events).toEqual(["cancel:429", "sleep", "cancel:502", "sleep"]);
+
+    events.length = 0;
+    const queue2 = [rejectingCancelResp, makeStreamResp("504", 504), new Response("[]", { status: 200 })];
+    idx = 0;
+    const c2 = new Client({
+      config: new Config({ apiKey: "k", endpoint: "https://aq.test" }),
+      fetch: async () => queue2[idx++]!,
+      sleep: async () => {},
+    });
+    expect(await c2.datasets()).toEqual([]);
+    expect(events).toEqual(["cancel:503-reject", "cancel:504"]);
+
+    events.length = 0;
+    const lockedResp = makeStreamResp("locked", 429, { "Retry-After": "1" });
+    lockedResp.body!.getReader();
+    const usedResp = new Response("used", { status: 429, headers: { "Retry-After": "1" } });
+    await usedResp.text();
+    const usedCancelSpy = usedResp.body ? vi.spyOn(usedResp.body, "cancel") : null;
+    const queue3 = [lockedResp, usedResp, new Response("[]", { status: 200 })];
+    idx = 0;
+    const c3 = new Client({
+      config: new Config({ apiKey: "k", endpoint: "https://aq.test" }),
+      fetch: async () => queue3[idx++]!,
+      sleep: async () => {},
+    });
+    expect(await c3.datasets()).toEqual([]);
+    expect(events).toEqual([]);
+    if (usedCancelSpy) expect(usedCancelSpy).not.toHaveBeenCalled();
+  });
+
+  it("guards rows() against invalid page sizes, repeated full pages, non-array JSON, and huge pages", async () => {
+    const old = paging.size;
+    try {
+      let calls = 0;
+      const config = new Config({ apiKey: "k", endpoint: "https://aq.test" });
+      const guarded = new Client({
+        config,
+        fetch: async () => {
+          calls += 1;
+          if (calls > 5) throw new Error("infinite loop detected");
+          return new Response("[]", { status: 200 });
+        },
+        sleep: async () => {},
+      });
+      for (const badSize of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        paging.size = badSize;
+        await rejected(guarded.rows(DS));
+      }
+      expect(calls).toBe(0);
+
+      paging.size = 2;
+      calls = 0;
+      const repeating = new Client({
+        config,
+        fetch: async () => {
+          calls += 1;
+          if (calls > 5) throw new Error("infinite loop detected");
+          return new Response(JSON.stringify([{ id: "r1", input: 1 }, { id: "r2", input: 2 }]), { status: 200 });
+        },
+        sleep: async () => {},
+      });
+      const repErr = await rejected(repeating.rows(DS));
+      expect(repErr.code).toBe("invalid_response");
+      expect(calls).toBe(2);
+
+      const nonArray = new Client({
+        config,
+        fetch: async () => new Response(JSON.stringify({ rows: [] }), { status: 200 }),
+      });
+      const arrErr = await rejected(nonArray.rows(DS));
+      expect(arrErr.code).toBe("invalid_response");
+
+      paging.size = 2;
+      const noIdPages = [[{ input: 1 }, { input: 2 }], [{ input: 3 }]];
+      let noIdIdx = 0;
+      const noIdClient = new Client({
+        config,
+        fetch: async () => new Response(JSON.stringify(noIdPages[noIdIdx++] ?? []), { status: 200 }),
+      });
+      expect(await noIdClient.rows(DS)).toHaveLength(3);
+
+      const bigCount = 200_000;
+      const bigPage = Array.from({ length: bigCount }, (_, i) => ({ id: `r${i}`, input: i }));
+      paging.size = bigCount + 1;
+      const huge = new Client({
+        config,
+        fetch: async () => ({ status: 200, headers: new Headers(), json: async () => bigPage }) as unknown as Response,
+      });
+      const got = await huge.rows(DS);
+      expect(got).toHaveLength(bigCount);
+    } finally {
+      paging.size = old;
+    }
+  });
+
+  it("parses strict Retry-After seconds and HTTP-dates and returns undefined for 205", async () => {
+    const fixedNow = Date.UTC(2026, 11, 17, 12, 0, 0);
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      const cases: Array<[string | null, number]> = [
+        [new Date(fixedNow + 15_000).toUTCString(), 15_000],
+        [new Date(fixedNow - 60_000).toUTCString(), 1_000],
+        [new Date(fixedNow + 120_000).toUTCString(), 30_000],
+        ["2.5", 2_500],
+        ["0", 1_000],
+        ["5abc", 10_000],
+        ["-5", 10_000],
+        ["1.2.3", 10_000],
+        ["not-a-date", 10_000],
+      ];
+      for (const [header, expectedMs] of cases) {
+        const sleeps: number[] = [];
+        let first = true;
+        const c = new Client({
+          config: new Config({ apiKey: "k", endpoint: "https://aq.test" }),
+          fetch: async () => {
+            if (first) {
+              first = false;
+              const headers: Record<string, string> = header === null ? {} : { "Retry-After": header };
+              return new Response("slow", { status: 429, headers });
+            }
+            return new Response("[]", { status: 200 });
+          },
+          sleep: async (ms) => { sleeps.push(ms); },
+        });
+        expect(await c.datasets()).toEqual([]);
+        expect(sleeps, `Retry-After=${String(header)}`).toEqual([expectedMs]);
+      }
+
+      const c205 = new Client({
+        config: new Config({ apiKey: "k", endpoint: "https://aq.test" }),
+        fetch: async () => new Response(null, { status: 205 }),
+      });
+      expect(await c205.post("/v1/reset", {})).toBeUndefined();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("enforces ByteString/C1 headers, scrubs opaque secrets, stops repeated ID-less pages, and checks strict RFC 9110 dates", async () => {
+    let calls = 0;
+    const sleeps: number[] = [];
+    const noFetch = async (): Promise<Response> => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    };
+    const recordSleep = async (ms: number): Promise<void> => { sleeps.push(ms); };
+    const baseClient = new Client({
+      config: new Config({ apiKey: "k", endpoint: "https://aq.test" }),
+      fetch: noFetch,
+      sleep: recordSleep,
+    });
+
+    for (const badChar of ["\u0085", "\u009f", "\u0100", "\u2603"]) {
+      const badKey = `opaque_secret_${badChar}_tail`;
+      const badClient = new Client({
+        config: new Config({ apiKey: badKey, endpoint: "https://aq.test" }),
+        fetch: noFetch,
+        sleep: recordSleep,
+      });
+      const keyErr = await rejected(badClient.datasets());
+      expect(keyErr.code).toBe("invalid_api_key");
+      expect(keyErr.message).not.toContain("opaque_secret_");
+      expect(keyErr.message).not.toContain(badChar);
+
+      const hdrVal = `hdr_secret_${badChar}_tail`;
+      const hdrErr = await rejected(baseClient.get("/v1/items", {}, { headers: { "X-Custom": hdrVal } }));
+      expect(hdrErr.message).not.toContain("hdr_secret_");
+      expect(hdrErr.message).not.toContain(badChar);
+    }
+    expect(calls).toBe(0);
+    expect(sleeps).toEqual([]);
+
+    const opaqueKey = "opaqueKeyValue98765";
+    const opaqueGrant = "opaqueGrantValue43210";
+    const errorPayloads: unknown[] = [
+      { detail: { message: `bad ${opaqueKey}`, fix: `drop ${opaqueGrant}`, code: `err_${opaqueKey}` } },
+      { detail: `echo ${opaqueKey} and ${opaqueGrant}` },
+      { detail: [{ loc: ["body", "token"], msg: `rejected ${opaqueKey} / ${opaqueGrant}` }] },
+    ];
+    for (const payload of errorPayloads) {
+      const c = new Client({
+        config: new Config({ apiKey: opaqueKey, endpoint: "https://aq.test" }),
+        fetch: async () => new Response(JSON.stringify(payload), { status: 400 }),
+      });
+      const err = await rejected(c.get("/v1/datasets", {}, { finalCheckGrant: opaqueGrant }));
+      const combined = `${err.message} ${err.detail} ${err.fix ?? ""} ${err.code ?? ""}`;
+      expect(combined).not.toContain(opaqueKey);
+      expect(combined).not.toContain(opaqueGrant);
+      expect(combined).toContain("[REDACTED]");
+    }
+
+    const shortKeyClient = new Client({
+      config: new Config({ apiKey: "k", endpoint: "https://aq.test" }),
+      fetch: async () => new Response(JSON.stringify({ detail: "unknown key format" }), { status: 400 }),
+    });
+    const shortErr = await rejected(shortKeyClient.datasets());
+    expect(shortErr.detail).toBe("unknown key format");
+
+    const oldSize = paging.size;
+    try {
+      paging.size = 2;
+      let repCalls = 0;
+      const repNoId = new Client({
+        config: new Config({ apiKey: "k", endpoint: "https://aq.test" }),
+        fetch: async () => {
+          repCalls += 1;
+          if (repCalls > 5) throw new Error("infinite loop detected");
+          return new Response(JSON.stringify([{ input: "a" }, { input: "b" }]), { status: 200 });
+        },
+      });
+      const repErr = await rejected(repNoId.rows(DS));
+      expect(repErr.code).toBe("invalid_response");
+      expect(repCalls).toBe(2);
+
+      let mixedCalls = 0;
+      const mixedPages = [
+        [{ input: "x" }, { input: "y" }],
+        [{ id: "r1", input: "1" }, { id: "r2", input: "2" }],
+        [{ input: "x" }, { input: "y" }],
+        [],
+      ];
+      const mixedClient = new Client({
+        config: new Config({ apiKey: "k", endpoint: "https://aq.test" }),
+        fetch: async () => new Response(JSON.stringify(mixedPages[mixedCalls++] ?? []), { status: 200 }),
+      });
+      expect(await mixedClient.rows(DS)).toHaveLength(6);
+    } finally {
+      paging.size = oldSize;
+    }
+
+    const fixedNow = Date.UTC(2026, 11, 17, 12, 0, 0);
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+    try {
+      const dateCases: Array<[string, number]> = [
+        ["Thu, 17 Dec 2026 12:00:12 GMT", 12_000],
+        ["Thursday, 17-Dec-26 12:00:14 GMT", 14_000],
+        ["Thu Dec 17 12:00:18 2026", 18_000],
+        ["Thu Dec  6 12:00:18 2026", 1_000],
+        ["Thu, 2026-12-17T12:00:15Z", 10_000],
+        ["Thu, 17 Dec 2026 12:00:15 +0000", 10_000],
+        ["Foo, 17 Dec 2026 12:00:15 GMT", 10_000],
+        ["Thu Dec 17 12:00:15 2026 GMT", 10_000],
+        ["December 17, 2026 12:00:15 GMT", 10_000],
+        ["Mon 123", 10_000],
+      ];
+      for (const [header, expectedMs] of dateCases) {
+        const waits: number[] = [];
+        let first = true;
+        const c = new Client({
+          config: new Config({ apiKey: "k", endpoint: "https://aq.test" }),
+          fetch: async () => {
+            if (first) {
+              first = false;
+              return new Response("slow", { status: 429, headers: { "Retry-After": header } });
+            }
+            return new Response("[]", { status: 200 });
+          },
+          sleep: async (ms) => { waits.push(ms); },
+        });
+        expect(await c.datasets()).toEqual([]);
+        expect(waits, `Retry-After=${header}`).toEqual([expectedMs]);
+      }
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

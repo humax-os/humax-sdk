@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { context, propagation, trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import * as humax from "../src/index.js";
@@ -205,6 +205,54 @@ describe("exports, constants, and spec fixtures", () => {
     const protoSpoof = Object.assign(Object.create({ tool: "spoof" }), { kind: "bug", observed: "ok" });
     expect(validateFeedbackArgs(protoSpoof)).toEqual({ parsed: null, error: "invalid_arguments" });
   });
+
+  it("declares ./package.json export and optional zod peerDependency matching package-lock.json", () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8")) as {
+      exports: Record<string, unknown>;
+      peerDependencies: Record<string, string>;
+      peerDependenciesMeta: Record<string, { optional?: boolean }>;
+    };
+    const lock = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package-lock.json"), "utf8")) as {
+      packages: Record<string, { peerDependencies?: Record<string, string>; peerDependenciesMeta?: Record<string, { optional?: boolean }> }>;
+    };
+    expect(pkg.exports["./package.json"]).toBe("./package.json");
+    expect(pkg.peerDependencies.zod).toBe(">=3.25 <5");
+    expect(pkg.peerDependenciesMeta.zod).toEqual({ optional: true });
+    expect(lock.packages[""]?.peerDependencies).toEqual(pkg.peerDependencies);
+    expect(lock.packages[""]?.peerDependenciesMeta).toEqual(pkg.peerDependenciesMeta);
+  });
+
+  it("avoids splitting UTF-16 surrogate pairs when buildFeedbackRecord truncates after scrubbing", () => {
+    const isWellFormed = (s: string): boolean => (s as string & { isWellFormed(): boolean }).isWellFormed();
+    const makeBoundary = (max: number, extraPad = 0): string => `x${"a".repeat(max - 11 - extraPad)}😀`;
+
+    const rec = buildFeedbackRecord(
+      {
+        kind: "bug",
+        observed: makeBoundary(humax.MAX_FEEDBACK_OBSERVED_LENGTH),
+        tool: makeBoundary(humax.MAX_FEEDBACK_TOOL_LENGTH),
+        suggested_fix: makeBoundary(humax.MAX_FEEDBACK_SUGGESTED_FIX_LENGTH),
+        intent: makeBoundary(humax.MAX_FEEDBACK_INTENT_LENGTH),
+      },
+      { secrets: ["x"] },
+    );
+    expect(rec.observed).toHaveLength(humax.MAX_FEEDBACK_OBSERVED_LENGTH - 1);
+    expect(rec.tool).toHaveLength(humax.MAX_FEEDBACK_TOOL_LENGTH - 1);
+    expect(rec.suggested_fix).toHaveLength(humax.MAX_FEEDBACK_SUGGESTED_FIX_LENGTH - 1);
+    expect(rec.intent).toHaveLength(humax.MAX_FEEDBACK_INTENT_LENGTH - 1);
+    for (const val of [rec.observed, rec.tool!, rec.suggested_fix!, rec.intent!]) {
+      expect(isWellFormed(val)).toBe(true);
+      expect(val.endsWith("a")).toBe(true);
+    }
+
+    const exactFit = buildFeedbackRecord(
+      { kind: "bug", observed: makeBoundary(humax.MAX_FEEDBACK_OBSERVED_LENGTH, 1) },
+      { secrets: ["x"] },
+    );
+    expect(exactFit.observed).toHaveLength(humax.MAX_FEEDBACK_OBSERVED_LENGTH);
+    expect(isWellFormed(exactFit.observed)).toBe(true);
+    expect(exactFit.observed.endsWith("😀")).toBe(true);
+  });
 });
 
 describe("secret scrubbing parity (M1 + R2-M1)", () => {
@@ -319,6 +367,55 @@ describe("secret scrubbing parity (M1 + R2-M1)", () => {
     expect(t1 - t0).toBeLessThan(250);
     expect(t2 - t1).toBeLessThan(250);
   });
+
+  it("redacts escaped/inner-quoted Bearer, single-token and @-password URLs, lowercase basic, prefixed fcg_, opaque headers, and normalized longest-first secrets", () => {
+    expect(scrubText('Bearer \\"tok\\\\u003d\\"')).toBe("[REDACTED]");
+    expect(scrubText('{"auth": "Bearer \\"tok\\\\u003d\\""}')).toBe('{"auth": "[REDACTED]"}');
+    expect(scrubText('Bearer \\"tok\\u003d\\"')).toBe("[REDACTED]");
+    expect(scrubText('Bearer "a\\"b" keep')).toBe("[REDACTED] keep");
+    expect(scrubText("Bearer 'a\\'b' keep")).toBe("[REDACTED] keep");
+    expect(scrubText('{"auth": "Bearer \\"a\\\\\\"b\\""}')).toBe('{"auth": "[REDACTED]"}');
+
+    expect(scrubText("https://token123@git.example/org/repo")).toBe("https://[REDACTED]@git.example/org/repo");
+    expect(scrubText("https://user:p@ssword@host.example/v1")).toBe("https://[REDACTED]@host.example/v1");
+    expect(scrubText("https://user:p@ss:w@rd@host.example:8443/p?e=a@b.example")).toBe(
+      "https://[REDACTED]@host.example:8443/p?e=a@b.example",
+    );
+    expect(scrubText("alice@example.com")).toBe("alice@example.com");
+    expect(scrubText("https://example.com/u/alice@example.com")).toBe("https://example.com/u/alice@example.com");
+    expect(scrubText("https://example.com?e=alice@example.com")).toBe("https://example.com?e=alice@example.com");
+
+    expect(scrubText("basic dXNlcjpwYXNz")).toBe("[REDACTED]");
+    expect(scrubText("basic dXNlcjpwYXNz==")).toBe("[REDACTED]");
+    expect(scrubText("BASIC YWRtaW46c2VjcmV0")).toBe("[REDACTED]");
+    expect(scrubText("basic authentication failed")).toBe("basic authentication failed");
+    expect(scrubText("basic questions")).toBe("basic questions");
+
+    expect(scrubText("my_fcg_secret123")).toBe("[REDACTED]");
+    expect(scrubText("token=prefix_fcg_abc99")).toBe("token=[REDACTED]");
+
+    expect(scrubText("X-Humax-Final-Check-Grant: opaque-grant-1")).toBe("[REDACTED]");
+    expect(scrubText("x-humax-final-check-grant:opaque-grant-2")).toBe("[REDACTED]");
+    expect(scrubText("X-API-Key: opaque-key-1")).toBe("[REDACTED]");
+    expect(scrubText("x-api-key=opaque-key-2&ok=1")).toBe("[REDACTED]&ok=1");
+    expect(scrubText("Authorization: Token opaque-tok-1")).toBe("[REDACTED]");
+    expect(scrubText("authorization: token opaque-tok-2")).toBe("[REDACTED]");
+    expect(scrubText('Authorization: Token "a\\"b"')).toBe("[REDACTED]");
+    expect(scrubText("X-API-Key: \nnext line")).toBe("X-API-Key: \nnext line");
+    expect(scrubText("Token expired")).toBe("Token expired");
+
+    expect(scrubText("abcdef", ["abc", "abcdef"])).toBe("[REDACTED]");
+    expect(scrubText("abcdef and abc", ["abc", "abcdef"])).toBe("[REDACTED] and [REDACTED]");
+    expect(scrubText("secret", ["sec\0ret"])).toBe("[REDACTED]");
+    expect(scrubText("keep", ["\0\0"])).toBe("keep");
+    expect(scrubText("abcdef", ["abc", "ab\0cdef"])).toBe("[REDACTED]");
+
+    const t0 = performance.now();
+    scrubText(`https://${"a".repeat(100_000)}`);
+    scrubText(`Bearer \\"${"\\\\".repeat(50_000)}`);
+    scrubText("a".repeat(100_000));
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
 });
 
 describe("FileFeedbackSink safety (M2 + M3)", () => {
@@ -391,6 +488,51 @@ describe("FileFeedbackSink safety (M2 + M3)", () => {
       const fifoPath = path.join(dir, "pipe.jsonl");
       execFileSync("mkfifo", [fifoPath]);
       expect(() => new FileFeedbackSink(fifoPath).write(record)).toThrow();
+    }
+  });
+
+  it("refuses parent-directory symlinks without creating nested directories or consuming cap", async () => {
+    const dir = tmpDir();
+    const outside = path.join(dir, "outside");
+    fs.mkdirSync(outside, { mode: 0o700 });
+    const dirLink = path.join(dir, "symlink-dir");
+    fs.symlinkSync(outside, dirLink);
+    const record = buildFeedbackRecord({ kind: "bug", observed: "Parent symlink check" });
+
+    expect(() => new FileFeedbackSink(path.join(dirLink, "fb.jsonl")).write(record)).toThrow(Error);
+    expect(fs.existsSync(path.join(outside, "fb.jsonl"))).toBe(false);
+
+    expect(() => new FileFeedbackSink(path.join(dirLink, "nested", "deep", "fb.jsonl")).write(record)).toThrow(Error);
+    expect(fs.existsSync(path.join(outside, "nested"))).toBe(false);
+
+    const danglingDir = path.join(dir, "dangling-dir-link");
+    fs.symlinkSync(path.join(dir, "nonexistent"), danglingDir);
+    expect(() => new FileFeedbackSink(path.join(danglingDir, "nested", "fb.jsonl")).write(record)).toThrow(Error);
+    expect(fs.existsSync(path.join(dir, "nonexistent"))).toBe(false);
+
+    const handler = createSendFeedbackHandler({
+      sink: new FileFeedbackSink(path.join(dirLink, "fb.jsonl")),
+      sessionCap: 1,
+      spanProvider: () => null,
+    });
+    expect(await handler({ kind: "bug", observed: "attempt 1" })).toEqual({ status: "ignored", reason: "sink_error" });
+    expect(await handler({ kind: "bug", observed: "attempt 2" })).toEqual({ status: "ignored", reason: "sink_error" });
+
+    const racedLink = path.join(dir, "raced-link");
+    const racedReal = path.join(dir, "raced-real");
+    const origMkdir = fs.mkdirSync.bind(fs);
+    const spy = vi.spyOn(fs, "mkdirSync").mockImplementation(((p: fs.PathLike, opts?: fs.MakeDirectoryOptions) => {
+      if (String(p) === racedLink && !fs.existsSync(racedLink)) fs.symlinkSync(outside, racedLink);
+      if (String(p) === racedReal && !fs.existsSync(racedReal)) origMkdir(racedReal, { mode: 0o700 });
+      return origMkdir(p, opts);
+    }) as typeof fs.mkdirSync);
+    try {
+      expect(() => new FileFeedbackSink(path.join(racedLink, "sub", "fb.jsonl")).write(record)).toThrow(Error);
+      expect(fs.existsSync(path.join(outside, "sub"))).toBe(false);
+      new FileFeedbackSink(path.join(racedReal, "sub", "fb.jsonl")).write(record);
+      expect(fs.existsSync(path.join(racedReal, "sub", "fb.jsonl"))).toBe(true);
+    } finally {
+      spy.mockRestore();
     }
   });
 
@@ -687,6 +829,62 @@ describe("span parity, non-blocking M3, and dual-sink cap accounting (M4)", () =
     const recovered = await hFlaky({ kind: "bug", observed: "second succeeds" });
     expect(recovered.status).toBe("recorded");
     expect(await hFlaky({ kind: "bug", observed: "third capped" })).toEqual({ status: "capped", reason: "session_cap" });
+  });
+
+  it("clones Standard Schema JSON output, snapshots handler options, and scopes sessionCap per principal", async () => {
+    const std = humax.FEEDBACK_INPUT_STANDARD_SCHEMA["~standard"].jsonSchema;
+    const in1 = std.input() as unknown as { required: string[]; properties: { kind: { enum: string[] } } };
+    in1.required.push("tampered");
+    in1.properties.kind.enum.push("tampered");
+    const out1 = std.output() as unknown as { required: string[]; properties: { kind: { enum: string[] } } };
+    out1.required.push("tampered-out");
+    expect(std.input()).toEqual(FEEDBACK_TOOL_DEFINITION.inputSchema);
+    expect(std.output()).toEqual(FEEDBACK_TOOL_DEFINITION.inputSchema);
+    expect(FEEDBACK_TOOL_DEFINITION.inputSchema.required).toEqual(["kind", "observed"]);
+
+    const initialWrites: FeedbackRecord[] = [];
+    const swappedWrites: FeedbackRecord[] = [];
+    const secrets = ["init_secret"];
+    const opts = {
+      sink: { write: (r: FeedbackRecord) => { initialWrites.push(r); } } as FeedbackSink,
+      spanProvider: () => null as FeedbackSpanLike | null,
+      contextProvider: () => ({ principal_id: "alice" as string | null }),
+      secrets,
+      sessionCap: 5,
+    };
+    const handler = createSendFeedbackHandler(opts);
+    opts.sink = { write: (r: FeedbackRecord) => { swappedWrites.push(r); } };
+    opts.spanProvider = () => { throw new Error("should not be called"); };
+    opts.contextProvider = () => ({ principal_id: "bob" });
+    secrets.push("later_secret");
+
+    expect((await handler({ kind: "bug", observed: "init_secret later_secret" })).status).toBe("recorded");
+    expect(swappedWrites).toHaveLength(0);
+    expect(initialWrites).toHaveLength(1);
+    expect(initialWrites[0].caller.principal_id).toBe("alice");
+    expect(initialWrites[0].observed).toBe("[REDACTED] later_secret");
+
+    let activePrincipal: string | null = "alice";
+    let failWrite = false;
+    const perPrincipal = createSendFeedbackHandler({
+      sink: { write: () => { if (failWrite) throw new Error("boom"); } },
+      spanProvider: () => null,
+      contextProvider: () => ({ principal_id: activePrincipal }),
+      sessionCap: 1,
+    });
+    expect((await perPrincipal({ kind: "bug", observed: "a1" })).status).toBe("recorded");
+    expect(await perPrincipal({ kind: "bug", observed: "a2" })).toEqual({ status: "capped", reason: "session_cap" });
+    activePrincipal = "bob";
+    failWrite = true;
+    expect(await perPrincipal({ kind: "bug", observed: "b-fail" })).toEqual({ status: "ignored", reason: "sink_error" });
+    failWrite = false;
+    expect((await perPrincipal({ kind: "bug", observed: "b1" })).status).toBe("recorded");
+    expect(await perPrincipal({ kind: "bug", observed: "b2" })).toEqual({ status: "capped", reason: "session_cap" });
+    activePrincipal = null;
+    expect((await perPrincipal({ kind: "bug", observed: "anon1" })).status).toBe("recorded");
+    expect(await perPrincipal({ kind: "bug", observed: "anon2" })).toEqual({ status: "capped", reason: "session_cap" });
+    activePrincipal = "__default__";
+    expect((await perPrincipal({ kind: "bug", observed: "lit1" })).status).toBe("recorded");
   });
 });
 

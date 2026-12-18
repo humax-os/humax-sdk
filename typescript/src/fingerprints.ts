@@ -58,19 +58,25 @@ export interface FingerprintOptions {
 
 export type FingerprintAttributes = Record<string, string | number>;
 
-function hasLoneSurrogate(text: string): boolean {
+function codePointLength(text: string): number {
+  let count = 0;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
     if (code >= 0xd800 && code <= 0xdbff) {
-      if (i + 1 >= text.length) return true;
+      if (i + 1 >= text.length) return -1;
       const next = text.charCodeAt(i + 1);
-      if (next < 0xdc00 || next > 0xdfff) return true;
+      if (next < 0xdc00 || next > 0xdfff) return -1;
       i++;
     } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return true;
+      return -1;
     }
+    count++;
   }
-  return false;
+  return count;
+}
+
+function hasLoneSurrogate(text: string): boolean {
+  return codePointLength(text) === -1;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -263,8 +269,8 @@ export function fingerprintAttributes(fp: unknown): FingerprintAttributes {
  * `MAX_PROMPT_CHARS`, or holding a NUL character or a lone surrogate.
  */
 export function checkPrompt(text: unknown): void {
-  if (typeof text !== "string" || !text.trim() || text.length > MAX_PROMPT_CHARS
-      || text.includes("\0") || hasLoneSurrogate(text)) {
+  const length = typeof text === "string" && text.length <= MAX_PROMPT_CHARS * 2 ? codePointLength(text) : -1;
+  if (typeof text !== "string" || !text.trim() || length < 0 || length > MAX_PROMPT_CHARS || text.includes("\0")) {
     throw new AQError(`systemPrompt is not text of 1 to ${MAX_PROMPT_CHARS.toLocaleString("en-US")} characters that can be stored.`,
       "Pass the system prompt your task sends, as text without NUL characters, or leave it out.");
   }

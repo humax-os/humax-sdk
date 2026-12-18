@@ -7,18 +7,21 @@
  * override, and scores it with the scorers saved in Humax OS. See `report.ts` for
  * the exit codes.
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
 import { Client } from "./client.js";
 import { build } from "./config.js";
 import { AQError } from "./errors.js";
 import { resolvePlan, type Output } from "./evals.js";
+import { checkPrompt, MAX_PROMPT_CHARS } from "./fingerprints.js";
 import * as report from "./report.js";
+import { safeString } from "./tracing.js";
 import type { AgentTask, Comparison, DevelopmentCheck, Experiment, TaskVerdict } from "./types.js";
 import { VERSION } from "./version.js";
 
 export const PROG = "humax-js";
+const OUTPUT_ERROR_REASON = "One or more report outputs could not be written.";
 const AGENT_TARGET_KINDS: Record<string, string> = {
   agentcore_runtime: "agentcore",
   bedrock_agent: "bedrock_agent",
@@ -30,6 +33,7 @@ const JUDGE_BUDGET_KINDS = new Set(["azure_foundry_agent", "gcp_agent_engine"]);
 const ROW_SCOPES = ["all", "development", "held_out"];
 const COMMIT_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
 const BAD_EXPERIMENT_RE = /[/\\?#%\x00-\x1f\x7f]/;
+const MAX_PROMPT_FILE_BYTES = MAX_PROMPT_CHARS * 4 + 1024;
 
 export const RUN_HELP = `Usage: ${PROG} eval run --dataset NAME --target AGENT --budget USD [options]
 
@@ -189,10 +193,31 @@ export interface GateArgs {
 
 class UsageError extends Error {}
 
-function integer(flag: string, value: string | undefined): number | undefined {
+function isInstance<T extends abstract new (...args: any[]) => unknown>(
+  value: unknown,
+  ctor: T,
+): value is InstanceType<T> {
+  try { return value instanceof ctor; } catch { return false; }
+}
+
+function safeErrorField(err: unknown, key: "name" | "message", fallback: string): string {
+  try {
+    const value = (err as Record<string, unknown>)?.[key];
+    return value === undefined ? fallback : safeString(value);
+  } catch {
+    return fallback;
+  }
+}
+
+function integer(flag: string, value: string | undefined, min?: number): number | undefined {
   if (value === undefined) return undefined;
-  if (!/^-?\d+$/.test(value.trim())) throw new UsageError(`argument ${flag}: invalid int value: '${value}'`);
-  return Number.parseInt(value, 10);
+  const trimmed = value.trim();
+  if (!/^-?\d+$/.test(trimmed)) throw new UsageError(`argument ${flag}: invalid int value: '${value}'`);
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed)) throw new UsageError(`argument ${flag}: invalid int value: '${value}'`);
+  const n = parsed === 0 ? 0 : parsed;
+  if (min !== undefined && n < min) throw new UsageError(`argument ${flag}: must be ${min} or more (got '${value}')`);
+  return n;
 }
 
 function decimal(flag: string, value: string | undefined): number | undefined {
@@ -264,8 +289,8 @@ export function parseRunArgs(argv: string[]): RunArgs | "help" {
     failOnSlice: values["fail-on-slice"] ?? [],
     sliceMinDifference: decimal("--slice-min-difference", values["slice-min-difference"]),
     scorer: values.scorer ?? [],
-    datasetVersion: integer("--dataset-version", values["dataset-version"]), rowScope,
-    repeats: integer("--repeats", values.repeats), concurrency: integer("--concurrency", values.concurrency) ?? 4,
+    datasetVersion: integer("--dataset-version", values["dataset-version"], 1), rowScope,
+    repeats: integer("--repeats", values.repeats, 1), concurrency: integer("--concurrency", values.concurrency) ?? 4,
     budget: values.budget!,
     httpPrCheck: values["http-pr-check"] ?? false,
     requestLimit: integer("--request-limit", rawLimit) ?? 10,
@@ -273,7 +298,7 @@ export function parseRunArgs(argv: string[]): RunArgs | "help" {
     systemPromptFile: values["system-prompt-file"], modelId: values["model-id"],
     agentEndpoint: values["agent-endpoint"], commit: values.commit,
     reportFile: values["report-file"], junit: values.junit,
-    allowErrors: integer("--allow-errors", values["allow-errors"]) ?? 0,
+    allowErrors: integer("--allow-errors", values["allow-errors"], 0) ?? 0,
     timeout: seconds("--timeout", values.timeout, 3600), poll: seconds("--poll", values.poll, 3),
     endpoint: values.endpoint, uiUrl: values["ui-url"], json: values.json ?? false,
   };
@@ -313,9 +338,9 @@ export function parseGateArgs(argv: string[]): GateArgs | "help" {
     httpPrCheck: values["http-pr-check"] ?? false,
     requestLimit: integer("--max-requests", rawLimit) ?? 10,
     scorer: values.scorer ?? [],
-    datasetVersion: integer("--dataset-version", values["dataset-version"]),
+    datasetVersion: integer("--dataset-version", values["dataset-version"], 1),
     rowScope,
-    repeats: integer("--repeats", values.repeats) ?? 1,
+    repeats: integer("--repeats", values.repeats, 1) ?? 1,
     concurrency: integer("--concurrency", values.concurrency) ?? 4,
     name: values.name,
     systemPrompt: values["system-prompt"],
@@ -340,12 +365,47 @@ function overridesOf(args: { systemPrompt?: string; systemPromptFile?: string; m
   let prompt = args.systemPrompt;
   if (args.systemPromptFile !== undefined) {
     try {
-      prompt = readFileSync(args.systemPromptFile, "utf8");
+      const st = statSync(args.systemPromptFile);
+      if (!st.isFile()) {
+        throw new AQError("The prompt file must be a regular file.", "Check the path.");
+      }
+      if (st.size > MAX_PROMPT_FILE_BYTES) {
+        throw new AQError(
+          `The prompt file is too large (${st.size.toLocaleString("en-US")} bytes; limit ${MAX_PROMPT_FILE_BYTES.toLocaleString("en-US")} bytes).`,
+          `Use a system prompt of at most ${MAX_PROMPT_CHARS.toLocaleString("en-US")} characters.`,
+        );
+      }
+      const fd = openSync(args.systemPromptFile, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+      try {
+        const fst = fstatSync(fd);
+        if (!fst.isFile()) {
+          throw new AQError("The prompt file must be a regular file.", "Check the path.");
+        }
+        const buf = Buffer.allocUnsafe(MAX_PROMPT_FILE_BYTES + 1);
+        let total = 0;
+        for (;;) {
+          const n = readSync(fd, buf, total, buf.length - total, null);
+          if (n <= 0) break;
+          total += n;
+          if (total > MAX_PROMPT_FILE_BYTES) {
+            throw new AQError(
+              `The prompt file is too large (more than ${MAX_PROMPT_FILE_BYTES.toLocaleString("en-US")} bytes).`,
+              `Use a system prompt of at most ${MAX_PROMPT_CHARS.toLocaleString("en-US")} characters.`,
+            );
+          }
+        }
+        prompt = buf.subarray(0, total).toString("utf8");
+      } finally {
+        closeSync(fd);
+      }
     } catch (err) {
-      const why = (err as NodeJS.ErrnoException).code === "ENOENT" ? "No such file or directory"
-        : (err as Error).message;
+      if (isInstance(err, AQError)) throw err;
+      let code: unknown;
+      try { code = isInstance(err, Error) ? (err as NodeJS.ErrnoException).code : undefined; } catch { code = undefined; }
+      const why = code === "ENOENT" ? "No such file or directory" : safeErrorField(err, "message", "[unstringifiable]");
       throw new AQError(`The prompt file could not be read: ${why}.`, "Check the path.");
     }
+    checkPrompt(prompt);
   }
   const out: Record<string, string> = {};
   if (prompt !== undefined) out.system_prompt = prompt;
@@ -395,8 +455,31 @@ function writeOutputFile(path: string | undefined, content: string, what: string
   try {
     writeFileSync(path, content, "utf8");
   } catch (err) {
-    throw new AQError(`The ${what} could not be written: ${(err as Error).message}.`, hint);
+    throw new AQError(`The ${what} could not be written: ${safeErrorField(err, "message", "[unstringifiable]")}.`, hint);
   }
+}
+
+function emitOutput(io: Streams, what: string, fn: () => void): boolean {
+  try {
+    fn();
+    return true;
+  } catch (err) {
+    const msg = isInstance(err, Error) ? safeErrorField(err, "message", "[unstringifiable]") : safeString(err);
+    line(io.err, `Error: ${isInstance(err, AQError) ? msg : `The ${what} could not be rendered: ${msg}.`}`);
+    return false;
+  }
+}
+
+function emitReportFiles(io: Streams, args: { reportFile?: string; junit?: string },
+                         result: report.ReportResult, junit: Parameters<typeof report.junitXml>[0]): boolean {
+  let ok = true;
+  if (args.reportFile) {
+    ok = emitOutput(io, "report", () => writeOutputFile(args.reportFile, report.prSummary(result), "report", "Check the report path.")) && ok;
+  }
+  if (args.junit) {
+    ok = emitOutput(io, "JUnit report", () => writeOutputFile(args.junit, report.junitXml(junit), "JUnit report", "Check the --junit path.")) && ok;
+  }
+  return ok;
 }
 
 /** Run `eval run` with parsed options. Returns the exit code. */
@@ -592,37 +675,40 @@ export async function runEval(args: RunArgs, io: Streams, client: Client | null,
   } else if (JUDGE_BUDGET_KINDS.has(kind)) {
     result.cost_note = "The remote agent's own cost is not included. The budget covers judge model calls only.";
   }
-  if (args.reportFile) {
-    writeOutputFile(args.reportFile, report.prSummary(result), "report", "Check the report path.");
-  }
-  if (args.junit) {
-    writeOutputFile(args.junit, report.junitXml({
-      exit_code: code, reason, experiment: exp,
-      task: task ? { id: task.id, name: task.name } : null,
-      task_verdict: taskVerdict,
-    }), "JUnit report", "Check the --junit path.");
-  }
+  let outputOk = emitReportFiles(io, args, result, {
+    exit_code: code, reason, experiment: exp,
+    task: task ? { id: task.id, name: task.name } : null,
+    task_verdict: taskVerdict,
+  });
   if (args.json) {
-    line(io.out, JSON.stringify(result, null, 2));
+    const payload = !outputOk && code === report.OK
+      ? { ...result, exit_code: report.UNJUDGED, reason: OUTPUT_ERROR_REASON }
+      : result;
+    outputOk = emitOutput(io, "JSON output", () => line(io.out, JSON.stringify(payload, null, 2))) && outputOk;
   } else {
-    for (const l of report.summaryLines(exp)) say(l);
+    const emit = (what: string, fn: () => string[]): void => {
+      outputOk = emitOutput(io, what, () => { for (const l of fn()) say(l); }) && outputOk;
+    };
+    emit("summary report", () => report.summaryLines(exp));
     if (!hidden) {
-      if (cmp !== null) for (const l of report.compareLines(cmp)) say(l);
+      if (cmp !== null) emit("comparison report", () => report.compareLines(cmp));
       else if (cmpError) say(`The comparison could not be made. ${cmpError}`);
-      if (task !== null) for (const l of report.taskLines(task, taskVerdict)) say(l);
-      if (slices.length) for (const l of report.sliceLines(cmp, slices)) say(l);
-      if (args.developmentMustPass) for (const l of report.developmentLines(result)) say(l);
+      if (task !== null) emit("task report", () => report.taskLines(task, taskVerdict));
+      if (slices.length) emit("slice report", () => report.sliceLines(cmp, slices));
+      if (args.developmentMustPass) emit("development report", () => report.developmentLines(result));
     }
     if (url) say(`Open the ${base ? "comparison" : "experiment"}: ${url}`);
     if (reason && code !== report.OK) {
       say(`Result: ${code === report.REGRESSION ? "fail" : "not judged"}. ${reason}`);
+    } else if (!outputOk && code === report.OK) {
+      say(`Result: not judged. ${OUTPUT_ERROR_REASON}`);
     } else if (task !== null) {
       say(`Result: pass. The candidate meets the task's signed bar.${args.failOn ? " No regression." : ""}`);
     } else if (args.failOn) {
       say(`Result: pass. No regression${slices.length ? ", and no regression in a tested slice." : "."}`);
     }
   }
-  return code;
+  return !outputOk && code === report.OK ? report.UNJUDGED : code;
 }
 
 /** Run `gate` with parsed options. Returns the exit code. */
@@ -695,6 +781,9 @@ export async function runGate(args: GateArgs, io: Streams, client: Client | null
     if (kind === undefined) {
       throw new AQError(`The agent ${agent.name} only sends traces, so AQ cannot run it.`,
         "Pick a connected agent that AQ can run, or pass --experiment for an uploaded run.");
+    }
+    if (args.httpPrCheck && kind !== "http") {
+      throw new AQError("HTTP PR checks are off for this connected agent.", "Ask its owner or admin to opt in.");
     }
     if (kind === "http" && agent.http_pr_checks_enabled !== true) {
       throw new AQError("HTTP PR checks are off for this connected agent.", "Ask its owner or admin to opt in.");
@@ -806,29 +895,29 @@ export async function runGate(args: GateArgs, io: Streams, client: Client | null
   } else if (kind && JUDGE_BUDGET_KINDS.has(kind)) {
     result.cost_note = "The remote agent's own cost is not included. The budget covers judge model calls only.";
   }
-  if (args.reportFile) {
-    writeOutputFile(args.reportFile, report.prSummary(result), "report", "Check the report path.");
-  }
-  if (args.junit) {
-    writeOutputFile(args.junit, report.junitXml({
-      exit_code: code, reason, experiment: exp,
-      task: { id: task.id, name: task.name },
-      task_verdict: taskVerdict,
-    }), "JUnit report", "Check the --junit path.");
-  }
+  let outputOk = emitReportFiles(io, args, result, {
+    exit_code: code, reason, experiment: exp,
+    task: { id: task.id, name: task.name },
+    task_verdict: taskVerdict,
+  });
   if (args.json) {
-    line(io.out, JSON.stringify(result, null, 2));
+    const payload = !outputOk && code === report.OK
+      ? { ...result, exit_code: report.UNJUDGED, reason: OUTPUT_ERROR_REASON }
+      : result;
+    outputOk = emitOutput(io, "JSON output", () => line(io.out, JSON.stringify(payload, null, 2))) && outputOk;
   } else {
-    for (const l of report.summaryLines(exp)) say(l);
-    if (!hidden) for (const l of report.taskLines(task, taskVerdict)) say(l);
+    outputOk = emitOutput(io, "summary report", () => { for (const l of report.summaryLines(exp)) say(l); }) && outputOk;
+    if (!hidden) outputOk = emitOutput(io, "task report", () => { for (const l of report.taskLines(task, taskVerdict)) say(l); }) && outputOk;
     if (url) say(`Open the experiment: ${url}`);
     if (reason && code !== report.OK) {
       say(`Result: ${code === report.REGRESSION ? "fail" : "not judged"}. ${reason}`);
+    } else if (!outputOk && code === report.OK) {
+      say(`Result: not judged. ${OUTPUT_ERROR_REASON}`);
     } else {
       say("Result: pass. The candidate meets the task's signed bar.");
     }
   }
-  return code;
+  return !outputOk && code === report.OK ? report.UNJUDGED : code;
 }
 
 class StopSignal extends Error {}
@@ -872,7 +961,8 @@ export async function main(argv: string[], options: MainOptions = {}): Promise<n
       }
       gateArgs = parsed;
     } catch (e) {
-      line(err, `${GATE_HELP}\n${PROG} gate: error: ${(e as Error).message}`);
+      const msg = isInstance(e, Error) ? safeErrorField(e, "message", "[unstringifiable]") : safeString(e);
+      line(err, `${GATE_HELP}\n${PROG} gate: error: ${msg}`);
       return report.USAGE;
     }
   } else {
@@ -884,7 +974,8 @@ export async function main(argv: string[], options: MainOptions = {}): Promise<n
       }
       runArgs = parsed;
     } catch (e) {
-      line(err, `${RUN_HELP}\n${PROG} eval run: error: ${(e as Error).message}`);
+      const msg = isInstance(e, Error) ? safeErrorField(e, "message", "[unstringifiable]") : safeString(e);
+      line(err, `${RUN_HELP}\n${PROG} eval run: error: ${msg}`);
       return report.USAGE;
     }
   }
@@ -908,13 +999,14 @@ export async function main(argv: string[], options: MainOptions = {}): Promise<n
     }
     return await runEval(runArgs!, { out, err }, options.client ?? null, state, controller.signal);
   } catch (e) {
-    if (e instanceof StopSignal) {
+    if (isInstance(e, StopSignal)) {
       line(err, "Stopped.");
-    } else if (e instanceof AQError) {
-      line(err, `Error: ${e.message}`);
+    } else if (isInstance(e, AQError)) {
+      line(err, `Error: ${safeErrorField(e, "message", "[unstringifiable]")}`);
     } else {
-      const name = e instanceof Error ? e.name : "Error";
-      const message = e instanceof Error ? e.message : String(e);
+      const isErr = isInstance(e, Error);
+      const name = isErr ? safeErrorField(e, "name", "Error") : "Error";
+      const message = isErr ? safeErrorField(e, "message", "[unstringifiable]") : safeString(e);
       line(err, `Error: ${PROG} stopped on an unexpected ${name}: ${message.slice(0, 200)}. Run it again. ` +
         "If it keeps happening, report it to the AQ team.");
     }

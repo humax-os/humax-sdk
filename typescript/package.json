@@ -1,6 +1,6 @@
 {
   "name": "@humax-os/sdk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Send traces to Humax OS and run evaluations from TypeScript code and from CI.",
   "type": "module",
   "license": "Apache-2.0",
@@ -36,7 +36,8 @@
     "./feedback": {
       "types": "./dist/feedback.d.ts",
       "import": "./dist/feedback.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "bin": {
     "humax-js": "./dist/bin/humax-js.js",
@@ -45,6 +46,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "NOTICE"
   ],
@@ -66,7 +68,8 @@
   "peerDependencies": {
     "@anthropic-ai/sdk": ">=0.134",
     "@langchain/core": ">=0.3",
-    "@openai/agents": ">=0.1"
+    "@openai/agents": ">=0.1",
+    "zod": ">=3.25 <5"
   },
   "peerDependenciesMeta": {
     "@anthropic-ai/sdk": {
@@ -76,6 +79,9 @@
       "optional": true
     },
     "@openai/agents": {
+      "optional": true
+    },
+    "zod": {
       "optional": true
     }
   },

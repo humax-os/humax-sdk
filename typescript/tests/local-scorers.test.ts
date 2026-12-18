@@ -386,4 +386,97 @@ describe("Eval localScorers", () => {
     expect(got["question 2"][SC3].reason).toHaveLength(2000);
     expect(got["question 3"][SC3].error).toHaveLength(300);
   });
+
+  it("isolates mutable input, output, metadata, and expected across local scorers and uploaded results", async () => {
+    const sc4 = "5c000000-0000-0000-0000-000000000004";
+    const aq = makeAq();
+    aq.scorers.push({ id: sc4, name: "Second check", kind: "reported" });
+    const client = fakeClient(aq);
+    client.rows = async () => [{
+      id: ROWS[0].id,
+      input: { prompt: "question 1", nested: { list: [1] } },
+      expected: { value: "answer 1", items: ["ok"] },
+      metadata: { group: "alpha", flags: { active: true } },
+    }];
+    const seenBySecond: Array<Record<string, unknown>> = [];
+
+    await runLocal(
+      aq,
+      {
+        "Intensity band": ({ input, output, metadata, expected }) => {
+          input.nested.list.push(999);
+          output.tags.push("tampered");
+          (metadata.flags as { active: boolean }).active = false;
+          expected.items.push("tampered");
+          return 1;
+        },
+        "Second check": ({ input, output, metadata, expected }) => {
+          seenBySecond.push({ input, output, metadata, expected });
+          return 1;
+        },
+      },
+      {
+        client,
+        scorers: [],
+        task: () => ({ tags: ["clean"] }),
+      },
+    );
+
+    expect(seenBySecond).toEqual([{
+      input: { prompt: "question 1", nested: { list: [1] } },
+      output: { tags: ["clean"] },
+      metadata: { group: "alpha", flags: { active: true } },
+      expected: { value: "answer 1", items: ["ok"] },
+    }]);
+    const uploaded = aq.sent("POST", "/v1/experiments/upload").results[0];
+    expect(uploaded.output).toEqual({ tags: ["clean"] });
+  });
+
+  it("handles null-prototype scorer reasons and NotApplicable usage errors without crashing", async () => {
+    const aq = makeAq();
+    const brokenUsage: Record<string, unknown> = {};
+    Object.defineProperty(brokenUsage, "input_tokens", {
+      get() {
+        throw Object.create(null);
+      },
+    });
+    const band: LocalScorerFn = ({ input }) => {
+      if (input.prompt === "question 1") return { score: 1, reason: Object.create(null) as unknown as string };
+      if (input.prompt === "question 2") throw new NotApplicable("skip", { usage: brokenUsage });
+      return 1;
+    };
+
+    await runLocal(aq, { "Intensity band": band }, { scorers: [] });
+    const got = uploadedScores(aq);
+    expect(got["question 1"][SC3].score).toBe(1);
+    expect(typeof got["question 1"][SC3].reason).toBe("string");
+    expect(got["question 2"][SC3].error).toContain("Could not read the judge usage of NotApplicable");
+  });
+
+  it("handles throwing getPrototypeOf Proxy and hostile NotApplicable.message without crashing Eval.run", async () => {
+    const aq = makeAq();
+    const throwingProto = new Proxy({}, {
+      getPrototypeOf() { throw new Error("proto boom"); },
+    });
+    const throwingMsgNa = new NotApplicable("ok");
+    Object.defineProperty(throwingMsgNa, "message", {
+      get() { throw new Error("msg boom"); },
+    });
+    const nullProtoMsgNa = new NotApplicable("ok");
+    Object.defineProperty(nullProtoMsgNa, "message", {
+      value: Object.create(null),
+    });
+    const band: LocalScorerFn = ({ input }) => {
+      if (input.prompt === "question 1") throw throwingProto;
+      if (input.prompt === "question 2") throw throwingMsgNa;
+      throw nullProtoMsgNa;
+    };
+
+    await runLocal(aq, { "Intensity band": band }, { scorers: [] });
+    const got = uploadedScores(aq);
+    expect(typeof got["question 1"][SC3].error).toBe("string");
+    expect(got["question 2"][SC3]).toEqual({ not_applicable: true });
+    expect(got["question 3"][SC3].not_applicable).toBe(true);
+    expect(typeof got["question 3"][SC3].reason).toBe("string");
+  });
 });

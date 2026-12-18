@@ -23,8 +23,8 @@ If you are working from source or installing in an air-gapped environment:
 ```bash
 npm ci
 npm run build
-npm pack   # creates humax-os-sdk-0.1.0.tgz
-npm install ./humax-os-sdk-0.1.0.tgz
+npm pack   # creates humax-os-sdk-0.1.1.tgz
+npm install ./humax-os-sdk-0.1.1.tgz
 ```
 
 Import and CLI:

@@ -246,4 +246,142 @@ describe("TaskOutput", () => {
     expect(byPrompt["question 3"]).not.toHaveProperty("cost_usd");
     expect(out).toContain("Left out");
   });
+
+  it("isolates left-out warnings across concurrent run() calls on the same Eval instance", async () => {
+    const aq = new FakeAQ();
+    const client = fakeClient(aq);
+    let call = 0;
+    client.rows = async () => {
+      call += 1;
+      if (call === 1) {
+        return [
+          { id: ROWS[0].id, input: { prompt: "run1-warn" } },
+          { id: ROWS[1].id, input: { prompt: "run1-hold" } },
+        ];
+      }
+      return [{ id: ROWS[2].id, input: { prompt: "run2-warn" } }];
+    };
+
+    let markHoldStarted!: () => void;
+    const holdStarted = new Promise<void>((resolve) => { markHoldStarted = resolve; });
+    let releaseRun1!: () => void;
+    const run1Gate = new Promise<void>((resolve) => { releaseRun1 = resolve; });
+
+    const out = new Sink();
+    const ev = new Eval({
+      dataset: "weather",
+      scorers: ["States the value"],
+      client,
+      out,
+      concurrency: 1,
+      pollMs: 0,
+      stopOnSignals: false,
+      task: async (input: { prompt: string }) => {
+        if (input.prompt === "run1-warn") return new TaskOutput("a", { stopReason: "   " });
+        if (input.prompt === "run1-hold") {
+          markHoldStarted();
+          await run1Gate;
+          return new TaskOutput("b");
+        }
+        return new TaskOutput("c", { stopReason: 123 as unknown as string });
+      },
+    });
+
+    const first = ev.run();
+    await holdStarted;
+    await ev.run();
+    releaseRun1();
+    await first;
+
+    expect(out.text.match(/Left out blank stop_reason on 1 row\./g)).toHaveLength(1);
+    expect(out.text.match(/Left out non-string stop_reason \(number\) on 1 row\./g)).toHaveLength(1);
+  });
+
+  it("leaves out unstringifiable and throwing-getter TaskOutput usage fields while keeping the row output", async () => {
+    const badToString = {
+      toString() {
+        throw new Error("cannot stringify");
+      },
+    };
+    const throwingUsage: Record<string, unknown> = { output_tokens: 5 };
+    Object.defineProperty(throwingUsage, "input_tokens", {
+      get() {
+        throw new Error("usage getter boom");
+      },
+    });
+    const throwingModelOut = new TaskOutput("c");
+    Object.defineProperty(throwingModelOut, "model", {
+      get() {
+        throw new Error("model getter boom");
+      },
+    });
+
+    const { byPrompt, out } = await runEval((row) => {
+      if (row.prompt === "question 1") {
+        return new TaskOutput("a", {
+          model: Object.create(null) as unknown as string,
+          usage: { input_tokens: Object.create(null) as unknown as number },
+          promptSha256: badToString as unknown as string,
+          costUsd: Object.create(null) as unknown as string,
+        });
+      }
+      if (row.prompt === "question 2") {
+        return new TaskOutput("b", { usage: throwingUsage });
+      }
+      return throwingModelOut;
+    });
+
+    expect(byPrompt["question 1"].status).toBeUndefined();
+    expect(byPrompt["question 1"].output).toBe("a");
+    for (const key of ["model", "tokens_in", "prompt_sha256", "cost_usd"]) {
+      expect(byPrompt["question 1"]).not.toHaveProperty(key);
+    }
+    expect(byPrompt["question 2"].status).toBeUndefined();
+    expect(byPrompt["question 2"].output).toBe("b");
+    expect(byPrompt["question 2"].tokens_out).toBe(5);
+    expect(byPrompt["question 2"]).not.toHaveProperty("tokens_in");
+    expect(byPrompt["question 3"].status).toBeUndefined();
+    expect(byPrompt["question 3"].output).toBe("c");
+    expect(byPrompt["question 3"]).not.toHaveProperty("model");
+    expect(out).toContain("Left out");
+  });
+
+  it("reads TaskOutput metadata and stopReason once and isolates throwing getters and hostile metadata errors", async () => {
+    let metaReads = 0;
+    let stopReads = 0;
+    const counted = new TaskOutput("ok");
+    Object.defineProperty(counted, "metadata", {
+      get() { metaReads += 1; return { n: metaReads }; },
+    });
+    Object.defineProperty(counted, "stopReason", {
+      get() { stopReads += 1; return `done_${stopReads}`; },
+    });
+
+    const throwingFields = new TaskOutput("kept");
+    Object.defineProperty(throwingFields, "metadata", { get() { throw new Error("meta boom"); } });
+    Object.defineProperty(throwingFields, "stopReason", { get() { throw new Error("stop boom"); } });
+
+    const hostileMeta: Record<string, unknown> = {};
+    const badNameErr = new Error("bad");
+    Object.defineProperty(badNameErr, "name", { get() { throw Object.create(null); } });
+    Object.defineProperty(hostileMeta, "x", { enumerable: true, get() { throw badNameErr; } });
+
+    const { byPrompt } = await runEval((row) => {
+      if (row.prompt === "question 1") return counted;
+      if (row.prompt === "question 2") return throwingFields;
+      return new TaskOutput("kept2", { metadata: hostileMeta });
+    });
+
+    expect(metaReads).toBe(1);
+    expect(stopReads).toBe(1);
+    expect(byPrompt["question 1"].metadata).toEqual({ n: 1 });
+    expect(byPrompt["question 1"].stop_reason).toBe("done_1");
+    expect(byPrompt["question 2"].status).toBeUndefined();
+    expect(byPrompt["question 2"].output).toBe("kept");
+    expect(byPrompt["question 2"]).not.toHaveProperty("metadata");
+    expect(byPrompt["question 2"]).not.toHaveProperty("stop_reason");
+    expect(byPrompt["question 3"].status).toBeUndefined();
+    expect(byPrompt["question 3"].output).toBe("kept2");
+    expect(byPrompt["question 3"]).not.toHaveProperty("metadata");
+  });
 });

@@ -4,6 +4,7 @@ import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-tr
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { checkPrompt, MAX_PROMPT_CHARS } from "../src/fingerprints.js";
 import * as aq from "../src/index.js";
 import { FakeAQ, fakeClient, Sink } from "./fake.js";
 
@@ -301,6 +302,17 @@ describe("Eval fingerprint upload and span verification", () => {
     expect(() => runEval(fake, { systemPrompt: "bad \x00 prompt" })).toThrow(aq.AQError);
     expect(() => runEval(fake, { fingerprint: { version: 2, prompt: PROMPT_SHA256 } as any })).toThrow(aq.AQError);
     expect(ran).toEqual([]);
+  });
+
+  it("counts Unicode code points in checkPrompt while rejecting lone surrogates", () => {
+    expect(() => checkPrompt("\u{1f600}".repeat(30_000))).not.toThrow();
+    expect(() => checkPrompt("\u{1f600}".repeat(MAX_PROMPT_CHARS))).not.toThrow();
+    expect(() => checkPrompt("\u{1f600}".repeat(MAX_PROMPT_CHARS + 1))).toThrow(aq.AQError);
+    expect(() => checkPrompt("\u{1f600}".repeat(MAX_PROMPT_CHARS - 1) + "ab")).toThrow(aq.AQError);
+    expect(() => checkPrompt("a".repeat(MAX_PROMPT_CHARS + 1))).toThrow(aq.AQError);
+    expect(() => checkPrompt("lone \ud800 high")).toThrow(aq.AQError);
+    expect(() => checkPrompt("lone \udc00 low")).toThrow(aq.AQError);
+    expect(() => checkPrompt("\u{1f600}".repeat(30_000) + "\ud800")).toThrow(aq.AQError);
   });
 
   it("checks traced task spans against the uploaded fingerprint", async () => {

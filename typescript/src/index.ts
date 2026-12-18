@@ -76,27 +76,28 @@ export function init(options: InitOptions = {}): Config {
 }
 
 /** The datasets saved in Humax OS. */
-export function listDatasets(client: Client = new Client()): Promise<Dataset[]> {
-  return client.datasets();
+export async function listDatasets(client?: Client): Promise<Dataset[]> {
+  return (client ?? new Client()).datasets();
 }
 
 /**
  * A dataset by name or ID with its rows, at `version` or at its current version.
  * Each row has `id`, `input` and `expected`.
  */
-export async function getDataset(name: string, version?: number | null, client: Client = new Client()):
+export async function getDataset(name: string, version?: number | null, client?: Client):
   Promise<DatasetWithRows> {
-  const ds = await client.dataset(name);
-  const number = version || ds.current_version;
-  return { ...ds, version: number, rows: await client.rows(ds.id, number) };
+  const c = client ?? new Client();
+  const ds = await c.dataset(name);
+  const number = version ?? ds.current_version;
+  return { ...ds, version: number, rows: await c.rows(ds.id, number) };
 }
 
 /** The scorers saved in Humax OS. */
-export function listScorers(client: Client = new Client()): Promise<Scorer[]> {
-  return client.scorers();
+export async function listScorers(client?: Client): Promise<Scorer[]> {
+  return (client ?? new Client()).scorers();
 }
 
 /** A scorer by name or ID. */
-export function getScorer(name: string, client: Client = new Client()): Promise<Scorer> {
-  return client.scorer(name);
+export async function getScorer(name: string, client?: Client): Promise<Scorer> {
+  return (client ?? new Client()).scorer(name);
 }

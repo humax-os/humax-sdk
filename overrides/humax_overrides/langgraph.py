@@ -32,6 +32,9 @@ keeps no required dependencies.
 """
 from __future__ import annotations
 
+import copy
+import inspect
+import logging
 import math
 import threading
 from collections.abc import Callable, Mapping
@@ -66,6 +69,7 @@ __all__ = [
 ]
 
 _PROVIDER_FOR_INIT = {"openai": "openai", "bedrock": "bedrock_converse"}
+_LOG = logging.getLogger("humax_overrides.langgraph")
 
 
 def _settings(resolved: Resolved) -> dict[str, Any]:
@@ -77,7 +81,7 @@ def _settings(resolved: Resolved) -> dict[str, Any]:
         if resolved.provider == "openai":
             out["reasoning_effort"] = resolved.reasoning_effort
         elif resolved.provider == "bedrock" and resolved.additional_request_fields:
-            out["additional_model_request_fields"] = dict(resolved.additional_request_fields)
+            out["additional_model_request_fields"] = copy.deepcopy(dict(resolved.additional_request_fields))
         else:
             raise OverrideError(f"AQ cannot apply reasoning_effort to {resolved.model_id} in LangChain. "
                                 "Leave it out for this model.")
@@ -156,19 +160,28 @@ def _usage_from_dict(usage: Any) -> tuple[Any, Any] | None:
     return tin, tout
 
 
+def _mapping_has_cached_input(meta: Any) -> bool:
+    if not isinstance(meta, Mapping):
+        return False
+    return any(isinstance(meta.get(key), Mapping) and _has_cached_input(meta[key]) for key in ("token_usage", "usage"))
+
+
 def _message_has_cached_input(message: Any) -> bool:
     if isinstance(message, Mapping) and "raw" in message:
         return _message_has_cached_input(message["raw"])
     direct = getattr(message, "usage_metadata", None)
     if isinstance(direct, Mapping) and _has_cached_input(direct):
         return True
-    meta = getattr(message, "response_metadata", None)
-    if isinstance(meta, Mapping):
-        for key in ("token_usage", "usage"):
-            usage = meta.get(key)
-            if isinstance(usage, Mapping) and _has_cached_input(usage):
-                return True
-    return False
+    return _mapping_has_cached_input(getattr(message, "response_metadata", None))
+
+
+def _mapping_usage(meta: Any) -> tuple[Any, Any] | None:
+    if not isinstance(meta, Mapping):
+        return None
+    found = _usage_from_dict(meta.get("token_usage"))
+    if found is None or found == (None, None):
+        found = _usage_from_dict(meta.get("usage")) or found
+    return (None, found[1]) if found is not None and _mapping_has_cached_input(meta) else found
 
 
 def _message_usage(message: Any) -> tuple[Any, Any] | None:
@@ -178,23 +191,52 @@ def _message_usage(message: Any) -> tuple[Any, Any] | None:
     direct = _usage_from_dict(getattr(message, "usage_metadata", None))
     if direct is not None:
         return (None, direct[1]) if _message_has_cached_input(message) else direct
-    meta = getattr(message, "response_metadata", None)
-    if isinstance(meta, Mapping):
-        return _usage_from_dict(meta.get("token_usage") or meta.get("usage"))
-    return None
+    return _mapping_usage(getattr(message, "response_metadata", None))
+
+
+def _llm_usage_with_cache(response: Any) -> tuple[tuple[Any, Any], bool]:
+    """Extract ``((tokens_in, tokens_out), cached_input)`` across an ``LLMResult``."""
+    output = getattr(response, "llm_output", None)
+    cached = _mapping_has_cached_input(output)
+    group_usages: list[tuple[Any, Any] | None] = []
+    for generations in getattr(response, "generations", None) or []:
+        if not generations:
+            continue
+        group_merged: tuple[Any, Any] | None = None
+        for generation in generations:
+            message = getattr(generation, "message", None)
+            cached = cached or _message_has_cached_input(message)
+            found = _message_usage(message)
+            if found is not None:
+                group_merged = found if group_merged is None else _merge_usage(group_merged, found)
+        group_usages.append(group_merged)
+    merged: tuple[Any, Any] | None = None
+    if len(group_usages) == 1:
+        merged = group_usages[0]
+    elif len(group_usages) > 1 and any(g is not None for g in group_usages):
+        ins = [_count(g[0]) if g is not None else None for g in group_usages]
+        outs = [_count(g[1]) if g is not None else None for g in group_usages]
+        merged = (
+            sum(ins) if all(v is not None for v in ins) else None,  # type: ignore[arg-type]
+            sum(outs) if all(v is not None for v in outs) else None,  # type: ignore[arg-type]
+        )
+    mapped = _mapping_usage(output)
+    if mapped is not None:
+        if merged is None:
+            merged = mapped
+        elif merged[0] is None or merged[1] is None:
+            merged = (
+                merged[0] if merged[0] is not None else mapped[0],
+                merged[1] if merged[1] is not None else mapped[1],
+            )
+    if merged is None:
+        return (None, None), cached
+    return ((None, merged[1]) if cached else merged), cached
 
 
 def _llm_usage(response: Any) -> tuple[Any, Any]:
     """Input and output tokens of a LangChain ``LLMResult``, from the message usage or the provider's own."""
-    output = getattr(response, "llm_output", None) or {}
-    out_usage = (output.get("token_usage") or output.get("usage")) if isinstance(output, Mapping) else None
-    out_cached = isinstance(out_usage, Mapping) and _has_cached_input(out_usage)
-    for generations in getattr(response, "generations", None) or []:
-        for generation in generations:
-            found = _message_usage(getattr(generation, "message", None))
-            if found is not None:
-                return (None, found[1]) if out_cached else found
-    return _usage_from_dict(out_usage) or (None, None)
+    return _llm_usage_with_cache(response)[0]
 
 
 def receipt_callback(receipts: CallReceipts, node: str, settings: Resolved | NodeSettings, **extra: Any) -> Any:
@@ -228,13 +270,17 @@ def chat_model(resolved: Resolved, *, node: str | None = None, receipts: CallRec
     settings: Resolved | NodeSettings = resolved.node(node) if node is not None else resolved
     if receipts is not None:
         callback = receipt_callback(receipts, node or MAIN_NODE, settings)
-        extra = {**extra, "callbacks": [*(extra.get("callbacks") or []), callback]}
+        extra = {**extra, "callbacks": _append_callback(extra.get("callbacks"), callback)}
     return _build(settings, extra)
 
 
 def _build(resolved: Resolved | NodeSettings, extra: dict[str, Any]) -> Any:
     prefix = resolved.model_id.split(":", 1)[0].split("/", 1)[0]
-    kwargs = {**chat_model_kwargs(resolved), **extra}
+    base = chat_model_kwargs(resolved)
+    reserved = base.keys() | ({"azure_deployment"} if prefix == "azure_openai" else frozenset())
+    for key in sorted(reserved & extra.keys()):
+        raise TypeError(f"chat_model() got multiple values for keyword argument {key!r}")
+    kwargs = {**base, **extra}
     if prefix == "azure_openai":
         from langchain_openai import AzureChatOpenAI
         kwargs["azure_deployment"] = kwargs.pop("model")
@@ -276,13 +322,19 @@ def _receipt_tokens(receipt: Mapping[str, Any]) -> int | None:
     return None
 
 
+def _merge_token(current: Any, update: Any) -> Any:
+    if update is None:
+        return current
+    cur_count, new_count = _count(current), _count(update)
+    if cur_count is not None and cur_count > 0 and new_count == 0:
+        return current
+    return update
+
+
 def _merge_usage(current: tuple[Any, Any], update: tuple[Any, Any] | None) -> tuple[Any, Any]:
     if update is None:
         return current
-    return (
-        update[0] if update[0] is not None else current[0],
-        update[1] if update[1] is not None else current[1],
-    )
+    return _merge_token(current[0], update[0]), _merge_token(current[1], update[1])
 
 
 def _langchain_runnable_base() -> type[Any]:
@@ -301,30 +353,45 @@ def _append_callback(existing: Any, handler: Any) -> Any:
     return [*(existing or ()), handler]
 
 
+def _record_settings_safe(receipts: CallReceipts, *args: Any, **kwargs: Any) -> None:
+    try:
+        receipts._record_settings(*args, **kwargs)
+    except Exception:
+        _LOG.warning("humax_overrides could not record call receipt", exc_info=True)
+
+
 def _with_capture_callback(
-    inner: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> tuple[tuple[Any, ...], dict[str, Any], list[tuple[Any, Any]] | None]:
+    inner: Any, args: tuple[Any, ...], kwargs: dict[str, Any], *, as_callbacks: bool = False,
+) -> tuple[tuple[Any, ...], dict[str, Any], list[tuple[Any, Any, bool]] | None]:
     """Attach a per-call callback for LangChain ``Runnable`` targets so wrapped outputs preserve token counts."""
+    runnable_base = _langchain_runnable_base()
+    if runnable_base is object or not isinstance(inner, runnable_base):
+        return args, kwargs, None
     try:
         from langchain_core.callbacks import BaseCallbackHandler
-        from langchain_core.runnables import Runnable
     except ImportError:
         return args, kwargs, None
-    if not isinstance(inner, Runnable):
-        return args, kwargs, None
 
-    captured: list[tuple[Any, Any]] = []
+    captured: list[tuple[Any, Any, bool]] = []
 
     class _UsageCapture(BaseCallbackHandler):
         def on_llm_end(self, response: Any, **cb_kwargs: Any) -> None:
-            captured.append(_llm_usage(response))
+            (tin, tout), cached = _llm_usage_with_cache(response)
+            captured.append((tin, tout, cached))
+
+    handler = _UsageCapture()
+    if as_callbacks:
+        if "callbacks" in kwargs:
+            return args, {**kwargs, "callbacks": _append_callback(kwargs["callbacks"], handler)}, captured
+        if len(args) >= 3:
+            return (*args[:2], _append_callback(args[2], handler), *args[3:]), kwargs, captured
+        return args, {**kwargs, "callbacks": _append_callback(None, handler)}, captured
 
     try:
         from langchain_core.runnables.config import ensure_config
     except ImportError:
         ensure_config = None  # type: ignore[assignment]
 
-    handler = _UsageCapture()
     raw_cfg = kwargs["config"] if "config" in kwargs else (args[1] if len(args) >= 2 else None)
     if ensure_config is not None:
         config = dict(ensure_config(raw_cfg if isinstance(raw_cfg, Mapping) else None))
@@ -346,11 +413,14 @@ class _StreamState:
         self._usage: tuple[Any, Any] = (None, None)
         self._cached_input = False
         self._started = False
+        self._closed = False
         self._yielded = False
         self._completed = False
         self._recorded = False
 
     def start(self, *, is_async: bool) -> Any:
+        if self._closed:
+            return None
         if not self._started:
             self._started = True
             raw = self._start_fn(self)
@@ -365,17 +435,20 @@ class _StreamState:
         return chunk
 
     def complete(self) -> None:
-        self._completed = True
+        if not self._closed:
+            self._completed = True
         self._stream = None
         self.record_once()
 
     def close_sync(self) -> None:
+        self._closed = True
         stream, self._stream = self._stream, None
         close = getattr(stream, "close", None)
         if callable(close):
             close()
 
     async def aclose(self) -> None:
+        self._closed = True
         stream, self._stream = self._stream, None
         aclose = getattr(stream, "aclose", None)
         if callable(aclose):
@@ -387,8 +460,12 @@ class _StreamState:
         self._recorded = True
         finish_fn, self._finish_fn = self._finish_fn, None
         if finish_fn is not None:
-            usage = (None, self._usage[1]) if self._cached_input else self._usage
-            finish_fn(self._completed or self._yielded, usage, defer=defer, close_sync=close_sync)
+            usage = ((None, self._usage[1]) if self._cached_input else self._usage) if self._completed else (None, None)
+            try:
+                finish_fn(self._completed or self._yielded, usage,
+                          cached_input=self._cached_input, defer=defer, close_sync=close_sync)
+            except Exception:
+                _LOG.warning("humax_overrides could not record call receipt", exc_info=True)
 
 
 class _SyncStream:
@@ -412,6 +489,8 @@ class _SyncStream:
         except BaseException:
             try:
                 self._state.close_sync()
+            except Exception:
+                _LOG.warning("humax_overrides could not close stream after error", exc_info=True)
             finally:
                 self._state.record_once()
             raise
@@ -427,7 +506,12 @@ class _SyncStream:
         return self
 
     def __exit__(self, *exc: Any) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            if not exc[0]:
+                raise
+            _LOG.warning("humax_overrides could not close stream on exit", exc_info=True)
 
     def __del__(self) -> None:
         try:
@@ -457,6 +541,8 @@ class _AsyncStream:
         except BaseException:
             try:
                 await self._state.aclose()
+            except Exception:
+                _LOG.warning("humax_overrides could not close stream after error", exc_info=True)
             finally:
                 self._state.record_once()
             raise
@@ -472,7 +558,12 @@ class _AsyncStream:
         return self
 
     async def __aexit__(self, *exc: Any) -> None:
-        await self.aclose()
+        try:
+            await self.aclose()
+        except Exception:
+            if not exc[0]:
+                raise
+            _LOG.warning("humax_overrides could not close stream on exit", exc_info=True)
 
     def __del__(self) -> None:
         try:
@@ -487,6 +578,26 @@ def _apply_transforms(model: Any, transforms: tuple[tuple[str, tuple[Any, ...], 
     return model
 
 
+_DERIVE_FALLBACKS = frozenset({
+    "bind_functions", "configurable_fields", "configurable_alternatives",
+    "bind", "with_retry", "with_config", "with_fallbacks",
+    "with_listeners", "with_alisteners", "with_types",
+    "map", "pipe", "assign", "pick", "as_tool",
+})
+_SYNC_GENERATE = frozenset({"generate", "generate_prompt"})
+_ASYNC_GENERATE = frozenset({"agenerate", "agenerate_prompt"})
+_BATCH_FALLBACKS = frozenset({"batch", "abatch", "batch_as_completed", "abatch_as_completed"})
+
+
+def _batch_pairs(inputs: Any, config: Any) -> list[tuple[Any, Any]]:
+    items = list(inputs)
+    if isinstance(config, list):
+        if len(config) != len(items):
+            raise ValueError("config list must match inputs length.")
+        return list(zip(items, config))
+    return [(item, config) for item in items]
+
+
 def _proxy_base() -> type[Any]:
     """Build the shared LangChain chat-model proxy base that records a receipt after each call."""
     runnable_base = _langchain_runnable_base()
@@ -494,6 +605,9 @@ def _proxy_base() -> type[Any]:
     class _ReceiptProxy(runnable_base):  # type: ignore[valid-type,misc]
         def _target(self) -> tuple[Any, Resolved | NodeSettings, Mapping[str, Any]]:
             raise NotImplementedError
+
+        def _acquire_target(self) -> tuple[Any, Resolved | NodeSettings, Mapping[str, Any], Callable[[], None] | None]:
+            return (*self._target(), None)
 
         def _active(self) -> Any:
             return self._target()[0]
@@ -503,17 +617,27 @@ def _proxy_base() -> type[Any]:
 
         def _record_call(self, settings: Resolved | NodeSettings, *, tokens_in: int | None,
                          tokens_out: int | None, extra: Mapping[str, Any], context: Any = None) -> None:
-            self._receipts._record_settings(settings, self._node, tokens_in=tokens_in,
-                                            tokens_out=tokens_out, extra=extra, context=context)
+            _record_settings_safe(self._receipts, settings, self._node, tokens_in=tokens_in,
+                                  tokens_out=tokens_out, extra=extra, context=context)
 
         def _record_after_call(self, settings: Resolved | NodeSettings, extra: Mapping[str, Any],
-                               captured: list[tuple[Any, Any]] | None,
-                               fallback: tuple[Any, Any], *, context: Any = None) -> None:
+                               captured: list[tuple[Any, Any, bool]] | None,
+                               fallback: tuple[Any, Any], *, cached_input: bool = False,
+                               cached_flags: list[bool] | None = None,
+                               context: Any = None) -> None:
             if captured:
-                for tin, tout in captured:
-                    self._record_call(settings, tokens_in=tin, tokens_out=tout, extra=extra, context=context)
+                if len(captured) == 1 and captured[0][0] is None and captured[0][1] is None:
+                    entry_cached = cached_flags[0] if cached_flags is not None else cached_input
+                    tin = None if (captured[0][2] or entry_cached) else fallback[0]
+                    self._record_call(settings, tokens_in=tin, tokens_out=fallback[1], extra=extra, context=context)
+                    return
+                for idx, (tin, tout, cap_cached) in enumerate(captured):
+                    entry_cached = cached_flags[idx] if cached_flags is not None else cached_input
+                    self._record_call(settings, tokens_in=None if (cap_cached or entry_cached) else tin,
+                                      tokens_out=tout, extra=extra, context=context)
                 return
-            self._record_call(settings, tokens_in=fallback[0], tokens_out=fallback[1], extra=extra, context=context)
+            self._record_call(settings, tokens_in=None if cached_input else fallback[0],
+                              tokens_out=fallback[1], extra=extra, context=context)
 
         def bind_tools(self, *args: Any, **kwargs: Any) -> Any:
             return self._derive("bind_tools", args, kwargs)
@@ -521,28 +645,77 @@ def _proxy_base() -> type[Any]:
         def with_structured_output(self, *args: Any, **kwargs: Any) -> Any:
             return self._derive("with_structured_output", args, kwargs)
 
+        def _batch_as_completed(self, inputs: Any, config: Any = None, *, return_exceptions: bool = False,
+                                **kwargs: Any) -> Any:
+            for idx, (item, cfg) in enumerate(_batch_pairs(inputs, config)):
+                try:
+                    yield idx, (self.invoke(item, config=cfg, **kwargs) if cfg is not None else self.invoke(item, **kwargs))
+                except Exception as exc:
+                    if not return_exceptions:
+                        raise
+                    yield idx, exc
+
+        async def _abatch_as_completed(self, inputs: Any, config: Any = None, *, return_exceptions: bool = False,
+                                       **kwargs: Any) -> Any:
+            for idx, (item, cfg) in enumerate(_batch_pairs(inputs, config)):
+                try:
+                    yield idx, await (self.ainvoke(item, config=cfg, **kwargs) if cfg is not None
+                                      else self.ainvoke(item, **kwargs))
+                except Exception as exc:
+                    if not return_exceptions:
+                        raise
+                    yield idx, exc
+
+        def _batch(self, *args: Any, **kwargs: Any) -> list[Any]:
+            return [item for _, item in self._batch_as_completed(*args, **kwargs)]
+
+        async def _abatch(self, *args: Any, **kwargs: Any) -> list[Any]:
+            return [item async for _, item in self._abatch_as_completed(*args, **kwargs)]
+
         def __getattr__(self, name: str) -> Any:
             if name.startswith("_"):
                 raise AttributeError(name)
+            if name in _DERIVE_FALLBACKS:
+                return lambda *args, **kwargs: self._derive(name, args, kwargs)
+            if name in _SYNC_GENERATE:
+                return lambda *args, **kwargs: self._call_sync(name, args, kwargs, is_generate=True)
+            if name in _ASYNC_GENERATE:
+                async def _async_gen(*args: Any, **kwargs: Any) -> Any:
+                    return await self._call_async(name, args, kwargs, is_generate=True)
+                return _async_gen
+            if name in _BATCH_FALLBACKS:
+                getattr(self._active(), name)
+                return getattr(self, f"_{name}")
             return getattr(self._active(), name)
 
         def _stream_state(self, method: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> _StreamState:
             def start(state: _StreamState) -> Any:
-                inner, settings, receipt_extra = self._target()
                 otel_context = _current_otel_context()
-                call_args, call_kwargs, captured = _with_capture_callback(inner, args, kwargs)
+                inner, settings, receipt_extra, release = self._acquire_target()
+                try:
+                    call_args, call_kwargs, captured = _with_capture_callback(inner, args, kwargs)
+                except BaseException:
+                    if release is not None:
+                        release()
+                    raise
 
-                def finish(ran: bool, usage: tuple[Any, Any], *, defer: bool = False, close_sync: bool = False) -> None:
+                def finish(ran: bool, usage: tuple[Any, Any], *, cached_input: bool = False,
+                           defer: bool = False, close_sync: bool = False) -> None:
                     def commit() -> None:
                         try:
                             if close_sync:
                                 state.close_sync()
                         finally:
-                            if ran or captured:
-                                self._record_after_call(settings, receipt_extra, captured, usage, context=otel_context)
+                            try:
+                                if ran or captured:
+                                    self._record_after_call(settings, receipt_extra, captured, usage,
+                                                            cached_input=cached_input, context=otel_context)
+                            finally:
+                                if release is not None:
+                                    release()
 
                     if defer:
-                        if ran or captured or close_sync:
+                        if ran or captured or close_sync or release is not None:
                             self._receipts._defer(commit)
                     else:
                         commit()
@@ -552,33 +725,67 @@ def _proxy_base() -> type[Any]:
 
             return _StreamState(start)
 
-        def invoke(self, *args: Any, **kwargs: Any) -> Any:
-            inner, settings, receipt_extra = self._target()
-            call_args, call_kwargs, captured = _with_capture_callback(inner, args, kwargs)
-            result = None
-            succeeded = False
+        def _finish_call(self, settings: Resolved | NodeSettings, extra: Mapping[str, Any],
+                         captured: list[tuple[Any, Any, bool]] | None, result: Any, *,
+                         succeeded: bool, is_generate: bool, release: Callable[[], None] | None) -> None:
             try:
-                result = inner.invoke(*call_args, **call_kwargs)
+                if succeeded or captured:
+                    cached_flags: list[bool] | None = None
+                    if not succeeded:
+                        fallback, cached = (None, None), False
+                    elif is_generate:
+                        fallback, cached = _llm_usage_with_cache(result)
+                        generations = getattr(result, "generations", None) or []
+                        if captured and len(captured) == len(generations):
+                            group_flags = [
+                                any(_message_has_cached_input(getattr(g, "message", None)) for g in group)
+                                for group in generations
+                            ]
+                            output_cached = _mapping_has_cached_input(getattr(result, "llm_output", None))
+                            any_reported = any(flag or cap[2] for flag, cap in zip(group_flags, captured))
+                            broadcast_out = output_cached and not any_reported
+                            cached_flags = [flag or broadcast_out for flag in group_flags]
+                    else:
+                        fallback, cached = _message_usage(result) or (None, None), _message_has_cached_input(result)
+                        if captured and len(captured) > 1:
+                            cached_flags = [False] * (len(captured) - 1) + [cached]
+                    self._record_after_call(settings, extra, captured, fallback, cached_input=cached,
+                                            cached_flags=cached_flags)
+            finally:
+                if release is not None:
+                    release()
+
+        def _call_sync(self, method: str, args: tuple[Any, ...], kwargs: dict[str, Any], *,
+                       is_generate: bool = False) -> Any:
+            inner, settings, receipt_extra, release = self._acquire_target()
+            captured, result, succeeded = None, None, False
+            try:
+                call_args, call_kwargs, captured = _with_capture_callback(inner, args, kwargs, as_callbacks=is_generate)
+                result = getattr(inner, method)(*call_args, **call_kwargs)
                 succeeded = True
                 return result
             finally:
-                if succeeded or captured:
-                    fallback = (_message_usage(result) if succeeded else None) or (None, None)
-                    self._record_after_call(settings, receipt_extra, captured, fallback)
+                self._finish_call(settings, receipt_extra, captured, result,
+                                  succeeded=succeeded, is_generate=is_generate, release=release)
+
+        async def _call_async(self, method: str, args: tuple[Any, ...], kwargs: dict[str, Any], *,
+                              is_generate: bool = False) -> Any:
+            inner, settings, receipt_extra, release = self._acquire_target()
+            captured, result, succeeded = None, None, False
+            try:
+                call_args, call_kwargs, captured = _with_capture_callback(inner, args, kwargs, as_callbacks=is_generate)
+                result = await getattr(inner, method)(*call_args, **call_kwargs)
+                succeeded = True
+                return result
+            finally:
+                self._finish_call(settings, receipt_extra, captured, result,
+                                  succeeded=succeeded, is_generate=is_generate, release=release)
+
+        def invoke(self, *args: Any, **kwargs: Any) -> Any:
+            return self._call_sync("invoke", args, kwargs)
 
         async def ainvoke(self, *args: Any, **kwargs: Any) -> Any:
-            inner, settings, receipt_extra = self._target()
-            call_args, call_kwargs, captured = _with_capture_callback(inner, args, kwargs)
-            result = None
-            succeeded = False
-            try:
-                result = await inner.ainvoke(*call_args, **call_kwargs)
-                succeeded = True
-                return result
-            finally:
-                if succeeded or captured:
-                    fallback = (_message_usage(result) if succeeded else None) or (None, None)
-                    self._record_after_call(settings, receipt_extra, captured, fallback)
+            return await self._call_async("ainvoke", args, kwargs)
 
         def stream(self, *args: Any, **kwargs: Any) -> Any:
             return _SyncStream(self._stream_state("stream", args, kwargs))
@@ -642,6 +849,20 @@ class _StepdownState:
         self.lock = threading.RLock()
         self.models: dict[bool, Any] = {}
         self.stepdown_turn: int | None = None
+        self.in_flight = {True: 0, False: 0}
+
+    def track(self, strong: bool) -> Callable[[], None]:
+        self.in_flight[strong] += 1
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            with self.lock:
+                if not released:
+                    released = True
+                    self.in_flight[strong] -= 1
+
+        return release
 
     def model_for(self, strong: bool) -> Any:
         model = self.models.get(strong)
@@ -703,43 +924,47 @@ def _stepdown_model(resolved: Resolved, receipts: CallReceipts, routing: Routing
             if extra.get("routing_step") == "cheap_stepdown":
                 self._receipts._drain()
                 with self._lock:
-                    self._receipts._record_settings(
-                        settings, self._node, tokens_in=tokens_in, tokens_out=tokens_out,
+                    _record_settings_safe(
+                        self._receipts, settings, self._node, tokens_in=tokens_in, tokens_out=tokens_out,
                         on_index=self._set_turn, extra=extra, context=context, drain=False,
                     )
                 return
-            self._receipts._record_settings(
-                settings, self._node, tokens_in=tokens_in, tokens_out=tokens_out, extra=extra, context=context,
+            _record_settings_safe(
+                self._receipts, settings, self._node, tokens_in=tokens_in, tokens_out=tokens_out, extra=extra,
+                context=context,
             )
 
-        def _target(self) -> tuple[Any, Resolved | NodeSettings, dict[str, Any]]:
+        def _pick(self, strong: bool, extra_meta: dict[str, Any], *, commit: bool) -> Any:
+            model = self._model_for(strong)
+            release = self._state.track(strong) if commit else None
+            return model, (state.strong_settings if strong else state.cheap_settings), extra_meta, release
+
+        def _select_target(self, *, commit: bool) -> Any:
             while True:
                 self._receipts._drain()
                 with self._lock:
-                    if self._state.stepdown_turn is not None:
-                        return (
-                            self._model_for(False),
-                            state.cheap_settings,
-                            {"routing_mode": routing.mode, "routing_step": "cheap_stepdown"},
-                        )
+                    if self._state.stepdown_turn is not None or self._state.in_flight[False]:
+                        return self._pick(False, {"routing_mode": routing.mode, "routing_step": "cheap_stepdown"},
+                                          commit=commit)
                     existing, has_pending = self._receipts._snapshot()
                     if has_pending and not self._receipts._is_draining():
                         continue
                     index = len(existing)
                     prev_tokens = 0 if index == 0 else _receipt_tokens(existing[-1])
                     decision = stepdown_allowed(index, prev_tokens, routing)
-                    if decision.allowed:
-                        return (
-                            self._model_for(False),
-                            state.cheap_settings,
-                            {"routing_mode": routing.mode, "routing_step": decision.routing_step},
-                        )
-                    return (
-                        self._model_for(True),
-                        state.strong_settings,
-                        {"routing_mode": routing.mode, "routing_step": decision.routing_step,
-                         "stepdown_reason": decision.reason},
-                    )
+                    if decision.allowed and not self._state.in_flight[True]:
+                        return self._pick(False, {"routing_mode": routing.mode, "routing_step": decision.routing_step},
+                                          commit=commit)
+                    step = "strong_prefix" if decision.allowed else decision.routing_step
+                    reason = "unknown_tokens" if decision.allowed else decision.reason
+                    return self._pick(True, {"routing_mode": routing.mode, "routing_step": step,
+                                             "stepdown_reason": reason}, commit=commit)
+
+        def _target(self) -> tuple[Any, Resolved | NodeSettings, dict[str, Any]]:
+            return self._select_target(commit=False)[:3]
+
+        def _acquire_target(self) -> tuple[Any, Resolved | NodeSettings, dict[str, Any], Callable[[], None] | None]:
+            return self._select_target(commit=True)
 
     return StepdownModel()
 
@@ -763,11 +988,18 @@ def _score(check: Callable[[Any], Any], result: Any) -> float | None:
 
 def _invoke_graph(graph: Any, prompt: Any) -> Any:
     """Run a compiled LangGraph graph (``.invoke``) or a plain callable with ``prompt``."""
-    if callable(getattr(graph, "invoke", None)):
-        return graph.invoke(prompt)
-    if callable(graph):
-        return graph(prompt)
-    raise TypeError("build_graph must return a callable or an object with an invoke method.")
+    invoke = getattr(graph, "invoke", None)
+    target = invoke if callable(invoke) else (graph if callable(graph) else None)
+    if target is None:
+        raise TypeError("build_graph must return a callable or an object with an invoke method.")
+    if inspect.iscoroutinefunction(target):
+        raise TypeError("build_graph must return a synchronous callable or invoke method.")
+    result = target(prompt)
+    if inspect.isawaitable(result):
+        if inspect.iscoroutine(result):
+            result.close()
+        raise TypeError("build_graph must return a synchronous callable or invoke method.")
+    return result
 
 
 def cheap_first(resolved: Resolved, receipts: CallReceipts, build_graph: Callable[[Any], Any], prompt: Any,
@@ -794,15 +1026,19 @@ def cheap_first(resolved: Resolved, receipts: CallReceipts, build_graph: Callabl
     cheap = resolved.routed_settings(routing.cheap_model_id)
     cheap_model = _receipt_model(_make_model(cheap, model_factory, extra), receipts, MAIN_NODE, cheap,
                                  routing_step="cheap", escalated=False)
-    result = _invoke_graph(build_graph(cheap_model), prompt)
-    score = _score(check, result)
-    if score is not None and score >= routing.threshold:  # type: ignore[operator]
-        return result, RoutedAnswer(False, score, routing.cheap_model_id, routing.mode)
-    strong = resolved.routed_settings(routing.strong_model_id)
-    strong_model = _receipt_model(_make_model(strong, model_factory, extra), receipts, MAIN_NODE, strong,
-                                  routing_step="strong", escalated=True)
-    result = _invoke_graph(build_graph(strong_model), prompt)
-    return result, RoutedAnswer(True, score, routing.strong_model_id, routing.mode)
+    try:
+        result = _invoke_graph(build_graph(cheap_model), prompt)
+        receipts._drain()
+        score = _score(check, result)
+        if score is not None and score >= routing.threshold:  # type: ignore[operator]
+            return result, RoutedAnswer(False, score, routing.cheap_model_id, routing.mode)
+        strong = resolved.routed_settings(routing.strong_model_id)
+        strong_model = _receipt_model(_make_model(strong, model_factory, extra), receipts, MAIN_NODE, strong,
+                                      routing_step="strong", escalated=True)
+        result = _invoke_graph(build_graph(strong_model), prompt)
+        return result, RoutedAnswer(True, score, routing.strong_model_id, routing.mode)
+    finally:
+        receipts._drain()
 
 
 def strong_first_stepdown(resolved: Resolved, receipts: CallReceipts, build_graph: Callable[[Any], Any], prompt: Any,

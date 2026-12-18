@@ -25,6 +25,34 @@ try:
 except ImportError:  # pragma: no cover - optional runtime dependency
     httpx = None  # type: ignore[assignment]
 
+try:
+    import httpx2
+except ImportError:  # pragma: no cover - optional runtime dependency
+    httpx2 = None  # type: ignore[assignment]
+
+
+def _http_modules() -> tuple[Any, ...]:
+    return tuple(dict.fromkeys(m for m in (httpx, httpx2) if m is not None))
+
+
+def _match_client(obj: Any) -> tuple[Any, bool] | None:
+    for mod in _http_modules():
+        if isinstance(obj, mod.AsyncClient):
+            return mod, True
+        if isinstance(obj, mod.Client):
+            return mod, False
+    return None
+
+
+def _module_for_request(request: Any) -> Any:
+    mods = _http_modules()
+    for mod in mods:
+        if isinstance(request, mod.Request):
+            return mod
+    if mods:
+        return mods[0]
+    raise ImportError("httpx or httpx2 is required to build HTTP requests.")
+
 __all__ = [
     "AsyncFailOpenTransport", "BreakerTicket", "CircuitBreaker", "DEFAULT_CONNECT_TIMEOUT_S",
     "DEFAULT_COOLDOWN_S", "DEFAULT_FAILURE_THRESHOLD", "ENV_PROXY_URL", "ENV_ROUTING",
@@ -64,7 +92,7 @@ _BREAKERS: dict[tuple[str, str, int | None], CircuitBreaker] = {}
 
 
 def get_route_metadata(obj: Any) -> RouteEvent | None:
-    """Return :class:`RouteEvent` attached to an ``httpx.Response`` or call result, if any."""
+    """Return :class:`RouteEvent` attached to an ``httpx``/``httpx2`` response or call result, if any."""
     ext = getattr(obj, "extensions", None)
     if isinstance(ext, Mapping) and isinstance(ext.get("aq_route"), RouteEvent):
         return ext["aq_route"]
@@ -130,20 +158,20 @@ def _classify_error_response(status_code: int, headers: Any) -> str | None:
 
 
 def _classify_single_exception(exc: BaseException) -> tuple[bool, str | None]:
-    if httpx is not None:
-        if isinstance(exc, httpx.ConnectTimeout):
+    for mod in _http_modules():
+        if isinstance(exc, mod.ConnectTimeout):
             return False, "connect_timeout"
-        if isinstance(exc, httpx.ConnectError):
+        if isinstance(exc, mod.ConnectError):
             return False, "connect_error"
-        if isinstance(exc, httpx.TimeoutException):
+        if isinstance(exc, mod.TimeoutException):
             return False, "header_timeout"
-        if isinstance(exc, httpx.ProxyError):
+        if isinstance(exc, mod.ProxyError):
             return False, "proxy_error"
-        if isinstance(exc, httpx.RemoteProtocolError):
+        if isinstance(exc, mod.RemoteProtocolError):
             return False, "remote_protocol_error"
-        if isinstance(exc, httpx.ReadError):
+        if isinstance(exc, mod.ReadError):
             return False, "read_error"
-        if isinstance(exc, httpx.WriteError):
+        if isinstance(exc, mod.WriteError):
             return False, "write_error"
     for obj in (getattr(exc, "response", None), exc):
         if obj is not None:
@@ -337,12 +365,13 @@ class _FailOpenCore:
         failure_threshold: int = DEFAULT_FAILURE_THRESHOLD, cooldown_s: float = DEFAULT_COOLDOWN_S,
         breaker: CircuitBreaker | None = None, proxy_headers: Mapping[str, str] | None = None,
         on_route: Callable[[RouteEvent], None] | None = None, env: Mapping[str, str] | None = None,
-        span: Any = None, clock: Callable[[], float] | None = None,
+        span: Any = None, clock: Callable[[], float] | None = None, http_module: Any = None,
     ) -> None:
         if isinstance(connect_timeout_s, bool) or connect_timeout_s <= 0:
             raise ValueError("connect_timeout_s must be > 0.")
         if header_timeout_s is not None and (isinstance(header_timeout_s, bool) or header_timeout_s <= 0):
             raise ValueError("header_timeout_s must be > 0 when provided.")
+        self._http = http_module
         self.proxy_base_url, self.local_off = _resolve_proxy_config(proxy_base_url, env)
         self.direct_base_url = direct_base_url.strip() if isinstance(direct_base_url, str) and direct_base_url.strip() else None
         self.connect_timeout_s, self.header_timeout_s = float(connect_timeout_s), (float(header_timeout_s) if header_timeout_s is not None else None)
@@ -419,7 +448,8 @@ class _FailOpenCore:
         return res
 
     def build_request(self, request: Any, target_url: str, *, is_proxy: bool) -> Any:
-        url = httpx.URL(target_url)
+        http_mod = self._http or _module_for_request(request)
+        url = http_mod.URL(target_url)
         headers, ext = request.headers.copy(), dict(request.extensions)
         headers["host"] = url.netloc.decode("ascii")
         if is_proxy:
@@ -429,7 +459,7 @@ class _FailOpenCore:
             if self.header_timeout_s is not None:
                 t["read"] = self.header_timeout_s if t.get("read") is None else min(float(t["read"]), self.header_timeout_s)
             ext["timeout"] = t
-        return httpx.Request(request.method, url, headers=headers, stream=request.stream, extensions=ext)
+        return http_mod.Request(request.method, url, headers=headers, stream=request.stream, extensions=ext)
 
     def emit(self, route_path: RoutePath, fallback_reason: str | None = None, *, proxy_url: str | None = None,
              direct_url: str | None = None, status_code: int | None = None, target_obj: Any = None) -> RouteEvent:
@@ -455,13 +485,17 @@ class _FallbackAsyncStream:
     pass
 
 
-_SyncTransportBase = httpx.BaseTransport if httpx is not None else object
-_AsyncTransportBase = httpx.AsyncBaseTransport if httpx is not None else object
-_SyncStreamBase = httpx.SyncByteStream if httpx is not None else _FallbackSyncStream
-_AsyncStreamBase = httpx.AsyncByteStream if httpx is not None else _FallbackAsyncStream
+_HTTP_MODULES = _http_modules()
+_DEFAULT_HTTP = _HTTP_MODULES[0] if _HTTP_MODULES else None
+_SyncTransportBase = _DEFAULT_HTTP.BaseTransport if _DEFAULT_HTTP is not None else object
+_AsyncTransportBase = _DEFAULT_HTTP.AsyncBaseTransport if _DEFAULT_HTTP is not None else object
+_SyncStreamBase = _DEFAULT_HTTP.SyncByteStream if _DEFAULT_HTTP is not None else _FallbackSyncStream
+_AsyncStreamBase = _DEFAULT_HTTP.AsyncByteStream if _DEFAULT_HTTP is not None else _FallbackAsyncStream
+_SYNC_TRANSPORT_BASES = tuple(dict.fromkeys(m.BaseTransport for m in _HTTP_MODULES)) or (_SyncTransportBase,)
+_ASYNC_TRANSPORT_BASES = tuple(dict.fromkeys(m.AsyncBaseTransport for m in _HTTP_MODULES)) or (_AsyncTransportBase,)
 
 
-class _PrefixedStream(_SyncStreamBase, _AsyncStreamBase):
+class _PrefixedStreamMixin:
     def __init__(self, first: bytes, rest: Any, resp: Any) -> None:
         self._first: bytes | None = first
         self._rest, self._resp = rest, resp
@@ -490,12 +524,36 @@ class _PrefixedStream(_SyncStreamBase, _AsyncStreamBase):
         await self._resp.aclose()
 
 
+class _PrefixedStream(_PrefixedStreamMixin, _SyncStreamBase, _AsyncStreamBase):
+    pass
+
+
+def _build_prefixed_stream_classes() -> dict[Any, type[_PrefixedStreamMixin]]:
+    classes: dict[Any, type[_PrefixedStreamMixin]] = {_DEFAULT_HTTP: _PrefixedStream} if _DEFAULT_HTTP is not None else {}
+    for mod in _HTTP_MODULES:
+        if mod not in classes:
+            bases = tuple(dict.fromkeys((_PrefixedStreamMixin, mod.SyncByteStream, mod.AsyncByteStream)))
+            classes[mod] = type(f"_PrefixedStream_{mod.__name__}", bases, {})
+    return classes
+
+
+_PREFIXED_STREAM_CLASSES = _build_prefixed_stream_classes()
+
+
+def _make_prefixed_stream(http_mod: Any, first: bytes, rest: Any, resp: Any) -> Any:
+    cls = _PREFIXED_STREAM_CLASSES.get(http_mod)
+    if cls is None:
+        bases = tuple(dict.fromkeys((_PrefixedStreamMixin, http_mod.SyncByteStream, http_mod.AsyncByteStream)))
+        cls = _PREFIXED_STREAM_CLASSES.setdefault(http_mod, type(f"_PrefixedStream_{http_mod.__name__}", bases, {}))
+    return cls(first, rest, resp)
+
+
 def _should_peek(method: str, status: int) -> bool:
     return method.upper() != "HEAD" and 200 <= status < 400 and status not in _NO_BODY_STATUSES
 
 
-def _committed(resp: Any, stream: Any) -> Any:
-    return httpx.Response(resp.status_code, headers=resp.headers, stream=stream, extensions=dict(resp.extensions))
+def _committed(resp: Any, stream: Any, http_mod: Any) -> Any:
+    return http_mod.Response(resp.status_code, headers=resp.headers, stream=stream, extensions=dict(resp.extensions))
 
 
 def _effective_header_timeout(request: Any, header_timeout_s: float | None) -> float | None:
@@ -517,7 +575,7 @@ def _restore_read_timeout(proxy_req: Any, orig_request: Any) -> None:
 
 
 @contextmanager
-def _bounded_first_byte_read(resp: Any, proxy_req: Any, deadline: float | None, *, is_async: bool) -> Iterator[bool]:
+def _bounded_first_byte_read(resp: Any, proxy_req: Any, deadline: float | None, *, is_async: bool, http_mod: Any) -> Iterator[bool]:
     """Clamp ``network_stream.read`` to ``deadline`` only while awaiting byte 1."""
     if deadline is None or resp.extensions.get("http_version") == b"HTTP/2":
         yield False
@@ -534,14 +592,14 @@ def _bounded_first_byte_read(resp: Any, proxy_req: Any, deadline: float | None, 
         async def _bounded_read(max_bytes: int, timeout: float | None = None) -> bytes:
             rem = deadline - time.monotonic()
             if rem <= 0:
-                raise httpx.ReadTimeout("Timed out waiting for first response byte", request=proxy_req)
+                raise http_mod.ReadTimeout("Timed out waiting for first response byte", request=proxy_req)
             eff = rem if timeout is None else min(timeout, rem)
             return await orig_read(max_bytes, timeout=eff)
     else:
         def _bounded_read(max_bytes: int, timeout: float | None = None) -> bytes:
             rem = deadline - time.monotonic()
             if rem <= 0:
-                raise httpx.ReadTimeout("Timed out waiting for first response byte", request=proxy_req)
+                raise http_mod.ReadTimeout("Timed out waiting for first response byte", request=proxy_req)
             eff = rem if timeout is None else min(timeout, rem)
             return orig_read(max_bytes, timeout=eff)
     try:
@@ -558,7 +616,7 @@ def _bounded_first_byte_read(resp: Any, proxy_req: Any, deadline: float | None, 
             delattr(ns, "read")
 
 
-async def _anext_nonempty_with_deadline(aiter: Any, deadline: float, request: Any) -> bytes | None:
+async def _anext_nonempty_with_deadline(aiter: Any, deadline: float, request: Any, *, http_mod: Any) -> bytes | None:
     try:
         import anyio
     except ImportError:
@@ -566,7 +624,7 @@ async def _anext_nonempty_with_deadline(aiter: Any, deadline: float, request: An
     while True:
         rem = deadline - time.monotonic()
         if rem <= 0:
-            raise httpx.ReadTimeout("Timed out waiting for first response byte", request=request)
+            raise http_mod.ReadTimeout("Timed out waiting for first response byte", request=request)
         try:
             if anyio is not None:
                 with anyio.fail_after(rem):
@@ -576,31 +634,61 @@ async def _anext_nonempty_with_deadline(aiter: Any, deadline: float, request: An
         except StopAsyncIteration:
             return None
         except (TimeoutError, asyncio.TimeoutError) as exc:
-            raise httpx.ReadTimeout("Timed out waiting for first response byte", request=request) from exc
+            raise http_mod.ReadTimeout("Timed out waiting for first response byte", request=request) from exc
         if chunk:
             return chunk
 
 
+def _module_for_transport(transport: Any) -> Any:
+    if transport is None:
+        return None
+    if isinstance(transport, _BaseFailOpenTransport):
+        return transport._http
+    matched = [m for m in _http_modules() if isinstance(transport, (m.BaseTransport, m.AsyncBaseTransport))]
+    return matched[0] if len(matched) == 1 else None
+
+
+def _resolve_http_module(http_module: Any, *transports: Any, owner: str) -> Any:
+    mods = _http_modules()
+    if http_module is not None:
+        if not any(http_module is m for m in mods):
+            raise ValueError(f"http_module must be an installed httpx or httpx2 module, got {http_module!r}.")
+        for tr in transports:
+            tr_mod = _module_for_transport(tr)
+            if tr_mod is not None and tr_mod is not http_module:
+                raise TypeError(f"Cannot use a {tr_mod.__name__} transport with {owner} configured for {http_module.__name__}.")
+        return http_module
+    detected = tuple(dict.fromkeys(m for tr in transports if (m := _module_for_transport(tr)) is not None))
+    if len(detected) > 1:
+        raise TypeError(f"Cannot mix httpx and httpx2 transports in {owner}.")
+    if detected:
+        return detected[0]
+    if mods:
+        return mods[0]
+    raise ImportError(f"httpx or httpx2 is required to use {owner}.")
+
+
 class _BaseFailOpenTransport:
-    def __init__(self, *, proxy_transport: Any = None, direct_transport: Any = None, transport: Any = None, **core_kwargs: Any) -> None:
-        if httpx is None:
-            raise ImportError(f"httpx is required to use {type(self).__name__}.")
+    def __init__(self, *, proxy_transport: Any = None, direct_transport: Any = None, transport: Any = None,
+                 http_module: Any = None, **core_kwargs: Any) -> None:
+        self._http = _resolve_http_module(http_module, proxy_transport, direct_transport, transport, owner=type(self).__name__)
         resolved_proxy, local_off, snap_env = _snapshot_proxy_config(core_kwargs.get("proxy_base_url"), core_kwargs.get("env"))
         snapped = {**core_kwargs, "proxy_base_url": resolved_proxy, "env": snap_env}
         if resolved_proxy is not None and not local_off:
             snapped["direct_base_url"] = _require_direct_base_url(core_kwargs.get("direct_base_url"))
-        self.core = _FailOpenCore(**snapped)
-        cls = httpx.AsyncHTTPTransport if isinstance(self, AsyncFailOpenTransport) else httpx.HTTPTransport
+        self.core = _FailOpenCore(**snapped, http_module=self._http)
+        cls = self._http.AsyncHTTPTransport if isinstance(self, AsyncFailOpenTransport) else self._http.HTTPTransport
         self.proxy_transport, self.direct_transport = proxy_transport or transport or cls(), direct_transport or transport or cls()
         self._close_proxy, self._close_direct = True, True
 
 
-class FailOpenTransport(_BaseFailOpenTransport, _SyncTransportBase):
-    """Synchronous ``httpx`` transport failing open from proxy to direct before byte 1."""
+class FailOpenTransport(_BaseFailOpenTransport, *_SYNC_TRANSPORT_BASES):
+    """Synchronous ``httpx``/``httpx2`` transport failing open from proxy to direct before byte 1."""
 
     def handle_request(self, request: Any) -> Any:
+        http_mod = self._http
         def try_proxy(proxy_url: str) -> tuple[int, Any]:
-            if not isinstance(request.stream, httpx.ByteStream):
+            if not isinstance(request.stream, http_mod.ByteStream):
                 request.read()
             proxy_req = self.core.build_request(request, proxy_url, is_proxy=True)
             eff_header_timeout = _effective_header_timeout(request, self.core.header_timeout_s)
@@ -613,13 +701,13 @@ class FailOpenTransport(_BaseFailOpenTransport, _SyncTransportBase):
                 if (reason := _classify_error_response(resp.status_code, resp.headers)) is not None:
                     raise _ProxyFallback(reason)
                 if _should_peek(request.method, resp.status_code):
-                    with _bounded_first_byte_read(resp, proxy_req, deadline, is_async=False):
+                    with _bounded_first_byte_read(resp, proxy_req, deadline, is_async=False, http_mod=http_mod):
                         it = iter(resp.stream)
                         for chunk in it:
                             if chunk:
-                                return resp.status_code, _committed(resp, _PrefixedStream(chunk, it, resp))
+                                return resp.status_code, _committed(resp, _make_prefixed_stream(http_mod, chunk, it, resp), http_mod)
                     resp.close()
-                    return resp.status_code, _committed(resp, httpx.ByteStream(b""))
+                    return resp.status_code, _committed(resp, http_mod.ByteStream(b""), http_mod)
                 return resp.status_code, resp
             except Exception:
                 resp.close()
@@ -636,12 +724,13 @@ class FailOpenTransport(_BaseFailOpenTransport, _SyncTransportBase):
             self.direct_transport.close()
 
 
-class AsyncFailOpenTransport(_BaseFailOpenTransport, _AsyncTransportBase):
-    """Asynchronous ``httpx`` transport failing open from proxy to direct before byte 1."""
+class AsyncFailOpenTransport(_BaseFailOpenTransport, *_ASYNC_TRANSPORT_BASES):
+    """Asynchronous ``httpx``/``httpx2`` transport failing open from proxy to direct before byte 1."""
 
     async def handle_async_request(self, request: Any) -> Any:
+        http_mod = self._http
         async def try_proxy(proxy_url: str) -> tuple[int, Any]:
-            if not isinstance(request.stream, httpx.ByteStream):
+            if not isinstance(request.stream, http_mod.ByteStream):
                 await request.aread()
             proxy_req = self.core.build_request(request, proxy_url, is_proxy=True)
             eff_header_timeout = _effective_header_timeout(request, self.core.header_timeout_s)
@@ -654,18 +743,18 @@ class AsyncFailOpenTransport(_BaseFailOpenTransport, _AsyncTransportBase):
                 if (reason := _classify_error_response(resp.status_code, resp.headers)) is not None:
                     raise _ProxyFallback(reason)
                 if _should_peek(request.method, resp.status_code):
-                    with _bounded_first_byte_read(resp, proxy_req, deadline, is_async=True) as bounded_ns:
+                    with _bounded_first_byte_read(resp, proxy_req, deadline, is_async=True, http_mod=http_mod) as bounded_ns:
                         aiter = resp.stream.__aiter__()
-                        if deadline is not None and not is_h2 and not bounded_ns and not isinstance(resp.stream, httpx.ByteStream):
-                            chunk = await _anext_nonempty_with_deadline(aiter, deadline, proxy_req)
+                        if deadline is not None and not is_h2 and not bounded_ns and not isinstance(resp.stream, http_mod.ByteStream):
+                            chunk = await _anext_nonempty_with_deadline(aiter, deadline, proxy_req, http_mod=http_mod)
                             if chunk is not None:
-                                return resp.status_code, _committed(resp, _PrefixedStream(chunk, aiter, resp))
+                                return resp.status_code, _committed(resp, _make_prefixed_stream(http_mod, chunk, aiter, resp), http_mod)
                         else:
                             async for chunk in aiter:
                                 if chunk:
-                                    return resp.status_code, _committed(resp, _PrefixedStream(chunk, aiter, resp))
+                                    return resp.status_code, _committed(resp, _make_prefixed_stream(http_mod, chunk, aiter, resp), http_mod)
                     await resp.aclose()
-                    return resp.status_code, _committed(resp, httpx.ByteStream(b""))
+                    return resp.status_code, _committed(resp, http_mod.ByteStream(b""), http_mod)
                 return resp.status_code, resp
             except Exception:
                 await resp.aclose()
@@ -701,12 +790,14 @@ async def acall_with_fail_open(call: Callable[[str], Awaitable[_T]], *, direct_b
     return await _FailOpenCore(direct_base_url=direct_base_url, **core_kwargs).aexecute(direct_base_url, try_proxy, call, rewrite=False)
 
 
-def _resolve_client_proxy_transport(client: Any, proxy_base_url: str | None, cls: type[Any], env: Mapping[str, str] | None) -> Any:
+def _resolve_client_proxy_transport(
+    client: Any, proxy_base_url: str | None, cls: type[Any], env: Mapping[str, str] | None, http_mod: Any,
+) -> Any:
     raw_url, local_off = _resolve_proxy_config(proxy_base_url, env)
     if not raw_url or local_off:
         return None
     try:
-        transport = client._transport_for_url(httpx.URL(raw_url))
+        transport = client._transport_for_url(http_mod.URL(raw_url))
     except Exception:
         return None
     return transport.proxy_transport if isinstance(transport, cls) else transport
@@ -714,16 +805,25 @@ def _resolve_client_proxy_transport(client: Any, proxy_base_url: str | None, cls
 
 def wrap_fail_open(target: Any, proxy_base_url: str | None = None, direct_base_url: str | None = None, *,
                    proxy_transport: Any = None, direct_transport: Any = None, **core_kwargs: Any) -> Any:
-    """One-line wrapper adding fail-open proxy routing to an ``httpx``/SDK client or callable."""
+    """One-line wrapper adding fail-open proxy routing to an ``httpx``/``httpx2``/SDK client or callable."""
     opts = {"proxy_base_url": proxy_base_url, **core_kwargs}
-    if httpx is not None and isinstance(target, (httpx.Client, httpx.AsyncClient)):
-        cls = AsyncFailOpenTransport if isinstance(target, httpx.AsyncClient) else FailOpenTransport
+    if (matched := _match_client(target)) is not None:
+        http_mod, is_async = matched
+        cls = AsyncFailOpenTransport if is_async else FailOpenTransport
+        explicit_http = opts.pop("http_module", None)
+        if explicit_http is not None and explicit_http is not http_mod:
+            raise TypeError(f"Cannot wrap a {http_mod.__name__} client with http_module={explicit_http!r}.")
+        mounts = getattr(target, "_mounts", None)
+        _resolve_http_module(
+            http_mod, proxy_transport, direct_transport, target._transport,
+            *(mounts.values() if isinstance(mounts, dict) else ()), owner=cls.__name__,
+        )
         base = direct_base_url if direct_base_url is not None else (str(target.base_url) or None)
         resolved_proxy, local_off, snap_env = _snapshot_proxy_config(proxy_base_url, core_kwargs.get("env"))
         if resolved_proxy is not None and not local_off:
             base = _require_direct_base_url(base, include_client=True)
-        wrap_opts = {**opts, "proxy_base_url": resolved_proxy, "env": snap_env}
-        resolved_proxy_tr = proxy_transport or _resolve_client_proxy_transport(target, resolved_proxy, cls, snap_env)
+        wrap_opts = {**opts, "proxy_base_url": resolved_proxy, "env": snap_env, "http_module": http_mod}
+        resolved_proxy_tr = proxy_transport or _resolve_client_proxy_transport(target, resolved_proxy, cls, snap_env, http_mod)
         owned: set[int] = set()
 
         def _register_existing(tr: Any) -> None:
@@ -741,7 +841,6 @@ def wrap_fail_open(target: Any, proxy_base_url: str | None = None, direct_base_u
             wrapped._close_proxy, wrapped._close_direct = close_p, close_d
             return wrapped
 
-        mounts = getattr(target, "_mounts", None)
         if isinstance(target._transport, cls):
             _register_existing(target._transport)
         if isinstance(mounts, dict):
@@ -757,7 +856,7 @@ def wrap_fail_open(target: Any, proxy_base_url: str | None = None, direct_base_u
                 if mounted is not None and not isinstance(mounted, cls):
                     mounts[pattern] = _wrap_transport(mounted)
         return target
-    if httpx is not None and isinstance(inner := getattr(target, "_client", None), (httpx.Client, httpx.AsyncClient)):
+    if (inner := getattr(target, "_client", None)) is not None and _match_client(inner) is not None:
         base = direct_base_url if direct_base_url is not None else (str(getattr(target, "base_url", "") or inner.base_url or "") or None)
         wrap_fail_open(inner, direct_base_url=base, proxy_transport=proxy_transport, direct_transport=direct_transport, **opts)
         return target
