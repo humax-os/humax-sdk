@@ -227,7 +227,8 @@ jobs:
       - name: Publish @humax-os/sdk via npm Trusted Publishing
         run: |
           shopt -s nullglob
-          files=(npm-dist/*.tgz)
+          # Keep the ./ prefix. Without it npm reads npm-dist/<file>.tgz as a GitHub user/repo spec and tries git.
+          files=(./npm-dist/*.tgz)
           if [ "${#files[@]}" -ne 1 ]; then
             echo "::error::Expected one package file in npm-dist, found ${#files[@]}."
             exit 1
