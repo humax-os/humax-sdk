@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 from .calls import model_call, tool_call  # noqa: E402
 from .client import Client  # noqa: E402
@@ -73,9 +73,12 @@ def get_dataset(name: str, version: int | None = None) -> dict:
 
     Returns the dataset record plus ``rows``, each row with ``id``, ``input`` and ``expected``.
     """
+    if version is not None and (isinstance(version, bool) or not isinstance(version, int) or version < 1):
+        raise HumaxError("version must be a whole number of 1 or more.",
+                         "Pass a dataset version of 1 or more, or leave it out.")
     c = _client()
     ds = c.dataset(name)
-    number = version or ds["current_version"]
+    number = version if version is not None else ds["current_version"]
     return {**ds, "version": number, "rows": c.rows(ds["id"], number)}
 
 

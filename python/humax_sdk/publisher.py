@@ -460,6 +460,9 @@ def _render_check_summary(state: PrCheckState, safe_result: dict[str, Any] | Non
             parts.append(" · ".join(meta))
     rendered = ""
     if safe_result is not None:
+        raw_cmp = safe_result.get("compare")
+        if state.category != "run_error" and isinstance(raw_cmp, Mapping) and raw_cmp and not isinstance(raw_cmp.get("base"), Mapping):
+            raise _Failure("The aggregate evaluation report is invalid.")
         try:
             rendered = pr_summary(safe_result).strip()
         except (TypeError, ValueError, KeyError, AttributeError):

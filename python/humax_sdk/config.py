@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -16,6 +17,8 @@ FINAL_CHECK_GRANT_HEADER = "X-Humax-Final-Check-Grant"
 # The earlier names still work. The HUMAX_ name wins when both are set.
 LEGACY_ENV = {ENV_KEY: "AQ_API_KEY", ENV_ENDPOINT: "AQ_ENDPOINT", ENV_UI: "AQ_UI_URL", ENV_PROJECT: "AQ_PROJECT"}
 _GITHUB_TOKEN_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_")
+# Reject C0 controls, DEL, C1 controls, and non-ASCII bytes (httpx encodes headers as ASCII).
+INVALID_HEADER_VALUE = re.compile(r"[^\x20-\x7e]")
 
 
 def check_humax_api_key(key: str) -> str:
@@ -26,9 +29,12 @@ def check_humax_api_key(key: str) -> str:
     if not clean or clean.lower().startswith(_GITHUB_TOKEN_PREFIXES) or (gh_env and clean == gh_env):
         raise HumaxError("A GitHub token cannot be sent to Humax OS.",
                          f"Pass a Humax OS API key via api_key or {ENV_KEY}, never GITHUB_TOKEN.", code="github_token_refused")
-    if any(ch in key for ch in ("\r", "\n", "\x00")):
-        raise HumaxError("The Humax OS API key must be a single line without control characters.",
-                         f"Pass a single-line Humax OS API key via api_key or {ENV_KEY}.", code="invalid_api_key")
+    if INVALID_HEADER_VALUE.search(key):
+        raise HumaxError(
+            "The Humax OS API key must contain only single-line printable ASCII characters without control characters.",
+            f"Pass a single-line printable ASCII Humax OS API key via api_key or {ENV_KEY}.",
+            code="invalid_api_key",
+        )
     return clean
 
 
@@ -50,9 +56,11 @@ def resolve_final_check_grant(final_check_grant: str | None = None, *, allow_env
     token = raw.strip()
     if not token:
         return None
-    if any(ch in token for ch in ("\r", "\n", "\x00")):
-        raise HumaxError("The Final check grant token is not valid.",
-                         "Copy the single-line Final check grant token from Humax OS.")
+    if INVALID_HEADER_VALUE.search(raw):
+        raise HumaxError(
+            "The Final check grant token contains invalid characters.",
+            "Copy the single-line printable ASCII Final check grant token from Humax OS.",
+        )
     return token
 
 

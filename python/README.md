@@ -30,10 +30,10 @@ Humax OS server also serves the wheel directly. Replace `https://humax.example.c
 with your Humax OS address:
 
 ```bash
-pip install "humax-sdk @ https://humax.example.com/sdk/humax_sdk-0.1.1-py3-none-any.whl"
-pip install "humax-sdk[langgraph] @ https://humax.example.com/sdk/humax_sdk-0.1.1-py3-none-any.whl"
-pip install "humax-sdk[openai-agents] @ https://humax.example.com/sdk/humax_sdk-0.1.1-py3-none-any.whl"
-pip install "humax-sdk[evidence] @ https://humax.example.com/sdk/humax_sdk-0.1.1-py3-none-any.whl"
+pip install "humax-sdk @ https://humax.example.com/sdk/humax_sdk-0.1.2-py3-none-any.whl"
+pip install "humax-sdk[langgraph] @ https://humax.example.com/sdk/humax_sdk-0.1.2-py3-none-any.whl"
+pip install "humax-sdk[openai-agents] @ https://humax.example.com/sdk/humax_sdk-0.1.2-py3-none-any.whl"
+pip install "humax-sdk[evidence] @ https://humax.example.com/sdk/humax_sdk-0.1.2-py3-none-any.whl"
 ```
 
 Import and CLI:

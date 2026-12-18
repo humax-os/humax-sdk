@@ -1,11 +1,14 @@
 """Neutral ``agent-feedback/v1`` helpers, canonical ``aq.feedback.*`` span attributes, MCP drop-in tool, and JSONL sink."""
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 import os
 import re
 import stat
+import sys
+import tempfile
 import threading
 import uuid
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
@@ -33,16 +36,24 @@ _ALLOWED_TOOL_ARGS = frozenset({"tool", "kind", "observed", "suggested_fix", "in
 _REQUIRED_KEYS = frozenset({"schema_version", "feedback_id", "recorded_at", "kind", "observed", "caller"})
 _ALLOWED_KEYS = _REQUIRED_KEYS | frozenset({"tool", "suggested_fix", "intent", "turn_id", "span_id", "trace_id"})
 _RFC3339_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$")
+_QUOTED_SECRET = "|".join((
+    r'\\"(?:\\\\\\"|\\\\(?!\\")|\\[^"\\\r\n]|[^"\\\r\n])*(?:\\")?',
+    r"\\'(?:\\\\\\'|\\\\(?!\\')|\\[^'\\\r\n]|[^'\\\r\n])*(?:\\')?",
+    r'"(?:\\[^\r\n]|[^"\\\r\n])*"?',
+    r"'(?:\\[^\r\n]|[^'\\\r\n])*'?",
+))
 _SCRUB_PATTERNS = (
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)"), "[REDACTED]"),
-    (re.compile(r"([a-z][a-z0-9+.-]*://)([^\s/@:]*:[^\s/@]+)@", re.IGNORECASE), r"\1[REDACTED]@"),
-    (re.compile(r'(?i:\b(?:Bearer|Authorization\s*[:=]\s*Basic))\s+(?:\\"[^"\r\n\\]*(?:\\"|$)|\\\'[^\'\r\n\\]*(?:\\\'|$)|"[^"\r\n]*(?:"|$)|\'[^\'\r\n]*(?:\'|$)|[^\s"\'\\]+)|\bBasic\s+(?:[A-Za-z0-9+/]{4,}={1,2}|(?=[A-Za-z0-9+/]{8,}\b)[A-Za-z0-9+/]+[A-Z0-9+/][A-Za-z0-9+/]*\b)', re.MULTILINE), "[REDACTED]"),
-    (re.compile(r"(?:(?:humax|aq)_(?:live|test|fcg)_|\bfcg_)[^\s\"'\\]+", re.IGNORECASE), "[REDACTED]"),
+    (re.compile(r"""(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)([^\s/?#"'<>]+)@""", re.IGNORECASE), r"\1[REDACTED]@"),
+    (re.compile(rf"\b(?:Bearer|Authorization\s*[:=]\s*(?:Basic|Token))\s+(?:{_QUOTED_SECRET}|(?:\\[^\s\"'\r\n]|[^\s\"'\\])+)", re.IGNORECASE | re.MULTILINE), "[REDACTED]"),
+    (re.compile(rf"\b(?:x-humax-final-check-grant|x-api-key)[ \t]*[:=][ \t]*(?:{_QUOTED_SECRET}|[^\s&\"'\\]+)", re.IGNORECASE | re.MULTILINE), "[REDACTED]"),
+    (re.compile(r"\b[Bb][Aa][Ss][Ii][Cc]\s+(?:[A-Za-z0-9+/]{4,}={1,2}(?![\w+/=])|(?=[A-Za-z0-9+/]{8,}(?![\w+/=]))[A-Za-z0-9+/][a-z]*[A-Z0-9+/][A-Za-z0-9+/]*(?![\w+/=]))", re.MULTILINE), "[REDACTED]"),
+    (re.compile(r"(?:(?:humax|aq)_(?:live|test)_|\b\w*fcg_)[^\s\"'\\]+", re.IGNORECASE), "[REDACTED]"),
     (re.compile(r"\b(?:AKIA|ASIA|AROA|AIDA|AIPA|ANPA|ANVA|AGPA)[A-Z0-9]{16}\b"), "[REDACTED]"),
     (re.compile(r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+\b|\bAIza[0-9A-Za-z\-_]{20,}\b|\bxox[baprs]-[A-Za-z0-9-]+\b"), "[REDACTED]"),
-    (re.compile(r"(?:eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_=-]*|sk-(?:ant-|proj-|live-|test-)?[\w-]{16,}|x-amz-(?:security-token|signature|credential)\s*[:=]\s*[^\s&\"'\\]+)", re.IGNORECASE), "[REDACTED]"),
+    (re.compile(r"(?:(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_=-]*|sk-(?:ant-|proj-|live-|test-)?[\w-]{16,}|x-amz-(?:security-token|signature|credential)\s*[:=]\s*[^\s&\"'\\]+)", re.IGNORECASE), "[REDACTED]"),
 )
-TOOL_DESCRIPTOR: dict[str, Any] = {
+_TOOL_DESCRIPTOR: dict[str, Any] = {
     "name": TOOL_NAME,
     "description": "Report a bug, confusing behavior, missing capability, or slowness encountered while using tools. Write-only and non-blocking: records scrubbed feedback on the active span or local sink up to the session cap and returns 'recorded', 'capped', or 'ignored' so the turn continues.",
     "inputSchema": {
@@ -59,11 +70,32 @@ TOOL_DESCRIPTOR: dict[str, Any] = {
 }
 
 
+def tool_descriptor() -> dict[str, Any]:
+    """Return a fresh deep copy of the ``send_feedback`` MCP tool descriptor."""
+    return copy.deepcopy(_TOOL_DESCRIPTOR)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "TOOL_DESCRIPTOR":
+        return tool_descriptor()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted([*globals(), "TOOL_DESCRIPTOR"])
+
+
 def scrub_text(text: str, secrets: Sequence[str] = ()) -> str:
     """Strip NUL bytes and redact secrets, tokens, API keys, and embedded URL credentials."""
     cleaned = text.replace("\x00", "")
-    for secret in filter(None, secrets):
-        cleaned = cleaned.replace(secret, "[REDACTED]")
+    if secrets:
+        normalized = sorted(
+            dict.fromkeys(stripped for secret in secrets if secret and (stripped := secret.replace("\x00", ""))),
+            key=len,
+            reverse=True,
+        )
+        for secret in normalized:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
     for pat, repl in _SCRUB_PATTERNS:
         cleaned = pat.sub(repl, cleaned)
     return cleaned
@@ -151,6 +183,54 @@ class FeedbackSink(Protocol):
     def write(self, record: dict[str, Any]) -> None: ...
 
 
+def _allowed_symlink_ancestors() -> set[str]:
+    allowed: set[str] = {"/var", "/tmp", "/etc"} if sys.platform == "darwin" else set()
+    for get_base in (tempfile.gettempdir, Path.home, os.getcwd):
+        try:
+            base = get_base()
+            if not base:
+                continue
+            cur = os.path.abspath(os.fspath(base))
+        except Exception:  # noqa: BLE001 - unavailable default directory still allows explicit paths
+            continue
+        while True:
+            allowed.add(cur)
+            up = os.path.dirname(cur)
+            if up == cur:
+                break
+            cur = up
+    return allowed
+
+
+def _ensure_safe_parent_dir(parent: Path) -> None:
+    """Create missing parent directories top-down, rejecting symlinks outside allowlisted system ancestors."""
+    allowed = _allowed_symlink_ancestors()
+    chain: list[str] = []
+    cur = os.path.abspath(os.fspath(parent))
+    while True:
+        chain.append(cur)
+        up = os.path.dirname(cur)
+        if up == cur:
+            break
+        cur = up
+    for directory in reversed(chain):
+        try:
+            st = os.lstat(directory)
+        except FileNotFoundError:
+            try:
+                os.mkdir(directory, 0o700)
+                continue
+            except FileExistsError:
+                st = os.lstat(directory)
+        if stat.S_ISLNK(st.st_mode):
+            if directory not in allowed:
+                raise OSError("sink parent directory must not be a symlink")
+            if not stat.S_ISDIR(os.stat(directory).st_mode):
+                raise OSError("sink parent path is not a directory")
+        elif not stat.S_ISDIR(st.st_mode):
+            raise OSError("sink parent path is not a directory")
+
+
 class FileFeedbackSink:
     """Write-only local JSON Lines (``.jsonl``) sink with ``O_APPEND`` + ``O_NOFOLLOW`` + ``flock`` + ``0o600``."""
 
@@ -165,7 +245,8 @@ class FileFeedbackSink:
         data = record.to_dict() if isinstance(record, FeedbackRecord) else dict(record)
         payload = (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", errors="replace")
         with self._lock:
-            (target := self.path).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            target = Path(os.path.abspath(os.fspath(self.path)))
+            _ensure_safe_parent_dir(target.parent)
             flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
             fd, locked = os.open(os.fspath(target), flags, 0o600), False
             try:
@@ -310,9 +391,13 @@ def _mark_span(span: Any, status: str) -> None:
 
 
 def send_feedback_handler(*, sink: FeedbackSink | None = None, context_provider: Callable[[], FeedbackContext] | None = None, span_provider: Callable[[], Any] | None = None, session_cap: int = DEFAULT_SESSION_CAP, emit_event: bool = False, fallback_to_file: bool = True, fallback_sink: FeedbackSink | None | object = _UNSET, secrets: Sequence[str] = (), clock: Callable[[], datetime] | None = None, id_factory: Callable[[], str] | None = None) -> Callable[..., dict[str, Any]]:
-    """Build a non-blocking, write-only ``send_feedback`` handler accepting either a dict or keyword args."""
+    """Build a non-blocking, write-only ``send_feedback`` handler accepting either a dict or keyword args.
+
+    ``session_cap`` is enforced per handler across calls and callers.
+    """
     if isinstance(session_cap, bool) or not isinstance(session_cap, int) or session_cap < 0:
         raise ValueError(f"session_cap must be an integer >= 0, got {session_cap!r}")
+    frozen_secrets = tuple(secrets)
     lock, count, now_fn, id_fn = threading.Lock(), [0], clock or (lambda: datetime.now(UTC)), id_factory or (lambda: str(uuid.uuid4()))
 
     def handle(arguments: Mapping[str, Any] | None = None, /, **kwargs: Any) -> dict[str, Any]:
@@ -341,7 +426,7 @@ def send_feedback_handler(*, sink: FeedbackSink | None = None, context_provider:
                     tid, sid = span_ids(span)
                     ctx = replace(ctx, span_id=ctx.span_id or sid, trace_id=ctx.trace_id or tid)
                 fid = raw_id if (raw_id := str(id_fn()).strip()) and len(raw_id) <= MAX_FEEDBACK_ID_LENGTH else str(uuid.uuid4())
-                record = build_feedback_record(parsed, context=ctx, feedback_id=fid, recorded_at=now_fn(), secrets=secrets)
+                record = build_feedback_record(parsed, context=ctx, feedback_id=fid, recorded_at=now_fn(), secrets=frozen_secrets)
                 span_ok = span_rec and _try_ok(lambda: record_feedback_on_span(span, record, emit_event=emit_event))
                 sink_ok = eff_sink is not None and _try_ok(lambda: eff_sink.write(record))
                 if not span_ok and not sink_ok:
@@ -354,7 +439,7 @@ def send_feedback_handler(*, sink: FeedbackSink | None = None, context_provider:
             _mark_span(rec_span, "ignored")
             return {"status": "ignored", "reason": "internal_error"}
 
-    handle.name, handle.descriptor, handle.count_ref = TOOL_NAME, TOOL_DESCRIPTOR, count  # type: ignore[attr-defined]
+    handle.name, handle.descriptor, handle.count_ref = TOOL_NAME, tool_descriptor(), count  # type: ignore[attr-defined]
     return handle
 
 
@@ -365,13 +450,13 @@ def register_send_feedback_tool(server_or_registry: Any, *, sink: FeedbackSink |
     def send_feedback(kind: str, observed: str, tool: str | None = None, suggested_fix: str | None = None, intent: str | None = None) -> dict[str, Any]:
         return handler({"kind": kind, "observed": observed, **({} if tool is None else {"tool": tool}), **({} if suggested_fix is None else {"suggested_fix": suggested_fix}), **({} if intent is None else {"intent": intent})})
 
-    send_feedback.__doc__, meta = TOOL_DESCRIPTOR["description"], {"name": TOOL_NAME, "description": TOOL_DESCRIPTOR["description"]}
+    send_feedback.__doc__, meta = _TOOL_DESCRIPTOR["description"], {"name": TOOL_NAME, "description": _TOOL_DESCRIPTOR["description"]}
     fit = lambda fn: meta if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in inspect.signature(fn).parameters.values()) else {k: v for k, v in meta.items() if k in inspect.signature(fn).parameters}  # noqa: E731
     if callable(reg := getattr(server_or_registry, "register_tool", None)):
-        reg(TOOL_DESCRIPTOR, handler)
+        reg(tool_descriptor(), handler)
     elif callable(add := getattr(server_or_registry, "add_tool", None)):
         req_pos = [p for p in inspect.signature(add).parameters.values() if p.default is inspect.Parameter.empty and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
-        add(TOOL_DESCRIPTOR, handler) if len(req_pos) >= 2 else add(send_feedback, **fit(add))
+        add(tool_descriptor(), handler) if len(req_pos) >= 2 else add(send_feedback, **fit(add))
     elif callable(tool_dec := getattr(server_or_registry, "tool", None)) and callable(res := tool_dec(**fit(tool_dec))):
         res(send_feedback)
     elif isinstance(server_or_registry, MutableMapping):

@@ -11,12 +11,15 @@ prompt or model you override, and scores it with the scorers saved in Humax OS. 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Sequence
 import json
+import os
+from pathlib import Path
 import re
 import signal
+import stat
 import sys
 import threading
-from pathlib import Path
 from typing import Any, TextIO
 
 from . import __version__, doctor, eval_exports, evidence, mcp, pr_check, promptfoo, report
@@ -24,6 +27,7 @@ from .client import UUID, Client
 from .config import build
 from .errors import HumaxError
 from .evals import resolve_plan
+from .fingerprints import MAX_PROMPT_CHARS, check_prompt
 
 AGENT_TARGET_KINDS = {
     "agentcore_runtime": "agentcore",
@@ -33,6 +37,8 @@ AGENT_TARGET_KINDS = {
     "http": "http",
 }
 JUDGE_BUDGET_KINDS = frozenset({"azure_foundry_agent", "gcp_agent_engine"})
+_MAX_PROMPT_FILE_BYTES = MAX_PROMPT_CHARS * 4 + 1024
+_OUTPUT_ERROR_REASON = "One or more report outputs could not be written."
 
 
 def parser() -> argparse.ArgumentParser:
@@ -154,15 +160,146 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def _overrides(args: argparse.Namespace) -> dict[str, str]:
-    if args.system_prompt and args.system_prompt_file:
-        raise HumaxError("Use --system-prompt or --system-prompt-file, not both.")
-    text = args.system_prompt
-    if args.system_prompt_file:
+def _safe_text(value: object) -> str:
+    try:
+        return str(value)
+    except Exception:
         try:
-            text = Path(args.system_prompt_file).read_text()
+            return repr(value)
+        except Exception:
+            return "[unstringifiable]"
+
+
+def _safe_error(exc: HumaxError) -> str:
+    try:
+        return str(exc)
+    except Exception:
+        pass
+    try:
+        msg = _safe_text(exc.message)
+    except Exception:
+        msg = "[unstringifiable]"
+    try:
+        fix = exc.fix
+        has_fix = bool(fix)
+    except Exception:
+        return msg
+    return f"{msg} {_safe_text(fix)}" if has_fix else msg
+
+
+def _safe_os_error(exc: OSError) -> str:
+    try:
+        detail = exc.strerror
+        if detail:
+            return _safe_text(detail)
+    except Exception:
+        pass
+    return _safe_text(exc)
+
+
+def _check_int(flag: str, value: Any, *, minimum: int, allow_none: bool = False) -> None:
+    if value is None and allow_none:
+        return
+    if type(value) is not int or value < minimum:
+        raise HumaxError(
+            f"{flag} must be an integer of {minimum} or more.",
+            f"Pass a whole number of at least {minimum}, such as {flag} {minimum}.",
+        )
+
+
+def _read_prompt_file(path_str: str) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path_str, flags)
+    except (OSError, ValueError) as exc:
+        detail = _safe_os_error(exc) if isinstance(exc, OSError) else _safe_text(exc)
+        raise HumaxError(f"The prompt file could not be read: {detail}.", "Check the path.") from None
+    try:
+        try:
+            st = os.fstat(fd)
         except OSError as exc:
-            raise HumaxError(f"The prompt file could not be read: {exc.strerror}.", "Check the path.") from None
+            raise HumaxError(f"The prompt file could not be read: {_safe_os_error(exc)}.", "Check the path.") from None
+        if not stat.S_ISREG(st.st_mode):
+            raise HumaxError("The prompt file must be a regular file.", "Check the path.")
+        if st.st_size > _MAX_PROMPT_FILE_BYTES:
+            raise HumaxError(
+                f"The prompt file is too large ({st.st_size:,} bytes; limit {_MAX_PROMPT_FILE_BYTES:,} bytes).",
+                f"Use a system prompt of at most {MAX_PROMPT_CHARS:,} characters.",
+            )
+        chunks: list[bytes] = []
+        total = 0
+        limit = _MAX_PROMPT_FILE_BYTES + 1
+        while total < limit:
+            try:
+                chunk = os.read(fd, min(65_536, limit - total))
+            except OSError as exc:
+                raise HumaxError(f"The prompt file could not be read: {_safe_os_error(exc)}.", "Check the path.") from None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _MAX_PROMPT_FILE_BYTES:
+            raise HumaxError(
+                f"The prompt file is too large (more than {_MAX_PROMPT_FILE_BYTES:,} bytes).",
+                f"Use a system prompt of at most {MAX_PROMPT_CHARS:,} characters.",
+            )
+        data = b"".join(chunks)
+    finally:
+        os.close(fd)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HumaxError("The prompt file is not valid UTF-8.", "Save the system prompt file as UTF-8 text.") from None
+    check_prompt(text)
+    return text
+
+
+def _emit_output(err: TextIO, what: str, fn: Callable[[], None]) -> bool:
+    try:
+        fn()
+        return True
+    except HumaxError as exc:
+        print(f"Error: {_safe_error(exc)}", file=err)
+        return False
+    except Exception as exc:
+        print(f"Error: The {what} could not be rendered: {_safe_text(exc)}.", file=err)
+        return False
+
+
+def _emit_lines(err: TextIO, say: Callable[[str], None], what: str, fn: Callable[[], Any]) -> bool:
+    def _write() -> None:
+        for line in fn():
+            say(line)
+
+    return _emit_output(err, what, _write)
+
+
+def _write_output_file(path_str: str, content: str, what: str, hint: str) -> None:
+    try:
+        Path(path_str).write_text(content, encoding="utf-8")
+    except OSError as exc:
+        raise HumaxError(f"The {what} could not be written: {_safe_os_error(exc)}.", hint) from None
+    except Exception as exc:
+        raise HumaxError(f"The {what} could not be written: {_safe_text(exc)}.", hint) from None
+
+
+def _emit_report_files(err: TextIO, items: Sequence[tuple[str | None, Callable[[], str], str, str]]) -> bool:
+    ok = True
+    for path_str, render, what, hint in items:
+        if path_str and not _emit_output(
+            err, what, lambda p=path_str, r=render, w=what, h=hint: _write_output_file(p, r(), w, h)
+        ):
+            ok = False
+    return ok
+
+
+def _overrides(args: argparse.Namespace) -> dict[str, str]:
+    if args.system_prompt is not None and args.system_prompt_file is not None:
+        raise HumaxError("Use --system-prompt or --system-prompt-file, not both.",
+                         "Remove one of the two prompt override options.")
+    text = args.system_prompt
+    if args.system_prompt_file is not None:
+        text = _read_prompt_file(args.system_prompt_file)
     out = {}
     if text is not None:
         out["system_prompt"] = text
@@ -217,6 +354,9 @@ def run_eval(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
         raise HumaxError("--slice-min-difference needs --fail-on-slice.")
     if difference is not None and not 0 < difference <= 1:
         raise HumaxError("--slice-min-difference must be above 0 and at most 1.")
+    _check_int("--dataset-version", args.dataset_version, minimum=1, allow_none=True)
+    _check_int("--repeats", args.repeats, minimum=1, allow_none=True)
+    _check_int("--allow-errors", args.allow_errors, minimum=0)
     overrides = _overrides(args)
     if args.commit is not None and not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", args.commit):
         raise HumaxError("--commit needs a full 40 or 64 character hexadecimal commit SHA.")
@@ -294,10 +434,10 @@ def run_eval(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
     except KeyboardInterrupt:
         say("Stopped. The experiment was cancelled in Humax OS.")
         return report.UNJUDGED
-    except HumaxError as err:
-        if err.code != "wait_timeout":
+    except HumaxError as exc:
+        if exc.code != "wait_timeout":
             raise
-        reason = str(err)
+        reason = _safe_error(exc)
     finally:
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
@@ -310,13 +450,13 @@ def run_eval(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
         if task is not None:
             try:
                 task_verdict = client.task_verdict(exp["id"], task["id"])
-            except HumaxError as err:
-                task_error = str(err)
+            except HumaxError as exc:
+                task_error = _safe_error(exc)
         if base is not None and exp["status"] == "completed":
             try:
                 cmp = client.compare(base["id"], exp["id"], slices=slices, slice_min_difference=difference)
-            except HumaxError as err:
-                cmp_error = str(err)
+            except HumaxError as exc:
+                cmp_error = _safe_error(exc)
         code, reason = report.outcome(exp, cmp, cmp_error, compare_wanted=base is not None, fail_on=args.fail_on,
                                       allow_errors=args.allow_errors, task_wanted=task is not None,
                                       task_verdict=task_verdict, task_error=task_error,
@@ -336,44 +476,40 @@ def run_eval(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
         result["cost_note"] = "The HTTP agent's own cost is not included. The budget covers judge model calls only."
     elif kind in JUDGE_BUDGET_KINDS:
         result["cost_note"] = "The remote agent's own cost is not included. The budget covers judge model calls only."
-    if args.report_file:
-        try:
-            Path(args.report_file).write_text(report.pr_summary(result), encoding="utf-8")
-        except OSError as exc:
-            raise HumaxError(f"The report could not be written: {exc.strerror}.", "Check the report path.") from None
-    if getattr(args, "junit", None):
-        try:
-            Path(args.junit).write_text(report.junit_xml(result), encoding="utf-8")
-        except OSError as exc:
-            raise HumaxError(f"The JUnit report could not be written: {exc.strerror}.", "Check the --junit path.") from None
+    output_ok = _emit_report_files(err, (
+        (args.report_file, lambda: report.pr_summary(result), "report", "Check the report path."),
+        (getattr(args, "junit", None), lambda: report.junit_xml(result), "JUnit report", "Check the --junit path."),
+    ))
     if args.json:
-        print(json.dumps(result, indent=2), file=out)
+        payload = ({**result, "exit_code": report.UNJUDGED, "reason": _OUTPUT_ERROR_REASON}
+                   if not output_ok and code == report.OK else result)
+        if not _emit_output(err, "JSON output", lambda: print(json.dumps(payload, indent=2), file=out)):
+            output_ok = False
     else:
-        for line in report.summary_lines(exp):
-            say(line)
+        if not _emit_lines(err, say, "summary report", lambda: report.summary_lines(exp)):
+            output_ok = False
         if cmp is not None:
-            for line in report.compare_lines(cmp):
-                say(line)
+            if not _emit_lines(err, say, "comparison report", lambda: report.compare_lines(cmp)):
+                output_ok = False
         elif cmp_error:
             say(f"The comparison could not be made. {cmp_error}")
-        if task is not None:
-            for line in report.task_lines(result["task"], task_verdict):
-                say(line)
-        if slices:
-            for line in report.slice_lines(cmp, slices):
-                say(line)
-        if args.development_must_pass:
-            for line in report.development_lines(result):
-                say(line)
+        if task is not None and not _emit_lines(err, say, "task report", lambda: report.task_lines(result["task"], task_verdict)):
+            output_ok = False
+        if slices and not _emit_lines(err, say, "slice report", lambda: report.slice_lines(cmp, slices)):
+            output_ok = False
+        if args.development_must_pass and not _emit_lines(err, say, "development report", lambda: report.development_lines(result)):
+            output_ok = False
         if url:
             say(f"Open the {'comparison' if base else 'experiment'}: {url}")
         if reason and code != report.OK:
             say(f"Result: {'fail' if code == report.REGRESSION else 'not judged'}. {reason}")
+        elif not output_ok and code == report.OK:
+            say(f"Result: not judged. {_OUTPUT_ERROR_REASON}")
         elif task is not None:
             say("Result: pass. The candidate meets the task's signed bar." + (" No regression." if args.fail_on else ""))
         elif args.fail_on:
             say("Result: pass. No regression" + (", and no regression in a tested slice." if slices else "."))
-    return code
+    return report.UNJUDGED if not output_ok and code == report.OK else code
 
 
 def _task_bar_scorer_ids(task: dict[str, Any]) -> list[str]:
@@ -398,12 +534,14 @@ def run_gate(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
         raise HumaxError("--task needs a task name or ID.")
     if args.commit is not None and not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", args.commit):
         raise HumaxError("--commit needs a full 40 or 64 character hexadecimal commit SHA.")
+    _check_int("--dataset-version", args.dataset_version, minimum=1, allow_none=True)
+    _check_int("--repeats", args.repeats, minimum=1, allow_none=True)
     client = client or Client(build(None, None, args.endpoint, args.ui_url))
 
     kind: str | None = None
     if args.experiment:
         exp = client.experiment(args.experiment)
-        state["started"] = True
+        agent: dict[str, Any] | None = None
         agent_id = exp.get("agent_id")
         if args.agent:
             agent = client.agent(args.agent)
@@ -412,14 +550,22 @@ def run_gate(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
             agent_id = agent["id"]
         if not agent_id:
             raise HumaxError("The experiment has no connected agent, so no task bar can gate it.")
+        target = exp.get("target")
+        kind = target.get("kind") if isinstance(target, dict) else None
+        if args.http_pr_check:
+            if kind is None and agent is None:
+                agent = client.agent(agent_id)
+            agent_kind = AGENT_TARGET_KINDS.get(agent.get("kind")) if agent is not None else None
+            if kind not in (None, "http") or (agent is not None and agent_kind != "http"):
+                raise HumaxError("HTTP PR checks are off for this connected agent.", "Ask its owner or admin to opt in.")
         dataset_id = exp.get("dataset_id")
         if args.dataset:
             ds = client.dataset(args.dataset)
             if dataset_id and ds["id"] != dataset_id:
                 raise HumaxError("The experiment ran on a different dataset than --dataset.")
             dataset_id = ds["id"]
+        state["started"] = True
         task = client.resolve_task(args.task, agent_id=agent_id, dataset_id=dataset_id)
-        kind = (exp.get("target") or {}).get("kind")
         previous = signal.signal(signal.SIGTERM, _on_term) if threading.current_thread() is threading.main_thread() else None
         reason = None
         try:
@@ -432,7 +578,7 @@ def run_gate(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
         except HumaxError as exc:
             if exc.code != "wait_timeout":
                 raise
-            reason = str(exc)
+            reason = _safe_error(exc)
         finally:
             if previous is not None:
                 signal.signal(signal.SIGTERM, previous)
@@ -447,7 +593,7 @@ def run_gate(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
         if kind is None:
             raise HumaxError(f"The agent {agent['name']} only sends traces, so Humax OS cannot run it.",
                              "Pick a connected agent that Humax OS can run, or pass --experiment for an uploaded run.")
-        if kind == "http" and agent.get("http_pr_checks_enabled") is not True:
+        if (args.http_pr_check and kind != "http") or (kind == "http" and agent.get("http_pr_checks_enabled") is not True):
             raise HumaxError("HTTP PR checks are off for this connected agent.", "Ask its owner or admin to opt in.")
         judge_scope: str | None = None
         if kind == "http":
@@ -514,7 +660,7 @@ def run_gate(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
         except HumaxError as exc:
             if exc.code != "wait_timeout":
                 raise
-            reason = str(exc)
+            reason = _safe_error(exc)
         finally:
             if previous is not None:
                 signal.signal(signal.SIGTERM, previous)
@@ -524,7 +670,7 @@ def run_gate(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
         try:
             task_verdict = client.task_verdict(exp["id"], task["id"])
         except HumaxError as exc:
-            task_error = str(exc)
+            task_error = _safe_error(exc)
         code, reason = report.outcome(exp, None, None, compare_wanted=False, fail_on=None,
                                       task_wanted=True, task_verdict=task_verdict, task_error=task_error)
 
@@ -539,30 +685,29 @@ def run_gate(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
         result["cost_note"] = "The HTTP agent's own cost is not included. The budget covers judge model calls only."
     elif kind in JUDGE_BUDGET_KINDS:
         result["cost_note"] = "The remote agent's own cost is not included. The budget covers judge model calls only."
-    if args.report_file:
-        try:
-            Path(args.report_file).write_text(report.pr_summary(result), encoding="utf-8")
-        except OSError as exc:
-            raise HumaxError(f"The report could not be written: {exc.strerror}.", "Check the report path.") from None
-    if args.junit:
-        try:
-            Path(args.junit).write_text(report.junit_xml(result), encoding="utf-8")
-        except OSError as exc:
-            raise HumaxError(f"The JUnit report could not be written: {exc.strerror}.", "Check the --junit path.") from None
+    output_ok = _emit_report_files(err, (
+        (args.report_file, lambda: report.pr_summary(result), "report", "Check the report path."),
+        (args.junit, lambda: report.junit_xml(result), "JUnit report", "Check the --junit path."),
+    ))
     if args.json:
-        print(json.dumps(result, indent=2), file=out)
+        payload = ({**result, "exit_code": report.UNJUDGED, "reason": _OUTPUT_ERROR_REASON}
+                   if not output_ok and code == report.OK else result)
+        if not _emit_output(err, "JSON output", lambda: print(json.dumps(payload, indent=2), file=out)):
+            output_ok = False
     else:
-        for line in report.summary_lines(exp):
-            say(line)
-        for line in report.task_lines(result["task"], task_verdict):
-            say(line)
+        if not _emit_lines(err, say, "summary report", lambda: report.summary_lines(exp)):
+            output_ok = False
+        if not _emit_lines(err, say, "task report", lambda: report.task_lines(result["task"], task_verdict)):
+            output_ok = False
         if url:
             say(f"Open the experiment: {url}")
         if reason and code != report.OK:
             say(f"Result: {'fail' if code == report.REGRESSION else 'not judged'}. {reason}")
+        elif not output_ok and code == report.OK:
+            say(f"Result: not judged. {_OUTPUT_ERROR_REASON}")
         else:
             say("Result: pass. The candidate meets the task's signed bar.")
-    return code
+    return report.UNJUDGED if not output_ok and code == report.OK else code
 
 
 def _load_mock_tools(path_str: str | None) -> dict[str, dict[str, Any]] | None:
@@ -571,7 +716,7 @@ def _load_mock_tools(path_str: str | None) -> dict[str, dict[str, Any]] | None:
     try:
         data = json.loads(Path(path_str).read_text(encoding="utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
     except OSError as exc:
-        raise HumaxError(f"The mock tools file could not be read: {exc.strerror}.", "Check the path.") from None
+        raise HumaxError(f"The mock tools file could not be read: {_safe_os_error(exc)}.", "Check the path.") from None
     except ValueError:
         raise HumaxError("The mock tools file is not valid JSON.", "Provide a JSON object mapping tool names to JSON objects.") from None
     if not isinstance(data, dict) or any(not isinstance(k, str) or not k.strip() or not isinstance(v, dict) for k, v in data.items()):
@@ -582,7 +727,8 @@ def _load_mock_tools(path_str: str | None) -> dict[str, dict[str, Any]] | None:
 def run_replay(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client | None = None,
                state: dict[str, bool] | None = None) -> int:
     """Run an execution-grounded PR shadow/sandbox replay and apply verdict exit codes."""
-    say = lambda text: print(text, file=err if args.json else out, flush=True)
+    def say(text: str) -> None:
+        print(text, file=err if args.json else out, flush=True)
     overrides, mock_tools = _overrides(args), _load_mock_tools(args.mock_tools_file)
     if args.commit is not None and not re.fullmatch(r"[0-9a-fA-F]{7,64}", args.commit):
         raise HumaxError("--commit needs a 7 to 64 character hexadecimal commit SHA.")
@@ -606,20 +752,25 @@ def run_replay(args: argparse.Namespace, out: TextIO, err: TextIO, client: Clien
     url = report.pr_replay_link(client.config, run)
     result = {"kind": "pr_replay", "exit_code": code, "reason": reason, "verdict": run.get("verdict"),
               "fail_on": args.fail_on, "pr_replay": run, "link": url, "ui_url": client.config.ui_url}
-    for path_str, content, label in ((args.report_file, report.pr_replay_summary(run, base_url=client.config.ui_url) if args.report_file else "", "report"),
-                                     (args.junit, report.pr_replay_junit_xml(run, fail_on=args.fail_on) if args.junit else "", "JUnit report")):
-        if path_str:
-            try:
-                Path(path_str).write_text(content, encoding="utf-8")
-            except OSError as exc:
-                raise HumaxError(f"The {label} could not be written: {exc.strerror}.", "Check the path.") from None
+    output_ok = _emit_report_files(err, (
+        (args.report_file, lambda: report.pr_replay_summary(run, base_url=client.config.ui_url), "report", "Check the path."),
+        (args.junit, lambda: report.pr_replay_junit_xml(run, fail_on=args.fail_on), "JUnit report", "Check the path."),
+    ))
     if args.json:
-        print(json.dumps(result, indent=2), file=out)
+        payload = ({**result, "exit_code": report.UNJUDGED, "reason": _OUTPUT_ERROR_REASON}
+                   if not output_ok and code == report.OK else result)
+        if not _emit_output(err, "JSON output", lambda: print(json.dumps(payload, indent=2), file=out)):
+            output_ok = False
     else:
-        for line in report.pr_replay_lines(run, base_url=url):
-            say(line)
-        say(f"Result: {'fail' if code == report.REGRESSION else 'error'}. {reason}" if reason and code != report.OK else f"Result: pass ({run.get('verdict')}).")
-    return code
+        if not _emit_lines(err, say, "replay report", lambda: report.pr_replay_lines(run, base_url=url)):
+            output_ok = False
+        if reason and code != report.OK:
+            say(f"Result: {'fail' if code == report.REGRESSION else 'error'}. {reason}")
+        elif not output_ok and code == report.OK:
+            say(f"Result: error. {_OUTPUT_ERROR_REASON}")
+        else:
+            say(f"Result: pass ({run.get('verdict')}).")
+    return report.UNJUDGED if not output_ok and code == report.OK else code
 
 
 def main(argv: list[str] | None = None, *, inp: TextIO | None = None, out: TextIO | None = None, err: TextIO | None = None,
@@ -648,13 +799,17 @@ def main(argv: list[str] | None = None, *, inp: TextIO | None = None, out: TextI
             return run_replay(args, out, err, client, state)
         return run_eval(args, out, err, client, state)
     except HumaxError as exc:
-        print(f"Error: {exc}", file=err)
+        print(f"Error: {_safe_error(exc)}", file=err)
         return report.UNJUDGED if state.get("started") else report.USAGE
     except KeyboardInterrupt:
         print("Stopped.", file=err)
         return report.UNJUDGED if state.get("started") else report.USAGE
     except Exception as exc:
-        print(f"Error: humax stopped on an unexpected {type(exc).__name__}: {str(exc)[:200]}. Run it again. "
+        try:
+            name = _safe_text(type(exc).__name__)
+        except Exception:
+            name = "Exception"
+        print(f"Error: humax stopped on an unexpected {name}: {_safe_text(exc)[:200]}. Run it again. "
               "If it keeps happening, report it to the Humax OS team.", file=err)
         return report.UNJUDGED if state.get("started") else report.USAGE
 

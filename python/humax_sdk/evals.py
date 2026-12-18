@@ -54,6 +54,57 @@ MAX_ROW_COST = Decimal("1000000")
 MAX_METADATA_CHARS = 16_384
 MAX_STOP_REASON_CHARS = 64
 USAGE_KEYS = (("tokens_in", ("input_tokens", "prompt_tokens")), ("tokens_out", ("output_tokens", "completion_tokens")))
+_VERSION_FIX = "Pass a dataset version of 1 or more, or leave it out."
+_REPEATS_FIX = "Pass a positive whole number such as 1 or 3, or leave it out."
+_ALLOW_ERRORS_FIX = "Pass a whole number of 0 or more, such as 0 or 2."
+_CONCURRENCY_FIX = "Pass a positive whole number such as 4, or leave it out."
+
+
+def _exact_str(value: str) -> str:
+    return value if type(value) is str else str.__str__(value)
+
+
+def _type_name(value: object, default: str = "Error") -> str:
+    try:
+        raw = type(value).__name__
+        if not isinstance(raw, str):
+            return default
+        return _exact_str(str(raw)) or default
+    except Exception:
+        return default
+
+
+def _safe_text(value: object) -> str:
+    """Convert a value to text without raising even when ``__str__`` or ``__repr__`` fails."""
+    try:
+        return _exact_str(str(value))
+    except Exception:
+        name = _type_name(value, default="")
+        return f"<unprintable {name}>" if name else "<unprintable>"
+
+
+def _error_text(exc: BaseException) -> str:
+    return f"{_type_name(exc, 'Error')}: {_safe_text(exc)}"[:MAX_ERROR_CHARS]
+
+
+def _require_int(name: str, value: Any, *, minimum: int, fix: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise HumaxError(f"{name} must be a whole number of {minimum} or more.", fix)
+    return value
+
+
+def _require_concurrency(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise HumaxError("concurrency must be a whole number.", _CONCURRENCY_FIX)
+    return max(1, value)
+
+
+def _clone_value(value: Any) -> Any:
+    """Copy a value for isolation across repeats and scorers, falling back to JSON round-trip."""
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return json.loads(json.dumps(value))
 
 
 class _RowFingerprintObservation:
@@ -274,9 +325,16 @@ def _tokens(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
-def _usage_value(usage: Any, names: Sequence[str]) -> Any:
+def _usage_value(usage: Any, names: Sequence[str],
+                 on_error: Callable[[str], None] | None = None) -> Any:
     for name in names:
-        value = usage.get(name) if isinstance(usage, Mapping) else getattr(usage, name, None)
+        try:
+            value = usage.get(name) if isinstance(usage, Mapping) else getattr(usage, name, None)
+        except Exception:
+            if on_error is None:
+                raise
+            on_error(name)
+            continue
         if value is not None:
             return value
     return None
@@ -290,7 +348,7 @@ def _cost_text(value: Any) -> str | None:
     if isinstance(value, float) and not math.isfinite(value):
         return None
     try:
-        amount = Decimal(str(value).strip())
+        amount = Decimal(_safe_text(value).strip())
     except InvalidOperation:
         return None
     if not amount.is_finite() or not Decimal(0) <= amount <= MAX_ROW_COST:
@@ -349,7 +407,7 @@ def _jsonable(value: Any) -> Any:
         json.dumps(value)
         return value
     except (TypeError, ValueError):
-        return str(value)
+        return _safe_text(value)
 
 
 def _call(task: Callable[[Any], Any], value: Any) -> Any:
@@ -383,10 +441,12 @@ def _scorer_takes_expected(fn: Callable[..., Any]) -> bool:
 
 def _plain(value: Any) -> Any:
     """A numpy scalar (np.float32, np.bool_) as the Python number or bool it holds. Anything else as it is."""
-    if type(value).__module__ == "numpy" and callable(getattr(value, "item", None)):
+    if type(value).__module__ == "numpy":
         try:
-            return value.item()
-        except (TypeError, ValueError):
+            item = getattr(value, "item", None)
+            if callable(item):
+                return item()
+        except Exception:
             return value
     return value
 
@@ -396,7 +456,7 @@ def _valid_score(value: Any) -> bool:
 
 
 def _bad_return(value: Any) -> dict[str, Any]:
-    shown = repr(value)[:60] if isinstance(value, (int, float)) else f"a {type(value).__name__}"
+    shown = _safe_text(value)[:60] if isinstance(value, (int, float)) else f"a {_type_name(value, 'object')}"
     return {"error": f"The scorer returned {shown}, not a number from 0 to 1, a bool or a dict with a score."}
 
 
@@ -415,7 +475,7 @@ def _report(value: Any) -> dict[str, Any]:
                              "not_applicable as true alone, with a reason if you want."}
         out = {"not_applicable": True}
         if value.get("reason") is not None:
-            out["reason"] = str(value["reason"])[:2000]
+            out["reason"] = _safe_text(value["reason"])[:2000]
         return out
     if isinstance(value, Mapping):
         score, passed = _plain(value.get("score")), _plain(value.get("passed"))
@@ -428,7 +488,7 @@ def _report(value: Any) -> dict[str, Any]:
         if isinstance(passed, bool):
             out["passed"] = passed
         if value.get("reason") is not None:
-            out["reason"] = str(value["reason"])[:2000]
+            out["reason"] = _safe_text(value["reason"])[:2000]
         return out
     return _bad_return(value)
 
@@ -442,6 +502,10 @@ def resolve_plan(client: Client, dataset: str, *, agent: str | None, compare_to:
     With ``compare_to``, the dataset version, the repeats and, when none are
     named, the scorers come from the base experiment, so the two can pair.
     """
+    if version is not None:
+        _require_int("dataset_version", version, minimum=1, fix=_VERSION_FIX)
+    if repeats is not None:
+        _require_int("repeats", repeats, minimum=1, fix=_REPEATS_FIX)
     ds = client.dataset(dataset)
     agent_row = client.agent(agent) if agent else None
     if agent_row is None and agent_hint:
@@ -450,7 +514,7 @@ def resolve_plan(client: Client, dataset: str, *, agent: str | None, compare_to:
             if compare_to else None)
     if base is not None and agent_row is None and base.get("agent_id"):
         agent_row = next((a for a in client.agents() if a["id"] == base["agent_id"]), None)
-    number = version or (base["dataset_version"] if base else ds["current_version"])
+    number = version if version is not None else (base["dataset_version"] if base else ds["current_version"])
     if scorers:
         chosen = [client.scorer(s) for s in scorers]
     elif base is not None:
@@ -460,7 +524,18 @@ def resolve_plan(client: Client, dataset: str, *, agent: str | None, compare_to:
     else:
         raise HumaxError("No scorer was named.", "Name at least one scorer, or compare to an experiment to reuse its scorers.")
     return {"dataset": ds, "version": number, "base": base, "agent": agent_row, "scorers": chosen,
-            "repeats": repeats or (base["repeats"] if base else 1)}
+            "repeats": repeats if repeats is not None else (base["repeats"] if base else 1)}
+
+
+@dataclass
+class _RunState:
+    """Mutable state scoped to one ``Eval.run()``, ``rejudge()``, or ``judge_written()`` call."""
+    left_out: dict[str, int] = field(default_factory=dict)
+    local: list[tuple[str, Callable[..., Any]]] = field(default_factory=list)
+    local_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
+    observe_spans: bool = False
+    span_observations: list[_RowFingerprintObservation] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class _EvalRun:
@@ -469,105 +544,142 @@ class _EvalRun:
     def __init__(self, local_scorers: Mapping[str, Callable[..., Any]] | None, *,
                  out: TextIO | None, model: str | None = None, fail_on: str | None = None,
                  allow_errors: int = 0, fingerprint: Mapping[str, Any] | None = None) -> None:
+        _require_int("allow_errors", allow_errors, minimum=0, fix=_ALLOW_ERRORS_FIX)
         self.out = out or sys.stdout
+        self._out_lock = threading.Lock()
         self.model, self.fail_on, self.allow_errors = model, fail_on, allow_errors
         self.fingerprint = fingerprint
-        self._left_out: dict[str, int] = {}
-        self._left_out_lock = threading.Lock()
         self.local_scorers = dict(local_scorers or {})
         for name, fn in self.local_scorers.items():
             if not callable(fn):
-                raise HumaxError(f"The local scorer {name} is not a function.",
+                raise HumaxError(f"The local scorer {_safe_text(name)} is not a function.",
                                  "Map each scorer name to a function that takes the output and returns a score.")
-        self._local: list[tuple[str, Callable[..., Any]]] = []
-        self._local_meta: dict[str, dict[str, Any]] = {}
 
     def _say(self, text: str) -> None:
-        print(text, file=self.out, flush=True)
+        with self._out_lock:
+            print(text, file=self.out, flush=True)
 
-    def _stop_reason(self, value: Any) -> dict[str, Any]:
+    def _read_field(self, state: _RunState, getter: Callable[[], Any], label: str,
+                    *, rethrow: bool = False) -> tuple[bool, Any]:
+        try:
+            return True, getter()
+        except Exception:
+            if rethrow:
+                raise
+            self._leave_out(label, state)
+            return False, None
+
+    def _stop_reason(self, value: Any, state: _RunState) -> dict[str, Any]:
         """An answer's finish/stop reason as the upload sends it, or left out and said."""
         if not isinstance(value, str):
-            self._leave_out(f"non-string stop_reason ({type(value).__name__})")
+            self._leave_out(f"non-string stop_reason ({_type_name(value, 'object')})", state)
             return {}
-        cleaned = value.strip()
+        try:
+            raw_cleaned = value.strip()
+        except Exception:
+            self._leave_out("an unreadable stop_reason", state)
+            return {}
+        if not isinstance(raw_cleaned, str):
+            self._leave_out("an unreadable stop_reason", state)
+            return {}
+        cleaned = _exact_str(raw_cleaned)
         if not cleaned:
-            self._leave_out("blank stop_reason")
+            self._leave_out("blank stop_reason", state)
             return {}
         if len(cleaned) > MAX_STOP_REASON_CHARS:
-            self._leave_out(f"stop_reason longer than {MAX_STOP_REASON_CHARS} characters")
+            self._leave_out(f"stop_reason longer than {MAX_STOP_REASON_CHARS} characters", state)
             return {}
         return {"stop_reason": cleaned}
 
-    def _leave_out(self, what: str) -> None:
-        with self._left_out_lock:
-            self._left_out[what] = self._left_out.get(what, 0) + 1
+    def _leave_out(self, what: str, state: _RunState) -> None:
+        with state.lock:
+            state.left_out[what] = state.left_out.get(what, 0) + 1
 
-    def _usage(self, out: TaskOutput, judge: bool = False) -> dict[str, Any]:
+    def _usage(self, out: TaskOutput, state: _RunState, judge: bool = False) -> dict[str, Any]:
         """The model, tokens and cost of one row (or of a local judge's call, ``judge``) as the upload sends them.
 
         A bad value is left out and said once.
         """
         fields: dict[str, Any] = {}
-        if out.model is not None:
-            if not _valid_model(out.model):
-                self._leave_out(f"the model {str(out.model)[:80]!r}, which is not a model ID")
-            elif not judge and self.model is not None and out.model != self.model:
-                self._leave_out(f"the model {out.model}, which is not the model of this run ({self.model})")
+        ok_model, model = self._read_field(state, lambda: out.model, "an unreadable model", rethrow=judge)
+        if ok_model and model is not None:
+            if not _valid_model(model):
+                self._leave_out(f"the model {_safe_text(model)[:80]!r}, which is not a model ID", state)
+            elif not judge and self.model is not None and model != self.model:
+                self._leave_out(f"the model {_safe_text(model)}, which is not the model of this run ({_safe_text(self.model)})", state)
             else:
-                fields["model"] = out.model
-        if out.usage is not None:
+                fields["model"] = model
+        ok_usage, usage = self._read_field(state, lambda: out.usage, "unreadable token usage", rethrow=judge)
+        if ok_usage and usage is not None:
+            def _on_token_error(name: str) -> None:
+                self._leave_out(f"an unreadable token count ({name})", state)
+
+            on_error = None if judge else _on_token_error
             for key, names in USAGE_KEYS:
-                raw = _usage_value(out.usage, names)
+                raw = _usage_value(usage, names, on_error=on_error)
                 if raw is None:
                     continue
                 count = _tokens(raw)
                 if count is None:
-                    self._leave_out(f"a token count that is not a whole number from 0 up ({str(raw)[:40]})")
+                    self._leave_out(f"a token count that is not a whole number from 0 up ({_safe_text(raw)[:40]})", state)
                 else:
                     fields[key] = count
-        if out.prompt_sha256 is not None and not judge:
-            if isinstance(out.prompt_sha256, str) and PROMPT_HASH.fullmatch(out.prompt_sha256.lower()):
-                fields["prompt_sha256"] = out.prompt_sha256.lower()
-            else:
-                self._leave_out(f"a prompt hash that is not 64 lowercase hex characters ({str(out.prompt_sha256)[:20]})")
-        if out.cost_usd is not None:
-            cost = _cost_text(out.cost_usd)
+        if not judge:
+            ok_hash, prompt_sha = self._read_field(state, lambda: out.prompt_sha256, "an unreadable prompt hash")
+            if ok_hash and prompt_sha is not None:
+                lowered: str | None = None
+                if isinstance(prompt_sha, str):
+                    ok_lower, raw_lower = self._read_field(state, lambda: prompt_sha.lower(), "an unreadable prompt hash")
+                    if not ok_lower or not isinstance(raw_lower, str):
+                        if ok_lower:
+                            self._leave_out("an unreadable prompt hash", state)
+                        prompt_sha = None
+                    else:
+                        lowered = _exact_str(raw_lower)
+                if prompt_sha is not None:
+                    if lowered is not None and PROMPT_HASH.fullmatch(lowered):
+                        fields["prompt_sha256"] = lowered
+                    else:
+                        self._leave_out(f"a prompt hash that is not 64 lowercase hex characters ({_safe_text(prompt_sha)[:20]})", state)
+        ok_cost, cost_usd = self._read_field(state, lambda: out.cost_usd, "an unreadable cost", rethrow=judge)
+        if ok_cost and cost_usd is not None:
+            cost = _cost_text(cost_usd)
             if cost is None:
-                self._leave_out(f"a cost that is not an amount in US dollars from 0 up ({str(out.cost_usd)[:40]})")
+                self._leave_out(f"a cost that is not an amount in US dollars from 0 up ({_safe_text(cost_usd)[:40]})", state)
             else:
                 fields["cost_usd"] = cost
         return fields
 
-    def _score(self, fn: Callable[..., Any], values: dict[str, Any]) -> dict[str, Any]:
+    def _score(self, fn: Callable[..., Any], values: dict[str, Any], state: _RunState) -> dict[str, Any]:
         try:
             value = _call(lambda v: fn(**_scorer_kwargs(fn, v)), values)
         except NotApplicable as exc:
-            out = {"not_applicable": True, **({"reason": str(exc)[:2000]} if str(exc) else {})}
+            reason = _safe_text(exc)
+            out = {"not_applicable": True, **({"reason": reason[:2000]} if reason else {})}
             try:
                 out.update(self._usage(TaskOutput(None, model=exc.model, usage=exc.usage, cost_usd=exc.cost_usd),
-                                       judge=True))
+                                       state, judge=True))
             except Exception as bad:
                 # Usage that cannot be read is an error on this row, never a failed run.
-                return {"error": f"Could not read the judge usage of NotApplicable: {type(bad).__name__}: {bad}"[:MAX_ERROR_CHARS]}
+                return {"error": f"Could not read the judge usage of NotApplicable: {_error_text(bad)}"[:MAX_ERROR_CHARS]}
             return out
         except Exception as exc:
-            return {"error": f"{type(exc).__name__}: {exc}"[:MAX_ERROR_CHARS]}
+            return {"error": _error_text(exc)}
         try:
             out = _report(value)
             # The judge's cost goes with an error too: the call was paid for.
             if isinstance(value, Mapping):
                 out.update(self._usage(TaskOutput(None, model=value.get("model"), usage=value.get("usage"),
-                                                  cost_usd=value.get("cost_usd")), judge=True))
+                                                  cost_usd=value.get("cost_usd")), state, judge=True))
         except Exception as exc:
             # A return value that cannot be read is an error on this row, never a failed run.
-            return {"error": f"Could not read what the scorer returned: {type(exc).__name__}: {exc}"[:MAX_ERROR_CHARS]}
+            return {"error": f"Could not read what the scorer returned: {_error_text(exc)}"[:MAX_ERROR_CHARS]}
         return out
 
-    def _resolve_local(self, client: Client, chosen: list[dict[str, Any]]) -> list[str]:
+    def _resolve_local(self, client: Client, chosen: list[dict[str, Any]], state: _RunState) -> list[str]:
         """The scorer IDs of the upload: the chosen ones, then the local ones. Checked before any task runs."""
-        self._local = []
-        self._local_meta = {}
+        state.local = []
+        state.local_meta = {}
         saved = client.scorers() if self.local_scorers else []
         for name, fn in self.local_scorers.items():
             sc = _pick(saved, name, "scorer", "Open Scorers in Humax OS to see the names.")
@@ -576,21 +688,21 @@ class _EvalRun:
                                  "scores it itself.",
                                  "Create a scorer of the kind Reported by your code in Humax OS with this name, "
                                  "or pass this one in scorers.")
-            self._local.append((sc["id"], fn))
-            self._local_meta[sc["id"]] = {"name": sc["name"], "decides_by": sc.get("decides_by")}
-        local_ids = {sid for sid, _ in self._local}
+            state.local.append((sc["id"], fn))
+            state.local_meta[sc["id"]] = {"name": sc["name"], "decides_by": sc.get("decides_by")}
+        local_ids = {sid for sid, _ in state.local}
         missing = [s["name"] for s in chosen if s.get("kind") == REPORTED and s["id"] not in local_ids]
         if missing:
             raise HumaxError(f"The scorer {', '.join(missing)} takes the score your own code reports, and no "
                              "function was given for it.",
                              "Pass the function in local_scorers under that name, or leave the scorer out.")
         ids = [s["id"] for s in chosen]
-        return ids + [sid for sid, _ in self._local if sid not in ids]
+        return ids + [sid for sid, _ in state.local if sid not in ids]
 
-    def _fingerprint(self) -> dict[str, Any] | None:
+    def _fingerprint(self, state: _RunState) -> dict[str, Any] | None:
         """The fingerprint to send: the one given, with the version of each local scorer's code. None when empty."""
         checks: dict[str, str] = {}
-        for (sid, fn), name in zip(self._local, self.local_scorers):
+        for (sid, fn), name in zip(state.local, self.local_scorers):
             version = fingerprints.check_version(fn)
             if version is None:
                 self._say(f"Left out the version of the check {name}: its code cannot be read. Set humax_version on "
@@ -634,8 +746,8 @@ class _EvalRun:
                 for line in report.compare_lines(cmp):
                     self._say(line)
             except HumaxError as err:
-                cmp_error = str(err)
-                self._say(f"The comparison could not be made. {err}")
+                cmp_error = _safe_text(err)
+                self._say(f"The comparison could not be made. {cmp_error}")
         url = report.link(client.config, exp, base["id"] if base else None)
         if url:
             self._say(f"Open the {'comparison' if base else 'experiment'}: {url}")
@@ -652,8 +764,10 @@ class _EvalRun:
             raise HumaxError(reason or "The run could not be judged.")
         return result
 
-    def _report_left_out(self) -> None:
-        for what, n in sorted(self._left_out.items()):
+    def _report_left_out(self, state: _RunState) -> None:
+        with state.lock:
+            items = sorted(state.left_out.items())
+        for what, n in items:
             self._say(f"Left out {what} on {n} row{'s' if n != 1 else ''}. Humax OS shows it as unknown.")
 
 
@@ -703,7 +817,7 @@ class Eval(_EvalRun):
                              "Pass the full commit SHA, or leave commit unset.")
         self.commit = commit
         if row_scope not in ROW_SCOPES:
-            raise HumaxError(f"row_scope {str(row_scope)[:40]!r} is not one of {', '.join(ROW_SCOPES)}.",
+            raise HumaxError(f"row_scope {_safe_text(row_scope)[:40]!r} is not one of {', '.join(ROW_SCOPES)}.",
                              "Use \"held_out\" for the Final check rows, \"development\" for the Practice rows, or leave it out.")
         self.row_scope = row_scope
         self._final_check_grant = resolve_final_check_grant(final_check_grant, allow_env=False)
@@ -711,12 +825,16 @@ class Eval(_EvalRun):
             raise HumaxError("fail_on must be regression or empty.", "Use fail_on=\"regression\".")
         if fail_on and not compare_to:
             raise HumaxError("fail_on needs compare_to.", "Name the experiment to compare with, or use compare_to=\"current\".")
+        if dataset_version is not None:
+            _require_int("dataset_version", dataset_version, minimum=1, fix=_VERSION_FIX)
+        if repeats is not None:
+            _require_int("repeats", repeats, minimum=1, fix=_REPEATS_FIX)
         self.dataset, self.task, self.scorers = dataset, task, list(scorers)
         self.name, self.agent, self.dataset_version, self.compare_to = name, agent, dataset_version, compare_to
-        self.repeats, self.concurrency = repeats, max(1, concurrency)
+        self.repeats, self.concurrency = repeats, _require_concurrency(concurrency)
         self.budget_usd, self.client, self.poll_s = budget_usd, client, poll_s
         if model is not None and not _valid_model(model):
-            raise HumaxError(f"The model {str(model)[:80]!r} is not a model ID.",
+            raise HumaxError(f"The model {_safe_text(model)[:80]!r} is not a model ID.",
                              "Pass the model ID your task calls, such as vertex_ai/gemini-3.8-flash, or leave it out.")
         if system_prompt is not None:
             fingerprints.check_prompt(system_prompt)  # the server's rules, before any task runs
@@ -727,9 +845,6 @@ class Eval(_EvalRun):
                 and self.fingerprint["prompt"] != fingerprints.sha256_text(system_prompt)):
             raise HumaxError("The prompt part of the fingerprint is not the hash of system_prompt.",
                              "Make the fingerprint from the same prompt text you pass as system_prompt.")
-        self._observe_spans = False
-        self._span_observations: list[_RowFingerprintObservation] = []
-        self._span_observations_lock = threading.Lock()
 
     @staticmethod
     def rejudge(experiment_id: str, *, local_scorers: Mapping[str, Callable[..., Any]],
@@ -742,7 +857,8 @@ class Eval(_EvalRun):
         exp_segment = _encode_segment(experiment_id, "experiment_id")
         client = client or Client()
         run = _EvalRun(local_scorers, out=out)
-        ids = run._resolve_local(client, [])
+        state = _RunState()
+        ids = run._resolve_local(client, [], state)
         req_headers = {FINAL_CHECK_GRANT_HEADER: grant} if grant is not None else None
         source = (client.get(f"/v1/experiments/{exp_segment}", rejudge="true", headers=req_headers)
                   if req_headers is not None
@@ -766,10 +882,10 @@ class Eval(_EvalRun):
         for row in plan["rows"]:
             values = {"input": row["input"], "output": row["output"], "expected": row.get("expected"),
                       "metadata": metadata[row["row_id"]]}
-            scores[row["row_id"]] = {sid: run._score(fn, copy.deepcopy(values)) for sid, fn in run._local}
-        run._report_left_out()
+            scores[row["row_id"]] = {sid: run._score(fn, copy.deepcopy(values), state) for sid, fn in state.local}
+        run._report_left_out(state)
         body = {"scorer_ids": ids, "snapshot": plan["snapshot"], "scores": scores}
-        if fp := run._fingerprint():
+        if fp := run._fingerprint(state):
             body["fingerprint"] = fp
         query = urlencode({"rejudge_of": source["id"]})
         started = (client.post(f"/v1/experiments/upload?{query}", body, headers=req_headers)
@@ -788,16 +904,18 @@ class Eval(_EvalRun):
         task_segment = _encode_segment(task_id, "task_id")
         client = client or Client()
         run = _EvalRun(local_scorers, out=out)
-        run._resolve_local(client, [])
-        versions = (run._fingerprint() or {}).get("checks", {})
+        state = _RunState()
+        run._resolve_local(client, [], state)
+        versions = (run._fingerprint(state) or {}).get("checks", {})
         sent: dict[str, int] = {}
-        for (sid, fn), name in zip(run._local, local_scorers):
+        for (sid, fn), name in zip(state.local, local_scorers):
             listed = client.get(f"/v1/agent-tasks/{task_segment}/written-answers", scorer_id=sid)["answers"]
             verdicts, left_out = [], 0
             for answer in listed:
                 output = answer["output"] if answer.get("output") is not None else answer.get("output_text")
                 got = run._score(fn, {"input": answer.get("input"), "output": output,
-                                      "expected": answer.get("expected"), "metadata": answer.get("metadata") or {}})
+                                      "expected": answer.get("expected"), "metadata": answer.get("metadata") or {}},
+                                 state)
                 if got.get("error") or got.get("not_applicable") or (got.get("score") is None and got.get("passed") is None):
                     left_out += 1
                     continue
@@ -815,71 +933,85 @@ class Eval(_EvalRun):
                          + (f" Left out {left_out}: the check gave an error or said it does not apply." if left_out else ""))
         return sent
 
-    def _run_task(self, row: dict[str, Any], attempt: int) -> dict[str, Any]:
+    def _run_task(self, row: dict[str, Any], attempt: int, state: _RunState) -> dict[str, Any]:
         started = time.perf_counter()
         result: dict[str, Any] = {"row_id": row["id"], "attempt": attempt}
         try:
             with span("aq.eval.task", **{"aq.eval.row_id": row["id"], "aq.eval.attempt": attempt}) as task_span:
                 ctx = task_span.get_span_context()
-                tracking = self._observe_spans and ctx.is_valid
+                tracking = state.observe_spans and ctx.is_valid
                 obs = _fp_observer.track(ctx.trace_id, ctx.span_id) if tracking else None
                 try:
-                    value = _call(self.task, row["input"])
+                    value = _call(self.task, _clone_value(row["input"]))
                 finally:
                     if tracking:
                         _fp_observer.untrack(ctx.trace_id)
                 if obs is not None:
-                    with self._span_observations_lock:
-                        self._span_observations.append(obs)
+                    with state.lock:
+                        state.span_observations.append(obs)
             if isinstance(value, TaskOutput):
-                result.update(self._usage(value))
-                if value.metadata is not None:
-                    result.update(self._metadata(value.metadata))
-                if value.stop_reason is not None:
-                    result.update(self._stop_reason(value.stop_reason))
+                result.update(self._usage(value, state))
+                ok_meta, meta = self._read_field(state, lambda: value.metadata, "unreadable metadata")
+                if ok_meta and meta is not None:
+                    result.update(self._metadata(meta, state))
+                ok_stop, stop = self._read_field(state, lambda: value.stop_reason, "an unreadable stop_reason")
+                if ok_stop and stop is not None:
+                    result.update(self._stop_reason(stop, state))
                 value = value.output
             result["output"] = _jsonable(value)
         except Exception as exc:
-            result.update(status="error", error=f"{type(exc).__name__}: {exc}"[:MAX_ERROR_CHARS])
+            result.update(status="error", error=_error_text(exc))
         result["latency_ms"] = int((time.perf_counter() - started) * 1000)
-        if self._local and result.get("status") != "error":
+        if state.local and result.get("status") != "error":
             base_values = {"input": row["input"], "output": result["output"], "metadata": row.get("metadata") or {}}
             scores: dict[str, Any] = {}
             is_held_out = self.row_scope == "held_out" or row.get("split") == "held_out"
-            for sid, fn in self._local:
+            for sid, fn in state.local:
                 # On Final check rows, pass expected only to human-declared rule scorers (D-040).
                 hide_expected = (is_held_out
-                                 and self._local_meta.get(sid, {}).get("decides_by") != "rule")
-                values = {**base_values, "expected": None if hide_expected else row.get("expected")}
-                scores[sid] = self._score(fn, values)
+                                 and state.local_meta.get(sid, {}).get("decides_by") != "rule")
+                raw_values = {**base_values, "expected": None if hide_expected else row.get("expected")}
+                try:
+                    values = {k: _clone_value(v) for k, v in raw_values.items()}
+                except Exception as exc:
+                    scores[sid] = {"error": f"Could not copy scorer inputs: {_error_text(exc)}"[:MAX_ERROR_CHARS]}
+                    continue
+                scores[sid] = self._score(fn, values, state)
             result["scores"] = scores
         return result
 
-    def _metadata(self, value: Any) -> dict[str, Any]:
+    def _metadata(self, value: Any, state: _RunState) -> dict[str, Any]:
         """An answer's metadata as the upload sends it: a JSON object the server takes, or left out and said."""
         if not isinstance(value, Mapping):
-            self._leave_out(f"metadata that is a {type(value).__name__}, not a dict")
+            self._leave_out(f"metadata that is a {_type_name(value, 'object')}, not a dict", state)
             return {}
         try:
             # A value JSON cannot hold, such as a datetime, is sent as its text, as outputs are; NaN is still left out.
-            text = json.dumps(dict(value), ensure_ascii=False, separators=(",", ":"), allow_nan=False, default=str)
-        except (TypeError, ValueError) as exc:
-            self._leave_out(f"metadata that is not JSON ({type(exc).__name__})")
+            text = json.dumps(dict(value), ensure_ascii=False, separators=(",", ":"), allow_nan=False, default=_safe_text)
+        except Exception as exc:
+            self._leave_out(f"metadata that is not JSON ({_type_name(exc, 'Error')})", state)
             return {}
         if len(text) > MAX_METADATA_CHARS:
-            self._leave_out(f"metadata longer than {MAX_METADATA_CHARS:,} characters as JSON")
+            self._leave_out(f"metadata longer than {MAX_METADATA_CHARS:,} characters as JSON", state)
             return {}
         return {"metadata": json.loads(text)}
 
     def run(self) -> EvalResult:
+        _require_int("allow_errors", self.allow_errors, minimum=0, fix=_ALLOW_ERRORS_FIX)
+        concurrency = _require_concurrency(self.concurrency)
+        if self.dataset_version is not None:
+            _require_int("dataset_version", self.dataset_version, minimum=1, fix=_VERSION_FIX)
+        if self.repeats is not None:
+            _require_int("repeats", self.repeats, minimum=1, fix=_REPEATS_FIX)
         client = self.client or Client()
         grant = resolve_final_check_grant(self._final_check_grant, allow_env=self.row_scope == "held_out")
         plan = resolve_plan(client, self.dataset, agent=self.agent, compare_to=self.compare_to,
                             version=self.dataset_version, repeats=self.repeats, scorers=self.scorers,
                             agent_hint=client.config.project, has_local_scorers=bool(self.local_scorers))
         ds, base, agent = plan["dataset"], plan["base"], plan["agent"]
-        scorer_ids = self._resolve_local(client, plan["scorers"])
-        fp = self._fingerprint()
+        state = _RunState()
+        scorer_ids = self._resolve_local(client, plan["scorers"], state)
+        fp = self._fingerprint(state)
         row_kwargs = {"final_check_grant": grant} if grant is not None else {}
         rows = scope_rows(client.rows(ds["id"], plan["version"], split=self.row_scope, **row_kwargs), self.row_scope)
         if not rows and self.row_scope == "held_out":
@@ -888,10 +1020,10 @@ class Eval(_EvalRun):
         if not rows:
             raise HumaxError(f"Version {plan['version']} of {ds['name']} has no rows.", "Add rows to the dataset in Humax OS.")
         held_out_rows = rows if self.row_scope == "held_out" else [r for r in rows if r.get("split") == "held_out"]
-        if held_out_rows and self._local:
+        if held_out_rows and state.local:
             need_expected = [
-                self._local_meta[sid]["name"] for sid, fn in self._local
-                if self._local_meta.get(sid, {}).get("decides_by") == "rule" and _scorer_takes_expected(fn)
+                state.local_meta[sid]["name"] for sid, fn in state.local
+                if state.local_meta.get(sid, {}).get("decides_by") == "rule" and _scorer_takes_expected(fn)
             ]
             if need_expected and all(r.get("expected") is None for r in held_out_rows):
                 names = ", ".join(need_expected)
@@ -905,16 +1037,15 @@ class Eval(_EvalRun):
         work = [(row, attempt) for attempt in range(plan["repeats"]) for row in rows]
         self._say(f"Running {getattr(self.task, '__name__', 'the task')} on {len(rows)} rows of {ds['name']} "
                   f"(version {plan['version']}), {plan['repeats']} attempt{'s' if plan['repeats'] != 1 else ''} each.")
-        self._span_observations = []
-        self._observe_spans = bool(fp and any(p in fp for p in fingerprints.PARTS) and _fp_observer.ensure_attached())
-        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
-            results = list(pool.map(lambda w: self._run_task(*w), work))
-        if self._observe_spans and fp is not None:
-            warning = _fingerprint_span_warning(fp, self._span_observations)
+        state.observe_spans = bool(fp and any(p in fp for p in fingerprints.PARTS) and _fp_observer.ensure_attached())
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            results = list(pool.map(lambda w: self._run_task(*w, state), work))
+        if state.observe_spans and fp is not None:
+            warning = _fingerprint_span_warning(fp, state.span_observations)
             if warning is not None:
                 self._say(warning)
         failed = [r for r in results if r.get("status") == "error"]
-        self._report_left_out()
+        self._report_left_out(state)
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
         body = {"name": self.name or f"SDK run on {ds['name']} {stamp}", "dataset_id": ds["id"],
                 "dataset_version": plan["version"], "agent_id": agent["id"] if agent else None,

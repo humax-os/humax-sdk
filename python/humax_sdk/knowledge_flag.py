@@ -5,9 +5,11 @@ boundary) with stdlib only so any agent runtime can mount ``report_knowledge_gap
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
+import stat
 import sys
 import threading
 import uuid
@@ -16,6 +18,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, TextIO, runtime_checkable
+
+from .feedback import _ensure_safe_parent_dir
 
 try:
     import fcntl
@@ -30,7 +34,7 @@ _ALLOWED_TOOL_ARGS = frozenset({"kind", "item_ref", "observed", "suggested_fix"}
 _REQUIRED_KEYS = frozenset({"schema_version", "flag_id", "recorded_at", "kind", "observed", "agent_id", "session_id", "taint", "acl_scope"})
 _ALLOWED_KEYS = _REQUIRED_KEYS | frozenset({"item_ref", "suggested_fix", "trace_id"})
 _RFC3339_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$")
-TOOL_DESCRIPTOR: dict[str, Any] = {
+_TOOL_DESCRIPTOR: dict[str, Any] = {
     "name": TOOL_NAME,
     "description": (
         "Report missing, wrong, stale, or conflicting curated knowledge observed during a turn. "
@@ -46,6 +50,26 @@ TOOL_DESCRIPTOR: dict[str, Any] = {
         },
     },
 }
+
+
+def tool_descriptor() -> dict[str, Any]:
+    """Return a fresh deep copy of the ``report_knowledge_gap`` MCP tool descriptor."""
+    return copy.deepcopy(_TOOL_DESCRIPTOR)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "TOOL_DESCRIPTOR":
+        return tool_descriptor()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted([*globals(), "TOOL_DESCRIPTOR"])
+
+
+class _ToolDescriptorAttr:
+    def __get__(self, instance: Any, owner: Any = None) -> dict[str, Any]:
+        return tool_descriptor()
 
 
 def _clean_id(value: Any, field: str, *, required: bool) -> str | None:
@@ -121,7 +145,7 @@ class FlagSink(Protocol):
 
 
 class JsonlFileFlagSink:
-    """Write-only local JSON Lines (``.jsonl``) sink with ``O_APPEND`` + ``flock`` (no read-back API)."""
+    """Write-only local JSON Lines (``.jsonl``) sink with ``O_APPEND`` + ``O_NOFOLLOW`` + ``flock`` + ``0o600`` (no read-back API)."""
 
     def __init__(self, path: str | Path) -> None:
         self.path, self._lock = Path(path), threading.Lock()
@@ -129,11 +153,19 @@ class JsonlFileFlagSink:
     def write(self, record: dict[str, Any]) -> None:
         payload = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(os.fspath(self.path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0), 0o600)
+            target = Path(os.path.abspath(os.fspath(self.path)))
+            _ensure_safe_parent_dir(target.parent)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd, locked = os.open(os.fspath(target), flags, 0o600), False
             try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+                    raise OSError("knowledge flag sink target must be a regular file owned by current user")
+                if hasattr(os, "fchmod") and (stat.S_IMODE(st.st_mode) & 0o077):
+                    os.fchmod(fd, 0o600)
                 if fcntl is not None:
                     fcntl.flock(fd, fcntl.LOCK_EX)
+                    locked = True
                 view, written = memoryview(payload), 0
                 while written < len(payload):
                     if (n := os.write(fd, view[written:])) <= 0:
@@ -142,7 +174,7 @@ class JsonlFileFlagSink:
                 os.fsync(fd)
             finally:
                 try:
-                    if fcntl is not None:
+                    if locked and fcntl is not None:
                         fcntl.flock(fd, fcntl.LOCK_UN)
                 finally:
                     os.close(fd)
@@ -247,7 +279,7 @@ def validate_flag_record(record: Mapping[str, Any]) -> list[str]:
 class KnowledgeFlagTool:
     """Write-only ``report_knowledge_gap`` MCP tool with session and daily caps."""
 
-    name, descriptor = TOOL_NAME, TOOL_DESCRIPTOR
+    name, descriptor = TOOL_NAME, _ToolDescriptorAttr()
 
     def __init__(self, sink: FlagSink, *, caps: FlagCaps | None = None, enabled: bool = True, clock: Callable[[], datetime] | None = None, id_factory: Callable[[], str] | None = None) -> None:
         self._sink, self.caps, self.enabled = sink, (caps if caps is not None else FlagCaps()), bool(enabled)
@@ -294,7 +326,7 @@ def handle_mcp_request(request: Mapping[str, Any], *, tool: KnowledgeFlagTool, c
     if method == "initialize":
         return _rpc(req_id, result={"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {"tools": {}}, "serverInfo": {"name": "knowledge-flag-tool", "version": "1.0.0"}})
     if method in ("notifications/initialized", "tools/list"):
-        return _rpc(req_id, result={} if method == "notifications/initialized" else {"tools": [TOOL_DESCRIPTOR]})
+        return _rpc(req_id, result={} if method == "notifications/initialized" else {"tools": [tool_descriptor()]})
     if method == "tools/call":
         if not isinstance(params := request.get("params"), Mapping) or params.get("name") != TOOL_NAME:
             msg = "Invalid params: object expected" if not isinstance(request.get("params"), Mapping) else f"Unknown tool: {request['params'].get('name')!r}"

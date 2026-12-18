@@ -8,6 +8,7 @@ import re
 import time
 import warnings
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import quote
@@ -15,8 +16,16 @@ from urllib.parse import quote
 import httpx
 
 from . import __version__
-from .config import FINAL_CHECK_GRANT_HEADER, Config, check_humax_api_key, get_config, resolve_final_check_grant
-from .errors import HumaxError
+from .config import (
+    FINAL_CHECK_GRANT_HEADER,
+    INVALID_HEADER_VALUE,
+    Config,
+    check_humax_api_key,
+    get_config,
+    resolve_final_check_grant,
+)
+from .errors import HumaxError, safe_error_text
+from .feedback import scrub_text
 
 UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 COMMIT_SHA = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
@@ -25,8 +34,88 @@ DECIDES_BY = frozenset({"rule", "model"})
 MAX_CHECK_NAME = 200
 MAX_CHECK_DESCRIPTION = 2000
 PAGE = 1000
+MAX_ROW_PAGES = 10_000
 RETRY_AFTER_CAP_S = 30.0
+MAX_ERROR_DETAIL_CHARS = 1000
+MAX_STRING_DETAIL_CHARS = 300
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", re.ASCII)
+_RETRY_AFTER_SECONDS = re.compile(r"\d+(?:\.\d+)?", re.ASCII)
+_HTTP_MONTHS = {
+    m: i for i, m in enumerate(
+        ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1
+    )
+}
+_HTTP_MONTH = "|".join(_HTTP_MONTHS)
+_IMF_FIXDATE = re.compile(
+    rf"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?P<d>\d{{2}}) (?P<m>{_HTTP_MONTH}) (?P<y>\d{{4}}) "
+    rf"(?P<H>\d{{2}}):(?P<M>\d{{2}}):(?P<S>\d{{2}}) GMT",
+    re.ASCII,
+)
+_RFC850_DATE = re.compile(
+    rf"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (?P<d>\d{{2}})-(?P<m>{_HTTP_MONTH})-(?P<y2>\d{{2}}) "
+    rf"(?P<H>\d{{2}}):(?P<M>\d{{2}}):(?P<S>\d{{2}}) GMT",
+    re.ASCII,
+)
+_ASCTIME_DATE = re.compile(
+    rf"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?P<m>{_HTTP_MONTH}) (?P<d> \d|\d{{2}}) "
+    rf"(?P<H>\d{{2}}):(?P<M>\d{{2}}):(?P<S>\d{{2}}) (?P<y>\d{{4}})",
+    re.ASCII,
+)
+
+
+def _check_timeout(value: Any, name: str) -> float:
+    try:
+        numeric = float("nan") if isinstance(value, bool) or not isinstance(value, (int, float)) else float(value)
+    except OverflowError:
+        numeric = float("nan")
+    if not math.isfinite(numeric) or numeric < 0:
+        raise HumaxError(f"{name} must be a finite, non-negative number.", "Pass 0 or a positive number of seconds.")
+    return numeric
+
+
+def _error_secrets(*values: Any) -> tuple[str, ...]:
+    out: list[str] = []
+    for value in values:
+        if isinstance(value, str):
+            clean = value.strip()
+            if len(clean) >= 8 and clean not in out:
+                out.append(clean)
+    return tuple(out)
+
+
+def _clean_error_text(value: str, max_chars: int, secrets: Sequence[str] = ()) -> str:
+    return scrub_text(value, secrets)[:max_chars]
+
+
+def _parse_retry_after_s(header: str | None) -> float:
+    raw = header.strip() if isinstance(header, str) else ""
+    wait = 10.0
+    if raw:
+        if _RETRY_AFTER_SECONDS.fullmatch(raw):
+            parsed = float(raw)
+            if math.isfinite(parsed):
+                wait = parsed
+        elif match := (_IMF_FIXDATE.fullmatch(raw) or _RFC850_DATE.fullmatch(raw) or _ASCTIME_DATE.fullmatch(raw)):
+            groups = match.groupdict()
+            now = datetime.fromtimestamp(time.time(), tz=UTC)
+            if "y2" in groups:
+                year = (now.year // 100) * 100 + int(groups["y2"])
+                if year - now.year > 50:
+                    year -= 100
+            else:
+                year = int(groups["y"])
+            try:
+                target = datetime(
+                    year, _HTTP_MONTHS[groups["m"]], int(groups["d"]),
+                    int(groups["H"]), int(groups["M"]), int(groups["S"]),
+                    tzinfo=UTC,
+                )
+            except ValueError:
+                pass
+            else:
+                wait = (target - now).total_seconds()
+    return min(max(wait, 1.0), RETRY_AFTER_CAP_S)
 
 
 def _encode_segment(value: str, name: str) -> str:
@@ -35,21 +124,42 @@ def _encode_segment(value: str, name: str) -> str:
     return quote(value, safe="")
 
 
-def _error(resp: httpx.Response) -> HumaxError:
+def _error(resp: httpx.Response, *, secrets: Sequence[str] = ()) -> HumaxError:
     message, fix, code = f"Humax OS answered {resp.status_code}.", None, None
     try:
-        detail = resp.json().get("detail")
-    except (ValueError, AttributeError):
+        body = resp.json()
+        detail = body.get("detail") if isinstance(body, Mapping) else None
+    except (ValueError, AttributeError, TypeError):
         detail = None
-    if isinstance(detail, dict):
-        message = detail.get("message") or message
-        fix, code = detail.get("fix"), detail.get("code")
+    if isinstance(detail, Mapping):
+        raw_message = detail.get("message")
+        if raw_message is not None and not (isinstance(raw_message, (str, dict, list)) and not raw_message):
+            cleaned = _clean_error_text(safe_error_text(raw_message), MAX_ERROR_DETAIL_CHARS, secrets)
+            if cleaned:
+                message = cleaned
+        raw_fix = detail.get("fix")
+        if isinstance(raw_fix, str):
+            fix = _clean_error_text(raw_fix, MAX_ERROR_DETAIL_CHARS, secrets)
+        raw_code = detail.get("code")
+        if isinstance(raw_code, str):
+            code = _clean_error_text(raw_code, MAX_ERROR_DETAIL_CHARS, secrets)
     elif isinstance(detail, str):
-        message = detail[:300]
+        cleaned = _clean_error_text(detail, MAX_STRING_DETAIL_CHARS, secrets)
+        if cleaned:
+            message = cleaned
     elif isinstance(detail, list) and detail:
-        first = detail[0] if isinstance(detail[0], dict) else {}
-        where = ".".join(str(p) for p in first.get("loc", [])[1:])
-        message = f"Humax OS did not accept the request. {where}: {first.get('msg', '')}".strip()
+        first = detail[0] if isinstance(detail[0], Mapping) else {}
+        raw_loc = first.get("loc")
+        where = ".".join(safe_error_text(p) for p in raw_loc[1:]) if isinstance(raw_loc, (list, tuple)) else ""
+        raw_msg = first.get("msg")
+        msg = safe_error_text(raw_msg) if raw_msg is not None else ""
+        cleaned = _clean_error_text(
+            f"Humax OS did not accept the request. {where}: {msg}".strip(),
+            MAX_ERROR_DETAIL_CHARS,
+            secrets,
+        )
+        if cleaned:
+            message = cleaned
         fix = "Check the values you pass."
     if resp.status_code == 401 and fix is None:
         fix = "Check the API key. It may be wrong, revoked or meant for another Humax OS address."
@@ -58,10 +168,25 @@ def _error(resp: httpx.Response) -> HumaxError:
 
 def _grant_headers(final_check_grant: str | None,
                    headers: Mapping[str, str] | None = None) -> dict[str, str] | None:
-    merged = dict(headers) if headers is not None else None
+    merged: dict[str, str] | None = None
+    if headers is not None:
+        if not isinstance(headers, Mapping):
+            raise HumaxError("Request headers must be a mapping of header names to strings.",
+                             "Pass a dict of HTTP header names and values.")
+        merged = {}
+        for name, value in headers.items():
+            if not isinstance(name, str) or not _HEADER_NAME.fullmatch(name):
+                raise HumaxError("Request header name is not valid.",
+                                 "Use standard HTTP header names without spaces, colons, or control characters.")
+            if not isinstance(value, str) or INVALID_HEADER_VALUE.search(value):
+                raise HumaxError(f"Request header {name} contains invalid characters.",
+                                 "Use printable ASCII characters without control or non-ASCII characters.")
+            merged = {k: v for k, v in merged.items() if k.lower() != name.lower()}
+            merged[name] = value
     token = resolve_final_check_grant(final_check_grant, allow_env=False)
     if token is not None:
-        merged = {**(merged or {}), FINAL_CHECK_GRANT_HEADER: token}
+        merged = {k: v for k, v in (merged or {}).items() if k.lower() != FINAL_CHECK_GRANT_HEADER.lower()}
+        merged[FINAL_CHECK_GRANT_HEADER] = token
     return merged
 
 
@@ -75,11 +200,12 @@ class Client:
     def __init__(self, config: Config | None = None, *, transport: httpx.BaseTransport | None = None,
                  timeout_s: float = 60.0, sleep=time.sleep) -> None:
         self.config = config or get_config()
-        check_humax_api_key(self.config.api_key)
+        clean_key = check_humax_api_key(self.config.api_key)
+        timeout_s = _check_timeout(timeout_s, "timeout_s")
         self._sleep = sleep
         self._http = httpx.Client(
             base_url=self.config.endpoint, transport=transport, timeout=timeout_s,
-            headers={"Authorization": f"Bearer {self.config.api_key}", "User-Agent": f"humax-sdk/{__version__}"})
+            headers={"Authorization": f"Bearer {clean_key}", "User-Agent": f"humax-sdk/{__version__}"})
 
     def close(self) -> None:
         self._http.close()
@@ -88,6 +214,36 @@ class Client:
                 final_check_grant: str | None = None, **kwargs: Any) -> Any:
         """One call. Rate limits wait and retry. A server error retries only for reads."""
         headers = _grant_headers(final_check_grant, kwargs.pop("headers", None))
+        header_grant = next(
+            (v for k, v in (headers or {}).items() if k.lower() == FINAL_CHECK_GRANT_HEADER.lower()),
+            None,
+        )
+        secrets = _error_secrets(self.config.api_key, header_grant)
+        if "timeout" in kwargs and not isinstance(kwargs["timeout"], httpx.Timeout):
+            kwargs["timeout"] = _check_timeout(kwargs["timeout"], "timeout")
+        if "json" in kwargs and kwargs["json"] is not None:
+            if any(kwargs.get(k) is not None for k in ("content", "data", "files")):
+                raise HumaxError(
+                    "Cannot pass json together with content, data, or files.",
+                    "Pass only one request body parameter.",
+                )
+            payload = kwargs.pop("json")
+            try:
+                encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError, RecursionError) as exc:
+                reason = (
+                    _clean_error_text(safe_error_text(exc), MAX_ERROR_DETAIL_CHARS, secrets)
+                    or "value is not JSON-serializable"
+                )
+                raise HumaxError(
+                    f"Request body could not be encoded as JSON: {reason}.",
+                    "Pass a JSON-serializable value without NaN, Infinity, or circular references.",
+                ) from None
+            kwargs["content"] = encoded
+            if headers is None:
+                headers = {"Content-Type": "application/json"}
+            elif not any(k.lower() == "content-type" for k in headers):
+                headers["Content-Type"] = "application/json"
         if headers is not None:
             kwargs["headers"] = headers
         attempts = 0
@@ -95,27 +251,35 @@ class Client:
             attempts += 1
             try:
                 resp = self._http.request(method, path, **kwargs)
+            except (httpx.LocalProtocolError, httpx.InvalidURL, httpx.UnsupportedProtocol, UnicodeEncodeError) as exc:
+                detail = (
+                    "" if isinstance(exc, (httpx.LocalProtocolError, UnicodeEncodeError))
+                    else _clean_error_text(safe_error_text(exc), MAX_ERROR_DETAIL_CHARS, secrets)
+                )
+                raise HumaxError(
+                    f"Humax OS request is not valid ({type(exc).__name__}): {detail}"
+                    if detail else f"Humax OS request is not valid ({type(exc).__name__}).",
+                    "Check the Humax OS endpoint URL, request path, headers, and input values.",
+                ) from None
             except httpx.TransportError as exc:
                 if retry_server_errors and attempts < 3:
                     self._sleep(attempts)
                     continue
-                raise HumaxError(f"Humax OS could not be reached at {self.config.endpoint}: {type(exc).__name__}.",
-                              "Check the address and your network, then run it again.") from None
+                msg = _clean_error_text(
+                    f"Humax OS could not be reached at {self.config.endpoint}: {type(exc).__name__}.",
+                    MAX_ERROR_DETAIL_CHARS,
+                    secrets,
+                )
+                raise HumaxError(msg, "Check the address and your network, then run it again.") from None
             if resp.status_code == 429 and attempts <= 5:
-                try:
-                    wait = float(resp.headers.get("Retry-After", "10"))
-                except ValueError:
-                    wait = 10.0
-                if not math.isfinite(wait):
-                    wait = 10.0
-                self._sleep(min(max(wait, 1.0), RETRY_AFTER_CAP_S))
+                self._sleep(_parse_retry_after_s(resp.headers.get("Retry-After")))
                 continue
             if resp.status_code in (502, 503, 504) and retry_server_errors and attempts < 3:
                 self._sleep(attempts)
                 continue
             if resp.status_code >= 300:
-                raise _error(resp)
-            if resp.status_code == 204:
+                raise _error(resp, secrets=secrets)
+            if resp.status_code in (204, 205):
                 return None
             try:
                 return resp.json()
@@ -152,15 +316,61 @@ class Client:
     def rows(self, dataset_id: str, version: int | None = None, *, split: str | None = None,
              final_check_grant: str | None = None) -> list[dict[str, Any]]:
         encoded_id = _encode_segment(dataset_id, "dataset_id")
+        size = PAGE
+        if type(size) is not int or size <= 0:
+            raise HumaxError("Page size must be a positive integer.", "Set PAGE to an integer greater than 0.")
         grant = resolve_final_check_grant(final_check_grant, allow_env=split == "held_out")
         kwargs = _header_kwargs(grant)
         rows: list[dict[str, Any]] = []
-        while True:
+        seen_ids: set[str | int | float] = set()
+        prev_no_id_page: str | None = None
+        for _ in range(MAX_ROW_PAGES):
             page = self.get(f"/v1/datasets/{encoded_id}/rows", version=version, split=split,
-                            limit=PAGE, offset=len(rows), **kwargs)
+                            limit=size, offset=len(rows), **kwargs)
+            if not isinstance(page, list):
+                raise HumaxError(
+                    "Humax OS returned an invalid dataset rows response.",
+                    "Check the Humax OS endpoint address and try again.",
+                    code="invalid_response",
+                )
             rows.extend(page)
-            if len(page) < PAGE:
+            if len(page) < size:
                 return rows
+            all_have_ids = True
+            added = 0
+            for row in page:
+                rid = row.get("id") if isinstance(row, Mapping) else None
+                if (isinstance(rid, str) and rid != "") or (
+                    not isinstance(rid, bool)
+                    and (isinstance(rid, int) or (isinstance(rid, float) and math.isfinite(rid)))
+                ):
+                    if rid not in seen_ids:
+                        seen_ids.add(rid)
+                        added += 1
+                else:
+                    all_have_ids = False
+            if all_have_ids:
+                prev_no_id_page = None
+                if added == 0:
+                    raise HumaxError(
+                        "Humax OS repeated the same page of dataset rows without advancing.",
+                        "Check that the Humax OS server supports offset pagination for dataset rows.",
+                        code="invalid_response",
+                    )
+            else:
+                sig = json.dumps(page, sort_keys=True, default=safe_error_text)
+                if sig == prev_no_id_page:
+                    raise HumaxError(
+                        "Humax OS repeated the same page of dataset rows without advancing.",
+                        "Check that the Humax OS server supports offset pagination for dataset rows.",
+                        code="invalid_response",
+                    )
+                prev_no_id_page = sig
+        raise HumaxError(
+            "The dataset row pagination limit was reached.",
+            "Check that the dataset size is expected and the server supports offset pagination.",
+            code="invalid_response",
+        )
 
     def scorers(self) -> list[dict[str, Any]]:
         return self.get("/v1/scorers")
