@@ -2,6 +2,10 @@
 
 All notable changes to `@humax-os/sdk` are recorded here.
 
+## 0.1.2
+
+- **Anthropic SDK from 0.80.0:** The package now installs next to `@anthropic-ai/sdk` 0.80.0 and later. The limit was 0.134.0, and npm refused the install on an older SDK. `messages.stream` also ends its span on those versions when a `connect` listener throws.
+
 ## 0.1.1
 
 - **Anthropic tracing and SSE parsing:** Fixed span tracking without a registered OpenTelemetry context manager, ended spans on stream `connect` errors, pre-iteration aborts, `parse()`, `_thenUnwrap()`, and missing streamed bodies, preserved original wrap options when `beta.messages` is attached later, routed interleaved content block deltas by index, capped streaming SSE buffers and removed quadratic re-parsing, preserved SSE line-versus-chunk framing, and handled unstringifiable `ToolCall.result()` errors and non-iterable message content without setting `aq.redaction.failed`.

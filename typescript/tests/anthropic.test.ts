@@ -1,5 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
+import { VERSION as SDK_VERSION } from "@anthropic-ai/sdk/version";
 import { context, propagation, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor, type ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
@@ -7,6 +8,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import * as aq from "../src/index.js";
+
+// These tests also run on the oldest SDK the package accepts, which lacks two things the newest one has.
+const [sdkMajor, sdkMinor] = SDK_VERSION.split(".").map(Number) as [number, number];
+const sdkSince = (major: number, minor: number): boolean =>
+  sdkMajor > major || (sdkMajor === major && sdkMinor >= minor);
+const SDK_WRITES_SPANS = sdkSince(0, 134);
+const SDK_HAS_THREADS = sdkSince(1, 4);
 
 const MODEL = "claude-sonnet-4-6";
 const SYSTEM = "You classify invoices.";
@@ -125,8 +133,8 @@ describe("wrapAnthropic", () => {
     expect(span.attributes).not.toHaveProperty("aq.content.not_recorded");
 
     // The SDK's own span is under ours, so the Workbench counts the call once.
-    expect(sdkSpans()).toHaveLength(1);
-    expect(sdkSpans()[0]!.parentSpanContext?.spanId).toBe(span.spanContext().spanId);
+    expect(sdkSpans()).toHaveLength(SDK_WRITES_SPANS ? 1 : 0);
+    for (const sdk of sdkSpans()) expect(sdk.parentSpanContext?.spanId).toBe(span.spanContext().spanId);
   });
 
   it("writes zero cache tokens for a call that used no cache, and where the request ran", async () => {
@@ -160,8 +168,8 @@ describe("wrapAnthropic", () => {
     });
     expect(content(span, "gen_ai.output.messages")).toEqual(
       [{ role: "assistant", parts: [{ type: "text", content: "Category: travel" }], finish_reason: "end_turn" }]);
-    expect(sdkSpans()).toHaveLength(1);
-    expect(sdkSpans()[0]!.parentSpanContext?.spanId).toBe(span.spanContext().spanId);
+    expect(sdkSpans()).toHaveLength(SDK_WRITES_SPANS ? 1 : 0);
+    for (const sdk of sdkSpans()) expect(sdk.parentSpanContext?.spanId).toBe(span.spanContext().spanId);
   });
 
   it("ends the span without an error when the caller stops reading a stream early", async () => {
@@ -216,7 +224,7 @@ describe("wrapAnthropic", () => {
       [{ role: "user", parts: [{ type: "text", content: QUESTION }] }]);
     expect(content(span, "gen_ai.output.messages")).toEqual(
       [{ role: "assistant", parts: [{ type: "text", content: "Category: travel" }], finish_reason: "end_turn" }]);
-    expect(sdkSpans().length).toBeGreaterThan(0);
+    expect(sdkSpans().length > 0).toBe(SDK_WRITES_SPANS);
     for (const sdk of sdkSpans()) expect(sdk.parentSpanContext?.spanId).toBe(span.spanContext().spanId);
   });
 
@@ -599,6 +607,7 @@ describe("wrapAnthropic", () => {
     expect(only().attributes).not.toHaveProperty("aq.content.not_recorded");
 
     // Multi-turn BetaMessageThread emits thread continuation on turn 2.
+    if (!SDK_HAS_THREADS) return;
     exporter.reset();
     const thread = client.beta.messages.thread(PARAMS);
     await thread.send({ role: "user", content: "First" });
@@ -846,6 +855,16 @@ describe("wrapAnthropic", () => {
     expect(finished()[0]!.attributes["gen_ai.response.id"]).toBe("msg_1");
   });
 
+  it("keeps a stream whose `on` refuses the end event", async () => {
+    const own = { on: () => { throw new Error("unknown event"); } };
+    const custom = { messages: {
+      create: async (_params: any): Promise<any> => message(),
+      stream(params: any): any { this.create(params).then(() => undefined); return own; },
+    } };
+    expect(aq.wrapAnthropic(custom).messages.stream(PARAMS)).toBe(own);
+    await vi.waitFor(() => expect(ours()).toHaveLength(1));
+  });
+
   it("ends the span when a stream connect listener throws or a stream is aborted before iteration", async () => {
     const client = aq.wrapAnthropic(sdkClient());
 
@@ -854,12 +873,14 @@ describe("wrapAnthropic", () => {
     await expect(s1.finalMessage()).rejects.toThrow("connect boom");
     await vi.waitFor(() => expect(ours()).toHaveLength(1));
 
-    exporter.reset();
-    const thread = client.beta.messages.thread(PARAMS);
-    const s2 = thread.stream({ role: "user", content: "hi" });
-    s2.on("connect", () => { throw new Error("thread connect boom"); });
-    await expect(s2.finalMessage()).rejects.toThrow("thread connect boom");
-    await vi.waitFor(() => expect(ours()).toHaveLength(1));
+    if (SDK_HAS_THREADS) {
+      exporter.reset();
+      const thread = client.beta.messages.thread(PARAMS);
+      const s2 = thread.stream({ role: "user", content: "hi" });
+      s2.on("connect", () => { throw new Error("thread connect boom"); });
+      await expect(s2.finalMessage()).rejects.toThrow("thread connect boom");
+      await vi.waitFor(() => expect(ours()).toHaveLength(1));
+    }
 
     exporter.reset();
     const raw = await client.messages.create({ ...PARAMS, stream: true });
@@ -950,9 +971,11 @@ describe("wrapAnthropic", () => {
       apiKey: "k", maxRetries: 0,
       fetch: (async () => new Response(null, { status: 200, headers: { "content-type": "text/event-stream" } })) as any,
     }));
-    const nullThread = nullBodyClient.beta.messages.thread(PARAMS);
-    await expect(nullThread.stream({ role: "user", content: "hi" }).finalMessage()).rejects.toThrow();
-    await vi.waitFor(() => expect(ours()).toHaveLength(1));
+    if (SDK_HAS_THREADS) {
+      const nullThread = nullBodyClient.beta.messages.thread(PARAMS);
+      await expect(nullThread.stream({ role: "user", content: "hi" }).finalMessage()).rejects.toThrow();
+      await vi.waitFor(() => expect(ours()).toHaveLength(1));
+    }
 
     exporter.reset();
     const noReader = aq.wrapAnthropic(fakeClient(() => {

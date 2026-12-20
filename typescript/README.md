@@ -23,8 +23,8 @@ If you are working from source or installing in an air-gapped environment:
 ```bash
 npm ci
 npm run build
-npm pack   # creates humax-os-sdk-0.1.1.tgz
-npm install ./humax-os-sdk-0.1.1.tgz
+npm pack   # creates humax-os-sdk-0.1.2.tgz
+npm install ./humax-os-sdk-0.1.2.tgz
 ```
 
 Import and CLI:
@@ -248,7 +248,7 @@ With a bundler, the SDK may not find the framework. Pass it in:
 
 For an agent that calls Claude through `@anthropic-ai/sdk` directly. Wrap the
 client once where the agent builds it. Call sites do not change. The wrapper
-works with `@anthropic-ai/sdk` 0.134.0 and later.
+works with `@anthropic-ai/sdk` 0.80.0 and later.
 
 ```ts
 import Anthropic from "@anthropic-ai/sdk";

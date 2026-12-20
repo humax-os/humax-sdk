@@ -901,7 +901,15 @@ function wrapMessages(messages: any, cfg: Config): void {
     }
     const unused = mark.pending;
     mark.pending = undefined;
-    if (!unused) return result;
+    if (!unused) {
+      // `create` reads the stream and ends the span. Before 0.134 the SDK left that stream unread and open when a
+      // `connect` listener threw, so the end of the helper ends the span too. An `error` listener would hide
+      // the caller's unhandled rejection.
+      try {
+        if (isStream && typeof result?.on === "function") result.on("end", () => call.finish(undefined));
+      } catch { /* a stream object of the caller's own may refuse the event */ }
+      return result;
+    }
     const effective = isStream && params.stream !== true ? { ...params, stream: true } : params;
     return typeof result?.then === "function" ? later(result, unused, effective) : finished(result, unused, effective);
   };
