@@ -190,7 +190,7 @@ def describe_agent(payload: Any, agent: Any, *, allowed_models: Iterable[str],
     """
     if not isinstance(payload, Mapping) or payload.get(DESCRIBE_KEY) is not True:
         return None
-    _mark_describe_span()
+    _mark_describe_span(env)
     if not overrides_enabled(env):
         return {"aq": {"describe": None, "describe_ignored": f"{ENV_FLAG} is not set on this deployment"}}
     return describe(payload, **_defaults(agent), allowed_models=allowed_models, env=env,

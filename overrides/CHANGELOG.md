@@ -2,6 +2,10 @@
 
 All notable changes to `humax-overrides` are recorded here.
 
+## Unreleased
+
+- **Tracing kill switch:** Setting `HUMAX_TRACING_DISABLED` (or legacy `AQ_TRACING_DISABLED`) to `1`, `true`, `yes`, or `on` (case-insensitive) skips OpenTelemetry span creation and span attribute writes across `anthropic.wrap()`, `anthropic.run()`, `model_call()`, `tool_call()`, `CallReceipts`, `record_span_attributes()`, `Skill.load()`, `fail_open`, `openai_agents`, and `strands` without altering calls, routing, or receipts. Added `ENV_TRACING_DISABLED` and `tracing_disabled()`.
+
 ## 0.1.2
 
 - **HTTPX 2 fail-open support:** `wrap_fail_open`, `FailOpenTransport`, and `AsyncFailOpenTransport` now work with `httpx2` alongside `httpx` 0.x (including newer sync and async `anthropic` and `openai` clients), while keeping `humax-overrides` zero-dependency.

@@ -4,6 +4,7 @@
  * Call `init` first, so the spans have somewhere to go. The framework stays
  * your own dependency. This SDK does not install it.
  */
+import { isTracingDisabled } from "../config.js";
 import { AQError } from "../errors.js";
 import { makeHandlerClass, type LangChainTracerBase } from "./langgraph.js";
 import { AgentsProcessor } from "./openaiAgents.js";
@@ -95,6 +96,10 @@ async function langgraph(options: InstrumentOptions): Promise<object> {
  * processor replacement API. A later additive-to-exclusive request is refused.
  */
 export async function instrument(framework: Framework, options: InstrumentOptions = {}): Promise<any> {
+  if (framework !== "openai-agents" && framework !== "langgraph") {
+    throw new AQError(`AQ cannot instrument ${String(framework)}.`, "Use langgraph or openai-agents.");
+  }
+  if (isTracingDisabled()) return null;
   options = { ...options };
   const known = done.get(framework);
   if (known) {
@@ -104,12 +109,7 @@ export async function instrument(framework: Framework, options: InstrumentOption
     }
     return known.pending;
   }
-  let pending: Promise<unknown>;
-  if (framework === "openai-agents") pending = openaiAgents(options);
-  else if (framework === "langgraph") pending = langgraph(options);
-  else {
-    throw new AQError(`AQ cannot instrument ${String(framework)}.`, "Use langgraph or openai-agents.");
-  }
+  const pending: Promise<unknown> = framework === "openai-agents" ? openaiAgents(options) : langgraph(options);
   done.set(framework, { pending, exclusive: Boolean(options.exclusive) });
   try {
     return await pending;

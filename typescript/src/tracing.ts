@@ -7,23 +7,151 @@
  * registered. Traces map to a connected agent by `service.name`, which is the
  * `project` you pass to `init`.
  */
-import { SpanStatusCode, trace, type Attributes, type AttributeValue, type Context, type Span, type Tracer } from "@opentelemetry/api";
+import {
+  INVALID_SPAN_CONTEXT, SpanStatusCode, trace, type Attributes, type AttributeValue, type Context, type Span,
+  type Tracer,
+} from "@opentelemetry/api";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
 import { resourceFromAttributes } from "@opentelemetry/resources";
-import { BatchSpanProcessor, type ReadableSpan, type SpanProcessor } from "@opentelemetry/sdk-trace-base";
+import {
+  BatchSpanProcessor, type ReadableSpan, type SpanExporter, type SpanProcessor,
+} from "@opentelemetry/sdk-trace-base";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 
-import { assertSafeEndpoint, type Config } from "./config.js";
+import { assertSafeEndpoint, isTracingDisabled, type Config } from "./config.js";
 import { AQError } from "./errors.js";
 
 export const TRACES_PATH = "/v1/otel/v1/traces";
 const TRACER_NAME = "aq-sdk-ts";
+const NOOP_SPAN: Span = trace.wrapSpanContext(INVALID_SPAN_CONTEXT);
+const NOOP_SPAN_PROCESSOR: SpanProcessor = {
+  onStart() {},
+  onEnd() {},
+  forceFlush() { return Promise.resolve(); },
+  shutdown() { return Promise.resolve(); },
+};
 
 /** The parts of an SDK tracer provider this module uses. */
 interface FlushableProvider {
   forceFlush(): Promise<void>;
   addSpanProcessor?: (processor: SpanProcessor) => void;
   _activeSpanProcessor?: { _spanProcessors?: SpanProcessor[] };
+}
+
+/** The sends that have not finished. `forceFlush` does not wait for one that began before it. */
+const sending = new Set<Promise<boolean>>();
+
+/** Gets a text and returns the text to send, or null to leave it out. */
+export type Redact = (text: string) => string | null | undefined;
+
+const ERROR_TEXTS = ["exception.message", "exception.stacktrace"];
+let redact: Redact | null = null; // Set by `init`. Read when spans leave, so it covers the spans that wait.
+
+/** Pass the error texts of every span through `next` before the span leaves for Humax OS. Null sends them raw. */
+export function setRedact(next: Redact | null | undefined): void {
+  if (next != null && typeof next !== "function") {
+    throw new AQError("redact must be a function from text to text or null.",
+      "Pass redact: myFunction to init(), or leave it out.");
+  }
+  redact = next ?? null;
+}
+
+/**
+ * `span` with its ERROR status text and the message and stack trace of its exceptions through `mask`. A text for
+ * which `mask` returns null is left out, and the status then names the type of the exception. When `mask` fails,
+ * all of them are left out and `aq.redaction.failed` says so. The span itself stays as it is, because every
+ * exporter of the tracer provider gets the same object.
+ */
+function redacted(span: ReadableSpan, mask: Redact): ReadableSpan {
+  const text = span.status.code === SpanStatusCode.ERROR ? span.status.message : undefined;
+  if (!text && !span.events.some((event) => ERROR_TEXTS.some((key) => key in (event.attributes ?? {})))) return span;
+
+  const clean = (raw: unknown): string | null => {
+    const out: unknown = mask(String(raw));
+    if (out === null || out === undefined || typeof out === "string") return out ?? null;
+    void Promise.resolve(out).catch(() => {}); // An async function that fails must not end the process.
+    throw new TypeError("redact did not return text or null");
+  };
+  const rebuild = (through: (raw: unknown) => string | null): Pick<ReadableSpan, "events" | "status"> => {
+    let kind: AttributeValue | undefined;
+    const events = span.events.map((event) => {
+      const attributes = { ...event.attributes };
+      kind = attributes["exception.type"] ?? kind;
+      for (const key of ERROR_TEXTS) {
+        if (!(key in attributes)) continue;
+        const value = through(attributes[key]);
+        if (value === null) delete attributes[key];
+        else attributes[key] = value;
+      }
+      return { ...event, attributes };
+    });
+    if (!text) return { events, status: span.status };
+    const message = through(text) ?? (kind === undefined ? undefined : String(kind));
+    return { events, status: { code: SpanStatusCode.ERROR, message } };
+  };
+
+  let changed: Pick<ReadableSpan, "events" | "status" | "attributes">;
+  try {
+    changed = { ...rebuild(clean), attributes: span.attributes };
+  } catch {
+    // The customer's function failed, so none of the texts leaves the process.
+    changed = { ...rebuild(() => null), attributes: { ...span.attributes, "aq.redaction.failed": true } };
+  }
+  return {
+    name: span.name,
+    kind: span.kind,
+    spanContext: () => span.spanContext(),
+    parentSpanContext: span.parentSpanContext,
+    startTime: span.startTime,
+    endTime: span.endTime,
+    links: span.links,
+    duration: span.duration,
+    ended: span.ended,
+    resource: span.resource,
+    instrumentationScope: span.instrumentationScope,
+    droppedAttributesCount: span.droppedAttributesCount,
+    droppedEventsCount: span.droppedEventsCount,
+    droppedLinksCount: span.droppedLinksCount,
+    ...changed,
+  };
+}
+
+class KillSwitchSpanExporter implements SpanExporter {
+  private readonly inner: SpanExporter;
+
+  constructor(inner: SpanExporter) {
+    this.inner = inner;
+  }
+
+  export(spans: ReadableSpan[], resultCallback: Parameters<SpanExporter["export"]>[1]): void {
+    if (isTracingDisabled()) {
+      resultCallback({ code: 0 });
+      return;
+    }
+    let finished!: (sent: boolean) => void;
+    const send = new Promise<boolean>((resolve) => { finished = resolve; });
+    sending.add(send);
+    void send.then(() => sending.delete(send));
+    try {
+      const clean = redact;
+      this.inner.export(clean ? spans.map((span) => redacted(span, clean)) : spans, (result) => {
+        finished(result.code === 0);
+        resultCallback(result);
+      });
+    } catch (err) {
+      finished(false);
+      throw err;
+    }
+  }
+
+  shutdown(): Promise<void> {
+    return this.inner.shutdown();
+  }
+
+  forceFlush(): Promise<void> {
+    if (isTracingDisabled()) return Promise.resolve();
+    return this.inner.forceFlush ? this.inner.forceFlush() : Promise.resolve();
+  }
 }
 
 class DelegatingSpanProcessor implements SpanProcessor {
@@ -34,14 +162,17 @@ class DelegatingSpanProcessor implements SpanProcessor {
   }
 
   onStart(started: Parameters<SpanProcessor["onStart"]>[0], parentContext: Context): void {
+    if (isTracingDisabled()) return;
     this.inner?.onStart(started, parentContext);
   }
 
   onEnd(ended: ReadableSpan): void {
+    if (isTracingDisabled()) return;
     this.inner?.onEnd(ended);
   }
 
   forceFlush(): Promise<void> {
+    if (isTracingDisabled()) return Promise.resolve();
     return this.inner ? this.inner.forceFlush() : Promise.resolve();
   }
 
@@ -80,11 +211,12 @@ function shutdownQuietly(processor: SpanProcessor | null): void {
 export function spanProcessor(config: Config): SpanProcessor {
   const endpoint = typeof config.endpoint === "string" ? config.endpoint.replace(/\/+$/, "") : "";
   assertSafeEndpoint(endpoint);
-  const exporter = new OTLPTraceExporter({
+  if (isTracingDisabled()) return NOOP_SPAN_PROCESSOR;
+  const exporter = new KillSwitchSpanExporter(new OTLPTraceExporter({
     url: endpoint + TRACES_PATH,
     headers: { Authorization: `Bearer ${config.apiKey}` },
-  });
-  return new BatchSpanProcessor(exporter);
+  }));
+  return new DelegatingSpanProcessor(new BatchSpanProcessor(exporter));
 }
 
 function registered(): FlushableProvider | null {
@@ -111,7 +243,14 @@ function addTo(existing: FlushableProvider, processor: SpanProcessor): void {
  * Install or replace the exporter for `config`'s endpoint and key. Returns the provider that carries it.
  * Note: OpenTelemetry's global tracer provider keeps its initial `service.name` resource if `project` changes later.
  */
-export function setup(config: Config): FlushableProvider {
+export function setup(config: Config): FlushableProvider | null {
+  if (isTracingDisabled()) {
+    const prev = provider ? delegates.get(provider)?.swap(null) ?? null : null;
+    provider = null;
+    activeMarker = null;
+    shutdownQuietly(prev);
+    return null;
+  }
   const endpoint = typeof config.endpoint === "string" ? config.endpoint.replace(/\/+$/, "") : "";
   const marker = `${endpoint}\u0000${config.apiKey}`;
   const existing = registered();
@@ -180,20 +319,45 @@ export async function shutdown(): Promise<void> {
 export function resetTracing(): void {
   const prev = provider ? delegates.get(provider)?.swap(null) ?? null : null;
   delegates = new WeakMap();
+  sending.clear();
+  redact = null;
   provider = null;
   activeMarker = null;
   shutdownQuietly(prev);
 }
 
-/** Send the spans that are still waiting. Await it before a short script ends. */
-export async function flush(): Promise<boolean> {
-  if (provider === null) return true;
+async function sendWaiting(target: FlushableProvider): Promise<boolean> {
+  const underWay = [...sending];
   try {
-    await provider.forceFlush();
-    return true;
+    await target.forceFlush();
+    return (await Promise.all(underWay)).every(Boolean);
   } catch {
     return false;
   }
+}
+
+const DEFAULT_FLUSH_MS = 10_000;
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
+
+/**
+ * Send the spans that are still waiting, and wait for that no longer than `timeoutMs`. Await it before a short
+ * script ends.
+ *
+ * True means that every one of them was sent. False means that some were not: the time ran out, and the send goes on
+ * in the background, or Humax OS refused them or could not be reached. It never rejects.
+ */
+export async function flush(timeoutMs = DEFAULT_FLUSH_MS): Promise<boolean> {
+  if (isTracingDisabled() || provider === null) return true;
+  // `process.on("SIGTERM", humax.flush)` passes the name of the signal.
+  const limit = typeof timeoutMs === "number" && !Number.isNaN(timeoutMs) ? timeoutMs : DEFAULT_FLUSH_MS;
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), Math.min(limit, LONGEST_TIMER_MS));
+    timer.unref();
+  });
+  const sent = await Promise.race([sendWaiting(provider), late]);
+  clearTimeout(timer);
+  return sent;
 }
 
 function tracer(): Tracer {
@@ -288,6 +452,7 @@ export function span<T>(name: string, fn: (span: Span) => T): T;
 export function span<T>(name: string, attrsOrFn: Record<string, unknown> | null | undefined | ((span: Span) => T),
                         maybeFn?: (span: Span) => T): T {
   const fn = (typeof attrsOrFn === "function" ? attrsOrFn : maybeFn) as (span: Span) => T;
+  if (isTracingDisabled()) return fn(NOOP_SPAN);
   const attrs = typeof attrsOrFn === "function" || attrsOrFn == null ? {} : attrsOrFn;
   return tracer().startActiveSpan(name, { attributes: toAttributes(attrs) }, (current) => {
     let isAsync = false;

@@ -12,7 +12,7 @@ import { isSpanContextValid, trace, type Attributes, type Context, type Span } f
 import type { ReadableSpan, SpanProcessor } from "@opentelemetry/sdk-trace-base";
 
 import { Client, pick } from "./client.js";
-import { resolveFinalCheckGrant } from "./config.js";
+import { isTracingDisabled, resolveFinalCheckGrant } from "./config.js";
 import { AQError, HumaxError, RegressionError } from "./errors.js";
 import { checkFingerprint, checkPrompt, checkVersion, FINGERPRINT_PARTS, FINGERPRINT_VERSION, SHA256_HEX, sha256Text,
          SPAN_PREFIX, type Fingerprint, type FingerprintPart, type UploadFingerprint } from "./fingerprints.js";
@@ -75,6 +75,7 @@ export class EvalFingerprintObserver implements SpanProcessor {
   private readonly attached = new WeakSet<object>();
 
   ensureAttached(): boolean {
+    if (isTracingDisabled()) return false;
     try {
       const global = trace.getTracerProvider() as unknown as { getDelegate?: () => unknown };
       const delegate = (typeof global.getDelegate === "function" ? global.getDelegate() : global) as {

@@ -30,10 +30,10 @@ Humax OS server also serves the wheel directly. Replace `https://humax.example.c
 with your Humax OS address:
 
 ```bash
-pip install "humax-sdk @ https://humax.example.com/sdk/humax_sdk-0.1.2-py3-none-any.whl"
-pip install "humax-sdk[langgraph] @ https://humax.example.com/sdk/humax_sdk-0.1.2-py3-none-any.whl"
-pip install "humax-sdk[openai-agents] @ https://humax.example.com/sdk/humax_sdk-0.1.2-py3-none-any.whl"
-pip install "humax-sdk[evidence] @ https://humax.example.com/sdk/humax_sdk-0.1.2-py3-none-any.whl"
+pip install "humax-sdk @ https://humax.example.com/sdk/humax_sdk-0.1.3-py3-none-any.whl"
+pip install "humax-sdk[langgraph] @ https://humax.example.com/sdk/humax_sdk-0.1.3-py3-none-any.whl"
+pip install "humax-sdk[openai-agents] @ https://humax.example.com/sdk/humax_sdk-0.1.3-py3-none-any.whl"
+pip install "humax-sdk[evidence] @ https://humax.example.com/sdk/humax_sdk-0.1.3-py3-none-any.whl"
 ```
 
 Import and CLI:
@@ -154,6 +154,33 @@ does not keep the span open while a synchronous generator is consumed.
 
 If your program already set up an OpenTelemetry tracer provider, `init` adds
 the Humax OS exporter to it. Call `humax.flush()` at the end of a short script.
+
+`humax.flush(timeout_ms)` waits no longer than its timeout, 10 seconds by
+default, and never raises. It returns `True` when every waiting span was sent.
+It returns `False` when the time ran out, and the send then goes on in the
+background, or when Humax OS refused the spans or could not be reached.
+
+### Keep personal data out of error texts
+
+An error often quotes the input, for example `no user anna@example.com`. Pass
+a function to `init` that takes a text and returns the text to send:
+
+```python
+humax.init(project="my-agent", redact=my_redact)
+```
+
+- `init` sends the spans of every OpenTelemetry-instrumented library in the
+  process, not only your own. `redact` covers the error texts of all of them,
+  but not their attributes: the status text of a failed span, and the message
+  and stack trace of each exception.
+- Return `None` to leave a text out. The span then names only the type of the
+  error. If `redact` raises, all error texts of that span stay out, and the
+  span carries `aq.redaction.failed`.
+- It runs on a background thread, just before the spans leave. Other exporters
+  on your tracer provider still get the original texts.
+- `wrap`, `model_call` and `tool_call` still take their own `redact`, for
+  prompts, answers and tool data. A later `init`
+  without `redact` keeps the function, and `redact=None` turns it off.
 
 ### Send the fingerprint from production
 

@@ -2,6 +2,14 @@
 
 All notable changes to `humax-sdk` are recorded here.
 
+## 0.1.3
+
+- **Tracing kill switch:** Setting `HUMAX_TRACING_DISABLED` (or legacy `AQ_TRACING_DISABLED`) to `1`, `true`, `yes`, or `on` (case-insensitive) cleanly skips OpenTelemetry exporter creation, background processor scheduling, span creation, framework instrumentation, feedback span writes, and network export across `init()`, `setup()`, `span()`, `trace()`, `instrument()`, `model_call()`, `tool_call()`, `send_feedback_handler()`, `MCPServer`, and `flush()` without altering application or model calls. Added `ENV_TRACING_DISABLED` and `tracing_disabled()`.
+- **Commit-bound CI gate:** `humax gate --experiment <id> --commit <sha>` now checks the experiment's recorded commit SHA case-insensitively (40- or 64-character hex) and sends `commit_sha` to the server's verdict endpoint. If the experiment ran on a different commit or has no recorded commit SHA, the gate exits with code `3` (cannot be judged) and a clear reason instead of passing or reporting below-bar. Without `--commit`, behavior is unchanged.
+- **Client:** `Client.task_verdict()` now accepts an optional `commit_sha` keyword argument.
+- **`flush()` keeps its timeout:** `flush(timeout_ms)` now returns at its timeout, and the send goes on in the background. Before, a slow or unreachable server held the caller for as long as the send took, whatever the timeout. It now returns `False` when a span was not sent: the time ran out, or the server refused the spans or could not be reached. Before, it could return `True` in these cases. It no longer raises when a span processor raises.
+- **`init(redact=...)`:** A function from text to text or `None` that covers the error texts of every span the SDK sends: the status text, and the message and stack trace of each exception. That includes the spans of other instrumented libraries in the process. Attributes stay as they are. A later `init` without it keeps the function, and `None` turns it off. Without it, nothing changes.
+
 ## 0.1.2
 
 - **Clearer errors for bad settings:** `Eval`, `get_dataset()`, `humax eval run` and `humax gate` now stop with a clear error when `repeats` or the dataset version is below `1`, or when `allow_errors` is below `0`. The CLI exits with code `2` in these cases. Before, a version of `0` fell back to the baseline or latest version. Bad timeouts, header values and request bodies now also raise `HumaxError`.

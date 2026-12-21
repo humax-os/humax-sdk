@@ -35,10 +35,10 @@ Inspect the repository first to detect the language, model client, and agent fra
 Install `humax-sdk` from the workspace wheel (or from PyPI once published):
 
 ```bash
-pip install "humax-sdk @ https://<your-humax-host>/sdk/humax_sdk-0.1.2-py3-none-any.whl"
+pip install "humax-sdk @ https://<your-humax-host>/sdk/humax_sdk-0.1.3-py3-none-any.whl"
 # Optional framework extras (OpenInference instrumentors):
-pip install "humax-sdk[langgraph] @ https://<your-humax-host>/sdk/humax_sdk-0.1.2-py3-none-any.whl"
-pip install "humax-sdk[openai-agents] @ https://<your-humax-host>/sdk/humax_sdk-0.1.2-py3-none-any.whl"
+pip install "humax-sdk[langgraph] @ https://<your-humax-host>/sdk/humax_sdk-0.1.3-py3-none-any.whl"
+pip install "humax-sdk[openai-agents] @ https://<your-humax-host>/sdk/humax_sdk-0.1.3-py3-none-any.whl"
 ```
 
 For `humax-sdk` setups (except LiteLLM below), initialize tracing once at agent startup so `HUMAX_ENDPOINT` and `HUMAX_API_KEY` are read from the environment:

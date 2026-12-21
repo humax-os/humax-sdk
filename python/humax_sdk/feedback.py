@@ -26,6 +26,15 @@ SCHEMA_VERSION, TOOL_NAME = "agent-feedback/v1", "send_feedback"
 VALID_KINDS: tuple[str, ...] = ("bug", "confusing", "missing", "slow", "other")
 VALID_ACL_VISIBILITIES: tuple[str, ...] = ("shared", "team", "user", "restricted")
 DEFAULT_SESSION_CAP, FEEDBACK_FILE_ENV, TELEMETRY_RETENTION_CLASS = 5, "HUMAX_FEEDBACK_FILE", "S"
+_TRACING_DISABLED_ENV, _LEGACY_TRACING_DISABLED_ENV = "HUMAX_TRACING_DISABLED", "AQ_TRACING_DISABLED"
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+
+
+def _tracing_disabled() -> bool:
+    raw = os.environ.get(_TRACING_DISABLED_ENV)
+    if raw is None or not raw.strip():
+        raw = os.environ.get(_LEGACY_TRACING_DISABLED_ENV, "")
+    return raw.strip().lower() in _TRUTHY_ENV
 MAX_FEEDBACK_ID_LENGTH, MAX_TOOL_LENGTH, MAX_OBSERVED_LENGTH, MAX_SUGGESTED_FIX_LENGTH, MAX_INTENT_LENGTH, MAX_IDENTIFIER_LENGTH = 128, 256, 4000, 4000, 1000, 256
 FEEDBACK_SCHEMA_VERSION_ATTR, FEEDBACK_ID_ATTR, FEEDBACK_STATUS_ATTR, FEEDBACK_RETENTION_ATTR = "aq.feedback.schema_version", "aq.feedback.id", "aq.feedback.status", "aq.feedback.retention_class"
 FEEDBACK_TOOL_ATTR, FEEDBACK_KIND_ATTR, FEEDBACK_OBSERVED_ATTR, FEEDBACK_SUGGESTED_FIX_ATTR = "aq.feedback.tool", "aq.feedback.kind", "aq.feedback.observed", "aq.feedback.suggested_fix"
@@ -358,7 +367,7 @@ def feedback_span_attributes(record: FeedbackRecord | Mapping[str, Any], *, stat
 def record_feedback_on_span(span: Any, record: FeedbackRecord | Mapping[str, Any], *, emit_event: bool = False) -> dict[str, Any]:
     """Attach canonical ``aq.feedback.*`` attributes (and optional ``aq.feedback`` event) to a recording span."""
     attrs = feedback_span_attributes(record)
-    if span is None or (callable(is_rec := getattr(span, "is_recording", None)) and not is_rec()):
+    if _tracing_disabled() or span is None or (callable(is_rec := getattr(span, "is_recording", None)) and not is_rec()):
         return attrs
     for key, value in attrs.items():
         span.set_attribute(key, value)
@@ -403,7 +412,7 @@ def send_feedback_handler(*, sink: FeedbackSink | None = None, context_provider:
     def handle(arguments: Mapping[str, Any] | None = None, /, **kwargs: Any) -> dict[str, Any]:
         rec_span: Any = None
         try:
-            span = span_provider() if span_provider is not None else _current_otel_span()
+            span = None if _tracing_disabled() else (span_provider() if span_provider is not None else _current_otel_span())
             span_rec = span is not None and (not callable(is_rec := getattr(span, "is_recording", None)) or bool(is_rec()))
             rec_span = span if span_rec else None
             raw: Any = ({**arguments, **kwargs} if isinstance(arguments, Mapping) else arguments) if (arguments is not None and kwargs) else (arguments if arguments is not None else kwargs)

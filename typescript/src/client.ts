@@ -8,6 +8,7 @@ import type {
 import { VERSION } from "./version.js";
 
 export const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+export const COMMIT_SHA = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
 export const TERMINAL = new Set(["completed", "stopped_budget", "failed", "cancelled", "interrupted"]);
 const RETRY_AFTER_CAP_S = 30;
 const MAX_TIMER_MS = 0x7fff_ffff;
@@ -148,6 +149,11 @@ export interface RequestOptions extends CallOptions {
   params?: Params;
   body?: unknown;
   retryServerErrors?: boolean;
+}
+
+export interface TaskVerdictOptions {
+  /** Full 40 or 64 character hex commit SHA to verify against the experiment's stored commit SHA. */
+  commitSha?: string | null;
 }
 
 async function toError(resp: Response, secrets: readonly string[] = []): Promise<AQError> {
@@ -547,8 +553,19 @@ export class Client {
     return t;
   }
 
-  async taskVerdict(experimentId: string, taskId: string): Promise<TaskVerdict> {
-    return this.get(`/v1/experiments/${encodeSegment(experimentId, "experimentId")}/verdict`, { task_id: taskId });
+  async taskVerdict(experimentId: string, taskId: string, options: TaskVerdictOptions = {}): Promise<TaskVerdict> {
+    if (options !== null && (typeof options !== "object" || Array.isArray(options))) {
+      throw new AQError("taskVerdict options must be an object.", "Pass { commitSha } or omit options.");
+    }
+    const commitSha = options?.commitSha;
+    if (commitSha !== undefined && commitSha !== null && (typeof commitSha !== "string" || !COMMIT_SHA.test(commitSha))) {
+      throw new AQError("commitSha must be a 40 or 64 character hexadecimal SHA.", "Pass the full Git commit SHA.");
+    }
+    const params: Params = { task_id: taskId };
+    if (commitSha !== undefined && commitSha !== null) {
+      params.commit_sha = commitSha;
+    }
+    return this.get(`/v1/experiments/${encodeSegment(experimentId, "experimentId")}/verdict`, params);
   }
 
   upload(body: Record<string, unknown>, options: { finalCheckGrant?: string | null } = {}): Promise<Experiment> {

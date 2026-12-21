@@ -660,6 +660,8 @@
         "value_inputs": {},
         "question_triage": {},
         "eval_setup": {},
+        "hard_block_release_gate": { "type": ["boolean", "null"] },
+        "dual_approval_required": { "type": ["boolean", "null"] },
         "created_by": { "$ref": "#/$defs/personRef" },
         "created_at": { "$ref": "#/$defs/isoDateTimeTz" },
         "archived_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" },
@@ -691,9 +693,11 @@
         "version": { "type": "integer", "minimum": 1 },
         "thresholds": {},
         "slice_levels": {},
+        "hard_block_release_gate": { "type": ["boolean", "null"] },
         "signed_by": { "$ref": "#/$defs/personRef" },
         "note": { "type": ["string", "null"] },
         "bar_judges": {},
+        "approval": { "$ref": "#/$defs/nullableDualApproval" },
         "created_by": { "$ref": "#/$defs/personRef" },
         "created_at": { "$ref": "#/$defs/isoDateTimeTz" }
       }
@@ -762,9 +766,37 @@
         "evidence_pack_id": { "$ref": "#/$defs/nullableUuid" },
         "binding": {},
         "conduct": {},
+        "exception": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["ref", "recorded_by"],
+              "additionalProperties": false,
+              "properties": {
+                "ref": { "type": "string", "minLength": 1, "maxLength": 200 },
+                "reason": { "type": ["string", "null"], "maxLength": 2000 },
+                "recorded_by": { "$ref": "#/$defs/personRef" }
+              }
+            }
+          ]
+        },
+        "approval": { "$ref": "#/$defs/nullableDualApproval" },
         "created_by": { "$ref": "#/$defs/personRef" },
         "created_at": { "$ref": "#/$defs/isoDateTimeTz" }
       }
+    },
+    "nullableDualApproval": {
+      "oneOf": [{ "type": "null" }, {
+        "type": "object", "additionalProperties": false,
+        "required": ["request_id", "first_approver_id", "first_approver_role", "first_approved_at", "second_approver_id", "second_approver_role", "second_approved_at"],
+        "properties": {
+          "request_id": { "$ref": "#/$defs/uuid" }, "first_approver_id": { "$ref": "#/$defs/personRef" },
+          "first_approver_role": { "enum": ["owner", "admin", "builder"] }, "first_approved_at": { "$ref": "#/$defs/isoDateTimeTz" },
+          "second_approver_id": { "$ref": "#/$defs/personRef" }, "second_approver_role": { "enum": ["owner", "admin", "builder"] },
+          "second_approved_at": { "$ref": "#/$defs/isoDateTimeTz" }
+        }
+      }]
     },
     "part_verdicts": {
       "type": "object",

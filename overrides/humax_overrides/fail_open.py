@@ -17,6 +17,8 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, TypeVar
+
+from . import tracing_disabled
 from urllib.parse import urlsplit, urlunsplit
 from weakref import WeakKeyDictionary
 
@@ -205,6 +207,8 @@ def _classify_exception(exc: BaseException) -> str | None:
 
 
 def _writable_span(span: Any) -> Any:
+    if tracing_disabled():
+        return None
     if span is None:
         try:
             from opentelemetry import trace

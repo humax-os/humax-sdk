@@ -2,6 +2,14 @@
 
 All notable changes to `@humax-os/sdk` are recorded here.
 
+## 0.1.3
+
+- **Tracing kill switch:** Setting `HUMAX_TRACING_DISABLED` (or legacy `AQ_TRACING_DISABLED`) to `1`, `true`, `yes`, or `on` (case-insensitive) cleanly skips OpenTelemetry exporter creation, background processor scheduling, span creation, framework instrumentation, Anthropic wrapper/call spans, feedback span writes, and network export across `init()`, `spanProcessor()`, `span()`, `traced()`, `instrument()`, `wrapAnthropic()`, `modelCall()`, `toolCall()`, `createSendFeedbackHandler()`, and `flush()` without altering application or model calls. Added `ENV_TRACING_DISABLED` and `isTracingDisabled()`.
+- **Commit-bound CI gate:** `humax-js gate --experiment <id> --commit <sha>` now checks the experiment's recorded commit SHA case-insensitively (40- or 64-character hex) and sends `commit_sha` to the server's verdict endpoint. If the experiment ran on a different commit or has no recorded commit SHA, the gate exits with code `3` (cannot be judged) and a clear reason instead of passing or reporting below-bar. Without `--commit`, behavior is unchanged.
+- **Client:** `Client.taskVerdict()` now accepts an optional `{ commitSha }` option and forwards `commit_sha` to the verdict endpoint when set.
+- **`flush()` has a timeout:** `flush(timeoutMs = 10_000)` now resolves to `false` at its timeout, and the send goes on in the background. Before, it waited for as long as the send took. It now also waits for a send that was already under way, so `true` means that the server took every waiting span.
+- **`init({ redact })`:** A function from text to text or `null` that covers the error texts of every span the SDK sends: the status text, and the message and stack trace of each exception. That includes the spans of other instrumented libraries in the process, and those sent by `spanProcessor()`. Attributes stay as they are. A later `init` without it keeps the function, and `null` turns it off. Without it, nothing changes.
+
 ## 0.1.2
 
 - **Anthropic SDK from 0.80.0:** The package now installs next to `@anthropic-ai/sdk` 0.80.0 and later. The limit was 0.134.0, and npm refused the install on an older SDK. `messages.stream` also ends its span on those versions when a `connect` listener throws.

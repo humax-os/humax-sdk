@@ -547,6 +547,7 @@
         "unchanged": { "type": "integer", "minimum": 0 },
         "excluded": { "type": "integer", "minimum": 0 },
         "not_applicable": { "type": "integer", "minimum": 1 },
+        "task_defective": { "type": "integer", "minimum": 1 },
         "sign_test_p": { "type": ["number", "null"] },
         "note": { "type": ["string", "null"] }
       }
@@ -1010,6 +1011,27 @@
         "decided_at": { "type": ["string", "null"] }
       }
     },
+    "taskBarDecisionException": {
+      "type": "object",
+      "required": ["ref", "recorded_by"],
+      "additionalProperties": false,
+      "properties": {
+        "ref": { "type": "string", "minLength": 1 },
+        "reason": { "type": ["string", "null"] },
+        "recorded_by": { "type": ["string", "null"] }
+      }
+    },
+    "taskBarDualApproval": {
+      "type": "object",
+      "required": ["request_id", "first_approver", "first_approver_role", "first_approved_at", "second_approver", "second_approver_role", "second_approved_at"],
+      "additionalProperties": false,
+      "properties": {
+        "request_id": { "type": ["string", "null"] }, "first_approver": { "type": ["string", "null"] },
+        "first_approver_role": { "type": ["string", "null"] }, "first_approved_at": { "type": ["string", "null"] },
+        "second_approver": { "type": ["string", "null"] }, "second_approver_role": { "type": ["string", "null"] },
+        "second_approved_at": { "type": ["string", "null"] }
+      }
+    },
     "taskBarDecision": {
       "type": "object",
       "required": [
@@ -1042,6 +1064,8 @@
         "recorded_status": { "type": ["string", "null"] },
         "adopted_below_bar": { "type": ["boolean", "null"] },
         "latest_for_task": { "type": ["boolean", "null"] },
+        "exception": { "$ref": "#/$defs/taskBarDecisionException" },
+        "approval": { "$ref": "#/$defs/taskBarDualApproval" },
         "newer_decision": { "$ref": "#/$defs/taskBarNewerDecision" }
       }
     },
@@ -1064,6 +1088,7 @@
         "bar_version": { "type": ["integer", "null"], "minimum": 0 },
         "bar_signed_at": { "type": ["string", "null"] },
         "bar_signed_by": { "type": ["string", "null"] },
+        "bar_approval": { "$ref": "#/$defs/taskBarDualApproval" },
         "pass_marks": {
           "type": "array",
           "items": { "$ref": "#/$defs/taskBarPassMark" }

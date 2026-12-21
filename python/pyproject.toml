@@ -1,6 +1,6 @@
 [project]
 name = "humax-sdk"
-version = "0.1.2"
+version = "0.1.3"
 description = "Send traces to Humax OS and run evaluations from your code and your CI."
 readme = "README.md"
 requires-python = ">=3.11"

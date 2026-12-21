@@ -39,7 +39,7 @@ from typing import Any
 
 from . import (
     MAIN_NODE, STRONG_FIRST_STEPDOWN, CallReceipts, NodeSettings, OverrideError, Resolved, RoutedAnswer, Routing,
-    _count, _current_otel_context, stepdown_allowed,
+    _count, _current_otel_context, stepdown_allowed, tracing_disabled,
 )
 
 __all__ = ["agent_model", "cheap_first", "node_model", "receipt_model", "route", "strong_first_stepdown"]
@@ -77,6 +77,8 @@ def _receipt_tokens(receipt: Mapping[str, Any]) -> int | None:
 
 
 def _current_span() -> Any:
+    if tracing_disabled():
+        return None
     try:
         from opentelemetry import trace
     except ImportError:

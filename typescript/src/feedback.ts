@@ -10,6 +10,8 @@ import path from "node:path";
 
 import { trace, type AttributeValue } from "@opentelemetry/api";
 
+import { isTracingDisabled } from "./config.js";
+
 export const FEEDBACK_SCHEMA_VERSION = "agent-feedback/v1" as const;
 export const FEEDBACK_TOOL_NAME = "send_feedback" as const;
 export const FEEDBACK_KINDS = ["bug", "confusing", "missing", "slow", "other"] as const;
@@ -438,7 +440,7 @@ export function recordFeedbackOnSpan(
   span: FeedbackSpanLike | null | undefined, record: FeedbackSpanRecord, options: { emitEvent?: boolean } = {},
 ): Record<string, AttributeValue> {
   const attrs = feedbackSpanAttributes(record);
-  if (!span || (typeof span.isRecording === "function" && !span.isRecording())) return attrs;
+  if (isTracingDisabled() || !span || (typeof span.isRecording === "function" && !span.isRecording())) return attrs;
   for (const [k, v] of Object.entries(attrs)) span.setAttribute(k, v);
   if (options.emitEvent && typeof span.addEvent === "function") {
     const ev: Record<string, AttributeValue> = {};
@@ -482,7 +484,7 @@ export function createSendFeedbackHandler(options: SendFeedbackOptions = {}): (a
   return async (args: unknown): Promise<FeedbackAck> => {
     let recSpan: FeedbackSpanLike | null = null;
     try {
-      const span = spanProvider ? spanProvider() : trace.getActiveSpan();
+      const span = isTracingDisabled() ? null : (spanProvider ? spanProvider() : trace.getActiveSpan());
       const spanRec = Boolean(span) && (typeof span!.isRecording !== "function" || Boolean(span!.isRecording()));
       recSpan = spanRec ? span! : null;
       const { parsed, error } = validateFeedbackArgs(args);

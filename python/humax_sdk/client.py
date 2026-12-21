@@ -612,9 +612,14 @@ class Client:
             raise HumaxError("This task has no signed bar.", "Have the owner sign a bar before running the task gate.")
         return task
 
-    def task_verdict(self, experiment_id: str, task_id: str) -> dict[str, Any]:
+    def task_verdict(self, experiment_id: str, task_id: str, *, commit_sha: str | None = None) -> dict[str, Any]:
         """Read the server's verdict against the named task's current signed bar."""
-        return self.get(f"/v1/experiments/{_encode_segment(experiment_id, 'experiment_id')}/verdict", task_id=task_id)
+        if commit_sha is not None and (not isinstance(commit_sha, str) or not COMMIT_SHA.fullmatch(commit_sha)):
+            raise HumaxError("commit_sha must be a 40 or 64 character hexadecimal SHA.", "Pass the full Git commit SHA.")
+        params: dict[str, Any] = {"task_id": task_id}
+        if commit_sha is not None:
+            params["commit_sha"] = commit_sha
+        return self.get(f"/v1/experiments/{_encode_segment(experiment_id, 'experiment_id')}/verdict", **params)
 
     def pr_decision(self, task_id: str, *, commit_sha: str | None = None,
                     experiment_id: str | None = None) -> dict[str, Any]:

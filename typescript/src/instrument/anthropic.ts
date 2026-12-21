@@ -10,6 +10,7 @@
 import { context, createContextKey, SpanKind, SpanStatusCode, trace, type Attributes, type Context,
          type Exception, type Span } from "@opentelemetry/api";
 
+import { isTracingDisabled } from "../config.js";
 import { AQError } from "../errors.js";
 import { fingerprintAttributes, type Fingerprint, type FingerprintAttributes } from "../fingerprints.js";
 
@@ -443,6 +444,11 @@ class Call {
 
   constructor(private readonly cfg: Config, params: Obj) {
     const active = context.active();
+    if (isTracingDisabled()) {
+      this.parent = active;
+      this.span = undefined;
+      return;
+    }
     const mark = active.getValue(STREAM) as Mark | undefined;
     // A model call made in a handler of a stream is a call of its own. Under the span of the stream
     // the Workbench would count no tokens for it, so it gets the parent of the stream.
@@ -866,6 +872,7 @@ function wrapMessages(messages: any, cfg: Config): void {
   let activeMark: Mark | undefined;
 
   messages.create = function (this: unknown, ...args: any[]) {
+    if (isTracingDisabled()) return create.apply(this, args);
     const params: Obj = isObj(args[0]) ? args[0] : {};
     const ctxMark = context.active().getValue(STREAM) as Mark | undefined;
     const mark = ctxMark?.pending ? ctxMark : activeMark;
@@ -884,6 +891,7 @@ function wrapMessages(messages: any, cfg: Config): void {
   };
 
   const wrapHelper = (fn: (...args: any[]) => any, isStream: boolean) => function (this: unknown, ...args: any[]) {
+    if (isTracingDisabled()) return fn.apply(this, args);
     const params: Obj = isObj(args[0]) ? args[0] : {};
     const call = new Call(cfg, params);
     const mark: Mark = { owner: call, pending: call };
@@ -931,6 +939,7 @@ export function wrapAnthropic<T extends AnthropicLike>(client: T, options: WrapA
   if (typeof messages?.create !== "function") {
     throw new AQError("wrapAnthropic needs an Anthropic SDK client, or a wrapper with a messages.create function.");
   }
+  if (isTracingDisabled()) return client;
   const betaMessages: any = client?.beta?.messages;
   const betaNeedsWrap = betaMessages && typeof betaMessages.create === "function" && !betaMessages[WRAPPED];
   if (messages[WRAPPED]) {
@@ -1515,6 +1524,10 @@ export class ToolCall {
 
   constructor(name: string, args: unknown, options: ToolCallOptions = {}) {
     this.redact = options.redact;
+    if (isTracingDisabled()) {
+      this.span = undefined;
+      return;
+    }
     try {
       const toolName = String(name);
       const attrs: Attributes = {

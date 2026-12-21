@@ -7,6 +7,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import tracing_disabled
+
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 MAX_SKILL_BYTES = 50_000
 
@@ -51,6 +53,8 @@ class Skill:
                 raise ValueError
         except Exception:
             raise ValueError("The pinned skill contents could not be verified.") from None
+        if tracing_disabled():
+            return instructions
         if span is None:
             try:
                 from opentelemetry import trace

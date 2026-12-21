@@ -8,6 +8,7 @@
  */
 import { context, SpanStatusCode, trace, type Attributes, type Span, type Tracer } from "@opentelemetry/api";
 
+import { isTracingDisabled } from "../config.js";
 import { safeString, toAttributes } from "../tracing.js";
 import { agentAttributes, ioAttributes, kindAttributes, llmAttributes, safeJson, sessionAttributes, text,
          toolAttributes } from "./genai.js";
@@ -144,6 +145,7 @@ export class AgentsProcessor {
   start(): void {}
 
   async onTraceStart(t: AgentsTrace): Promise<void> {
+    if (isTracingDisabled()) return;
     try {
       const session = sessionAttributes(t.groupId);
       const metadata = Object.fromEntries(
@@ -171,6 +173,7 @@ export class AgentsProcessor {
   }
 
   async onSpanStart(s: AgentsSpan): Promise<void> {
+    if (isTracingDisabled()) return;
     try {
       const parent = (s.parentId && this.spans.get(s.parentId)) || this.roots.get(s.traceId);
       const ctx = parent ? trace.setSpan(context.active(), parent) : context.active();

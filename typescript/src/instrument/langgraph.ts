@@ -9,6 +9,7 @@
  */
 import { context, SpanStatusCode, trace, type Attributes, type Span, type Tracer } from "@opentelemetry/api";
 
+import { isTracingDisabled } from "../config.js";
 import { agentAttributes, ioAttributes, kindAttributes, llmAttributes, safeJson, sessionAttributes, text,
          toolAttributes } from "./genai.js";
 
@@ -144,6 +145,7 @@ export function makeHandlerClass(BaseTracer: LangChainTracerBase, tracer?: Trace
     async persistRun(): Promise<void> {}
 
     onRunCreate(run: LangChainRun): void {
+      if (isTracingDisabled()) return;
       const parent = run.parent_run_id ? this.spans.get(run.parent_run_id) : undefined;
       const ctx = parent ? trace.setSpan(context.active(), parent) : context.active();
       const span = this.tracer.startSpan(run.name || run.run_type, {

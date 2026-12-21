@@ -8,14 +8,16 @@
  */
 import { Client } from "./client.js";
 import { build, Config, setConfig } from "./config.js";
-import { setup } from "./tracing.js";
+import { setRedact, setup, type Redact } from "./tracing.js";
 import type { Dataset, DatasetWithRows, Scorer } from "./types.js";
 
 export {
-  Client, type CallOptions, type ClientOptions, type FetchLike, type RequestOptions, type Sleep, type WaitOptions,
+  Client, type CallOptions, type ClientOptions, type FetchLike, type RequestOptions, type Sleep,
+  type TaskVerdictOptions, type WaitOptions,
 } from "./client.js";
 export {
-  build, Config, ENV_FINAL_CHECK_GRANT, FINAL_CHECK_GRANT_HEADER, getConfig, resolveFinalCheckGrant, setConfig,
+  build, Config, ENV_FINAL_CHECK_GRANT, ENV_TRACING_DISABLED, FINAL_CHECK_GRANT_HEADER, getConfig,
+  isTracingDisabled, resolveFinalCheckGrant, setConfig,
 } from "./config.js";
 export { AQError, HumaxError, RegressionError, type AQErrorOptions, type HumaxErrorOptions } from "./errors.js";
 export {
@@ -62,6 +64,13 @@ export interface InitOptions {
   uiUrl?: string;
   /** Send OpenTelemetry spans to Humax OS. Default true. */
   traces?: boolean;
+  /**
+   * Gets every error text before it leaves for Humax OS: the status text, and the message and stack trace of each
+   * exception, on the spans of this SDK and of every other instrumented library in the process. Return the text to
+   * send, or null to leave the text out. It does not see span attributes, and `wrapAnthropic`, `modelCall` and
+   * `toolCall` still take their own `redact`. A later `init` without it keeps the function, and null turns it off.
+   */
+  redact?: Redact | null;
 }
 
 /**
@@ -70,7 +79,9 @@ export interface InitOptions {
  */
 export function init(options: InitOptions = {}): Config {
   const config = build(options.project, options.apiKey, options.endpoint, options.uiUrl);
+  if (options.redact != null) setRedact(options.redact); // Before the first span can leave.
   if (options.traces ?? true) setup(config);
+  if (options.redact === null) setRedact(null);
   setConfig(config);
   return config;
 }

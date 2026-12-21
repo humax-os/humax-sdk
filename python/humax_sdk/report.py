@@ -368,6 +368,18 @@ def task_outcome(exp: dict[str, Any], verdict: dict[str, Any] | None,
             or type(verdict.get("bar_version")) is not int or verdict["bar_version"] < 1
             or verdict.get("status") not in ("meets", "below", "unknown", "not_evaluable")):
         return UNJUDGED, f"The candidate's task verdict could not be verified. {_text(error, '')}".strip()
+    acceptance_reason = verdict.get("acceptance_reason")
+    if acceptance_reason == "commit_mismatch":
+        recorded = verdict.get("commit_sha")
+        requested = verdict.get("requested_commit_sha")
+        if isinstance(recorded, str) and recorded and isinstance(requested, str) and requested:
+            return UNJUDGED, f"The experiment ran on commit {recorded}, which does not match --commit {requested}."
+        return UNJUDGED, "The experiment's recorded commit SHA does not match the requested --commit."
+    if acceptance_reason == "commit_unbound":
+        requested = verdict.get("requested_commit_sha")
+        if isinstance(requested, str) and requested:
+            return UNJUDGED, f"The experiment has no recorded commit SHA, so it cannot be verified against --commit {requested}."
+        return UNJUDGED, "The experiment has no recorded commit SHA, so it cannot be verified against --commit."
     if verdict["status"] == "below":
         return REGRESSION, f"The candidate is below the task's signed bar version {verdict['bar_version']}."
     thresholds = verdict.get("thresholds")

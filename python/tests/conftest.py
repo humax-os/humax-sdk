@@ -54,6 +54,7 @@ class FakeAQ:
         # Returned with the compare only when the request names slice dimensions.
         self.slice_compare: dict[str, Any] | None = None
         self.compare_queries: list[list[tuple[str, str]]] = []
+        self.verdict_queries: list[list[tuple[str, str]]] = []
         self.tasks: list[dict[str, Any]] = []
         self.task_verdict: dict[str, Any] | None = None
         self.errors: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
@@ -87,6 +88,7 @@ class FakeAQ:
         if method == "GET" and path.endswith("/verdict"):
             assert path == f"/v1/experiments/{self.result['id']}/verdict"
             assert req.url.params.get("task_id") == self.tasks[0]["id"]
+            self.verdict_queries.append(list(req.url.params.multi_items()))
             return httpx.Response(200, json=self.task_verdict)
         if (method, path) == ("GET", "/v1/experiments"):
             params = req.url.params

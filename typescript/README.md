@@ -23,8 +23,8 @@ If you are working from source or installing in an air-gapped environment:
 ```bash
 npm ci
 npm run build
-npm pack   # creates humax-os-sdk-0.1.2.tgz
-npm install ./humax-os-sdk-0.1.2.tgz
+npm pack   # creates humax-os-sdk-0.1.3.tgz
+npm install ./humax-os-sdk-0.1.3.tgz
 ```
 
 Import and CLI:
@@ -182,6 +182,33 @@ span and thrown again. If your program already registered an OpenTelemetry
 tracer provider, `init` adds the Humax OS exporter to it. If that cannot be done,
 call `init` with `traces: false` and add `humax.spanProcessor(config)` to your
 provider's `spanProcessors`. Await `humax.flush()` at the end of a short script.
+
+`humax.flush(timeoutMs)` waits no longer than its timeout, 10 seconds by
+default, and never rejects. It resolves to `true` when every waiting span was
+sent. It resolves to `false` when the time ran out, and the send then goes on in
+the background, or when Humax OS refused the spans or could not be reached.
+
+### Keep personal data out of error texts
+
+An error often quotes the input, for example `no user anna@example.com`. Pass
+a function to `init` that takes a text and returns the text to send:
+
+```ts
+humax.init({ project: "my-agent", redact: myRedact });
+```
+
+- `init` sends the spans of every OpenTelemetry-instrumented library in the
+  process, not only your own. `redact` covers the error texts of all of them,
+  but not their attributes: the status text of a failed span, and the message
+  and stack trace of each exception. It also covers `humax.spanProcessor(config)`.
+- Return `null` to leave a text out. The span then names only the type of the
+  error. If `redact` throws, all error texts of that span stay out, and the span
+  carries `aq.redaction.failed`. It must not be async.
+- It runs just before the spans leave. Other exporters on your tracer provider
+  still get the original texts.
+- `wrapAnthropic`, `modelCall` and `toolCall` still take their own `redact`, for
+  prompts, answers and tool data. A later `init`
+  without `redact` keeps the function, and `redact: null` turns it off.
 
 ### Send the fingerprint from production and Eval
 
@@ -410,6 +437,7 @@ npx humax-js eval run --dataset weather-questions --target my-agent \
 | `--request-limit N` | Request limit for HTTP, Azure Foundry, and GCP Agent Engine runs (1 to 100, default 10, alias `--max-requests`) |
 | `--dataset-version`, `--repeats`, `--concurrency`, `--name` | As in the app |
 | `--row-scope` | `all` (default), `development` or `held_out` |
+| `--commit SHA` | Full 40 or 64 character hex commit SHA. With `humax-js gate --experiment`, verifies the experiment's recorded commit SHA case-insensitively and exits `3` on mismatch or if absent |
 | `--allow-errors N` | With `--fail-on`, rows with errors that are still fine |
 | `--report-file PATH` | Write a Markdown evaluation summary for a pull request |
 | `--junit PATH` | Write a JUnit XML report with per-threshold testcases |
@@ -424,7 +452,7 @@ calls only, not the HTTP agent's own cost) and optional `--request-limit` (1 to
 100, default 10, alias `--max-requests`). HTTP PR checks run `development` rows
 only with concurrency 1. Without `--http-pr-check`, `eval run` rejects HTTP
 targets (run them as a signed-in member in the app without a budget instead).
-(`humax-js gate` also accepts `--http-pr-check` for owner-enabled HTTP agents.)
+(`humax-js gate` also accepts `--http-pr-check` for owner-enabled HTTP agents. To verify that an existing Final check run matches the commit under release, pass `humax-js gate --experiment <id> --commit <sha>` with a full 40- or 64-character hex commit SHA; if the recorded commit differs or is missing, the gate exits `3` instead of `0` or `1`.)
 
 Exit codes:
 
@@ -433,7 +461,7 @@ Exit codes:
 | 0 | Fine. With `--fail-on regression`, there is no regression (and any requested `--task` or `--development-must-pass` gate passed) |
 | 1 | A requested gate failed: `--fail-on regression` found an overall regression (or a regression in a tested slice when `--fail-on-slice` is set), `--development-must-pass` found a frozen development must-pass failure, or `--task` (or `humax-js gate`) was below its signed Task Bar |
 | 2 | The command, the key or the connection is wrong, or an unexpected error came before the run started. Nothing was judged |
-| 3 | The run cannot be judged. It did not finish, it timed out or was stopped (it is then cancelled in Humax OS when started by the CLI), rows had errors, no rows could be compared, a `--development-must-pass` case was unresolved, or a `--task` verdict could not pass (for example, Practice-only rows cannot pass a signed Task Bar) |
+| 3 | The run cannot be judged. It did not finish, it timed out or was stopped (it is then cancelled in Humax OS when started by the CLI), rows had errors, no rows could be compared, a `--development-must-pass` case was unresolved, a `--task` verdict could not pass (for example, Practice-only rows cannot pass a signed Task Bar), or `humax-js gate --experiment --commit` found a missing or mismatched commit SHA |
 
 Ctrl-C and SIGTERM cancel an experiment started by the CLI in Humax OS (they do
 not cancel an existing run inspected with `humax-js gate --experiment`). Only a

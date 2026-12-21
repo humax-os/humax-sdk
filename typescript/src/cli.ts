@@ -10,7 +10,7 @@
 import { closeSync, constants as fsConstants, fstatSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
-import { Client } from "./client.js";
+import { Client, COMMIT_SHA } from "./client.js";
 import { build } from "./config.js";
 import { AQError } from "./errors.js";
 import { resolvePlan, type Output } from "./evals.js";
@@ -31,7 +31,6 @@ const AGENT_TARGET_KINDS: Record<string, string> = {
 };
 const JUDGE_BUDGET_KINDS = new Set(["azure_foundry_agent", "gcp_agent_engine"]);
 const ROW_SCOPES = ["all", "development", "held_out"];
-const COMMIT_RE = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
 const BAD_EXPERIMENT_RE = /[/\\?#%\x00-\x1f\x7f]/;
 const MAX_PROMPT_FILE_BYTES = MAX_PROMPT_CHARS * 4 + 1024;
 
@@ -104,7 +103,7 @@ Options:
   --system-prompt-file PATH Read the system prompt override from a file.
   --model-id ID             Override the agent's model.
   --agent-endpoint VALUE    AgentCore endpoint name or same-origin HTTP URL.
-  --commit SHA              Full 40 or 64 character hex commit SHA.
+  --commit SHA              Full 40 or 64 character hex commit SHA. With --experiment, verifies the experiment's stored commit SHA and exits 3 on mismatch or if absent.
   --report-file PATH        Write a Markdown summary for a pull request.
   --junit PATH              Write a JUnit XML report with per-threshold testcases.
   --timeout SECONDS         Seconds to wait for the run. Default: 3600.
@@ -440,6 +439,21 @@ function metadataConfirmed(
   return endpointOk && commitOk && scopeOk;
 }
 
+function commitMismatchReason(exp: Experiment, requestedCommit: string): string | null {
+  const target = exp.target;
+  const rawSha = target && typeof target === "object" && !Array.isArray(target)
+    ? (target as Record<string, unknown>).commit_sha
+    : undefined;
+  const storedSha = typeof rawSha === "string" && rawSha.trim() ? rawSha.trim() : null;
+  if (storedSha === null) {
+    return `Experiment ${exp.id} has no recorded commit SHA, so it cannot be verified against --commit ${requestedCommit}.`;
+  }
+  if (storedSha.toLowerCase() !== requestedCommit.toLowerCase()) {
+    return `Experiment ${exp.id} ran on commit ${storedSha}, which does not match --commit ${requestedCommit}.`;
+  }
+  return null;
+}
+
 function taskBarScorerIds(task: AgentTask): string[] {
   const ids: string[] = [];
   for (const t of task.bar?.thresholds ?? []) {
@@ -509,7 +523,7 @@ export async function runEval(args: RunArgs, io: Streams, client: Client | null,
   if (difference !== undefined && (!Number.isFinite(difference) || difference <= 0 || difference > 1)) {
     throw new AQError("--slice-min-difference must be above 0 and at most 1.");
   }
-  if (args.commit !== undefined && !COMMIT_RE.test(args.commit)) {
+  if (args.commit !== undefined && !COMMIT_SHA.test(args.commit)) {
     throw new AQError("--commit needs a full 40 or 64 character hexadecimal commit SHA.");
   }
   const overrides = overridesOf(args);
@@ -718,7 +732,7 @@ export async function runGate(args: GateArgs, io: Streams, client: Client | null
   if (args.task !== undefined && !args.task.trim()) {
     throw new AQError("--task needs a task name or ID.");
   }
-  if (args.commit !== undefined && !COMMIT_RE.test(args.commit)) {
+  if (args.commit !== undefined && !COMMIT_SHA.test(args.commit)) {
     throw new AQError("--commit needs a full 40 or 64 character hexadecimal commit SHA.");
   }
   const c = client ?? new Client({ config: build(null, null, args.endpoint, args.uiUrl) });
@@ -728,6 +742,7 @@ export async function runGate(args: GateArgs, io: Streams, client: Client | null
   let task: AgentTask;
   let kind: string | undefined;
   let reason: string | null = null;
+  let commitBlockReason: string | null = null;
 
   if (args.experiment) {
     exp = await c.experiment(args.experiment);
@@ -753,20 +768,34 @@ export async function runGate(args: GateArgs, io: Streams, client: Client | null
       datasetId = ds.id;
     }
     task = await c.resolveTask(args.task, { agentId, datasetId });
-    kind = (exp.target as { kind?: string } | undefined)?.kind;
-    try {
-      exp = await c.wait(exp.id, {
-        pollMs: args.poll * 1000, timeoutMs: args.timeout * 1000, signal,
-        cancelOnInterrupt: false,
-        onProgress: (e) => say(`  ${e.progress?.finished ?? 0} of ${e.progress?.total ?? "?"} calls done`),
-      });
-    } catch (err) {
-      if (err instanceof AQError && err.code === "stopped") {
-        say("Stopped waiting for the experiment.");
-        return report.UNJUDGED;
+    const expTarget = exp.target && typeof exp.target === "object" && !Array.isArray(exp.target)
+      ? (exp.target as Record<string, unknown>)
+      : null;
+    kind = typeof expTarget?.kind === "string" ? expTarget.kind : undefined;
+    if (args.commit !== undefined) {
+      commitBlockReason = commitMismatchReason(exp, args.commit);
+    }
+    if (commitBlockReason === null) {
+      try {
+        exp = await c.wait(exp.id, {
+          pollMs: args.poll * 1000, timeoutMs: args.timeout * 1000, signal,
+          cancelOnInterrupt: false,
+          onProgress: (e) => say(`  ${e.progress?.finished ?? 0} of ${e.progress?.total ?? "?"} calls done`),
+        });
+      } catch (err) {
+        if (err instanceof AQError && err.code === "stopped") {
+          say("Stopped waiting for the experiment.");
+          return report.UNJUDGED;
+        }
+        if (!(err instanceof AQError) || err.code !== "wait_timeout") throw err;
+        reason = err.message;
       }
-      if (!(err instanceof AQError) || err.code !== "wait_timeout") throw err;
-      reason = err.message;
+      if (args.commit !== undefined) {
+        commitBlockReason = commitMismatchReason(exp, args.commit);
+      }
+    }
+    if (commitBlockReason !== null) {
+      reason = commitBlockReason;
     }
   } else {
     if (!args.agent) {
@@ -869,10 +898,12 @@ export async function runGate(args: GateArgs, io: Streams, client: Client | null
   let code = report.UNJUDGED;
   let taskVerdict: TaskVerdict | null = null;
   let taskError: string | null = null;
-  if (["completed", "stopped_budget", "failed", "cancelled", "interrupted"].includes(exp.status)) {
+  if (commitBlockReason === null && ["completed", "stopped_budget", "failed", "cancelled", "interrupted"].includes(exp.status)) {
     if (!hidden) {
       try {
-        taskVerdict = await c.taskVerdict(exp.id, task.id);
+        taskVerdict = args.experiment && args.commit !== undefined
+          ? await c.taskVerdict(exp.id, task.id, { commitSha: args.commit })
+          : await c.taskVerdict(exp.id, task.id);
       } catch (err) {
         if (!(err instanceof AQError)) throw err;
         taskError = err.message;

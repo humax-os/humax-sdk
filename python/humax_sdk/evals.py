@@ -40,7 +40,7 @@ from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 
 from . import __version__, fingerprints, report
 from .client import COMMIT_SHA, Client, _encode_segment, _pick
-from .config import FINAL_CHECK_GRANT_HEADER, resolve_final_check_grant
+from .config import FINAL_CHECK_GRANT_HEADER, resolve_final_check_grant, tracing_disabled
 from .errors import HumaxError, RegressionError
 from .tracing import span
 
@@ -148,6 +148,8 @@ class _EvalFingerprintObserver(SpanProcessor):
         self._attached: weakref.WeakSet[Any] = weakref.WeakSet()
 
     def ensure_attached(self) -> bool:
+        if tracing_disabled():
+            return False
         try:
             tracer = otel_trace.get_tracer("humax_sdk")
             sp = getattr(tracer, "span_processor", None)

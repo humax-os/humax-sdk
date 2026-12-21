@@ -30,6 +30,7 @@ from typing import Any
 from opentelemetry.sdk.trace import TracerProvider
 
 from . import tracing
+from .config import tracing_disabled
 from .errors import HumaxError
 
 __all__ = ["FRAMEWORKS", "instrument", "instrumented", "uninstrument"]
@@ -96,6 +97,8 @@ def instrument(framework: str, *, tracer_provider: TracerProvider | None = None,
     or when the installed framework version does not fit the instrumentor.
     """
     name = _name(framework)
+    if tracing_disabled():
+        return None
     if name in _active:
         return _active[name]
     provider = tracer_provider or tracing._provider

@@ -59,7 +59,7 @@ from typing import Any
 
 from . import (
     MAIN_NODE, STRONG_FIRST_STEPDOWN, CallReceipts, OverrideError, Resolved, RoutedAnswer, Routing,
-    overrides_enabled, resolve, stepdown_allowed,
+    overrides_enabled, resolve, stepdown_allowed, tracing_disabled,
 )
 from . import respond as _respond
 
@@ -704,8 +704,10 @@ class _ChosenIds:
         return chosen
 
 
-def _tracer(provider: Any = None) -> Any:
-    """This module's tracer on ``provider`` or the global provider, or None without OpenTelemetry."""
+def _tracer(provider: Any = None, env: Mapping[str, str] | None = None) -> Any:
+    """This module's tracer on ``provider`` or the global provider, or None without OpenTelemetry or when disabled."""
+    if tracing_disabled(env):
+        return None
     try:
         from opentelemetry import trace
     except ImportError:
@@ -791,7 +793,7 @@ class _Call:
         self.span = None
         self.done = False
         try:
-            tracer = _tracer(cfg.tracer_provider)
+            tracer = _tracer(cfg.tracer_provider, cfg.env)
             if tracer is not None:
                 from opentelemetry import trace
                 model = self.params.get("model")
@@ -1407,7 +1409,7 @@ class _Batches:
     def _failed(self, exc: BaseException, started: int, *, run_id: Any = _UNSET) -> None:
         span = None
         try:
-            tracer = _tracer(self._cfg.tracer_provider)
+            tracer = _tracer(self._cfg.tracer_provider, self._cfg.env)
             if tracer is None:
                 return
             from opentelemetry.trace import Status, StatusCode
@@ -1427,7 +1429,7 @@ class _Batches:
 
     def _request_spans(self, batch: Any, planned: list[Any], started: int, *, run_id: Any = _UNSET) -> None:
         """One root span per request, with IDs from the batch and custom IDs, so the result can join it."""
-        tracer = _tracer(self._cfg.tracer_provider)
+        tracer = _tracer(self._cfg.tracer_provider, self._cfg.env)
         batch_id = _get(batch, "id")
         if tracer is None or not batch_id:
             return
@@ -1626,7 +1628,7 @@ def _harvest(cfg: _Config, batch_id: str, item: Any) -> None:
 
 def _result_span(cfg: _Config, batch_id: str, item: Any) -> None:
     """The model span of one batch result, a child of its request's span."""
-    tracer = _tracer(cfg.tracer_provider)
+    tracer = _tracer(cfg.tracer_provider, cfg.env)
     if tracer is None:
         return
     from opentelemetry import trace
@@ -2892,7 +2894,7 @@ class ToolCall:
     def __enter__(self) -> ToolCall:
         cfg = self._cfg
         try:
-            tracer = _tracer(cfg.tracer_provider)
+            tracer = _tracer(cfg.tracer_provider, cfg.env)
             if tracer is not None:
                 from opentelemetry import trace
                 attributes = {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": self._name,

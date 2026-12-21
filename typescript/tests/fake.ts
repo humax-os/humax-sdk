@@ -57,6 +57,7 @@ export class FakeAQ {
   compare = comparison();
   sliceCompare: Record<string, any> | null = null;
   compareQueries: [string, string][][] = [];
+  verdictQueries: [string, string][][] = [];
   experimentQueries: [string, [string, string][]][] = [];
   errors = new Map<string, [number, unknown]>();
   rowsPages: number[] = [];
@@ -87,6 +88,7 @@ export class FakeAQ {
     if (method === "GET" && path === "/v1/experiments") return json(200, [this.base]);
     if (method === "GET" && path === `/v1/experiments/${BASE}`) return json(200, this.base);
     if (method === "GET" && path.endsWith("/verdict")) {
+      this.verdictQueries.push([...url.searchParams.entries()]);
       return this.taskVerdict ? json(200, this.taskVerdict)
         : json(404, { detail: { code: "not_found", message: "No verdict.", fix: null } });
     }

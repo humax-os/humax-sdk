@@ -8,11 +8,11 @@
 """
 from __future__ import annotations
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 from .calls import model_call, tool_call  # noqa: E402
 from .client import Client  # noqa: E402
-from .config import Config, build, get_config, set_config  # noqa: E402, F401
+from .config import Config, ENV_TRACING_DISABLED, build, get_config, set_config, tracing_disabled  # noqa: E402, F401
 from .errors import AQError, HumaxError, RegressionError  # noqa: E402
 from .eval_exports import (  # noqa: E402
     convert_arize_phoenix_export, convert_arize_phoenix_file, convert_braintrust_export, convert_braintrust_file,
@@ -30,10 +30,10 @@ from .publisher import (  # noqa: E402
     CheckRunResult, DEFAULT_CHECK_APP_ID, PrCheckState, PublicationResult,
     publish_check_run, publish_pr_comment, resolve_pr_check_state,
 )
-from .tracing import flush, setup, shutdown, span, trace  # noqa: E402
+from .tracing import KEEP_REDACT, Redact, flush, set_redact, setup, shutdown, span, trace  # noqa: E402
 
 __all__ = [
-    "AQError", "HumaxError", "Client", "Config", "Eval", "EvalResult", "RegressionError", "__version__",
+    "AQError", "HumaxError", "Client", "Config", "ENV_TRACING_DISABLED", "Eval", "EvalResult", "RegressionError", "__version__",
     "FeedbackContext", "FeedbackRecord", "FeedbackSink", "FileFeedbackSink", "build_feedback_record", "feedback_span_attributes", "record_feedback_on_span", "register_send_feedback_tool", "send_feedback_handler", "validate_feedback_record",
     "FlagCaps", "FlagSink", "JsonlFileFlagSink", "KnowledgeFlagTool", "TurnContext", "build_flag_record",
     "convert_arize_phoenix_export", "convert_arize_phoenix_file",
@@ -43,22 +43,32 @@ __all__ = [
     "fingerprint_attributes", "flush", "get_dataset",
     "get_scorer", "get_configuration", "init", "instrument", "instrumented", "list_datasets", "list_scorers",
     "CheckRunResult", "DEFAULT_CHECK_APP_ID", "PrCheckState", "PublicationResult",
-    "model_call", "publish_check_run", "publish_pr_comment", "resolve_pr_check_state", "results_v1_to_upload_payload", "shutdown", "span", "NotApplicable", "TaskOutput", "tool_call", "trace", "uninstrument",
+    "model_call", "publish_check_run", "publish_pr_comment", "resolve_pr_check_state", "results_v1_to_upload_payload", "shutdown", "span", "NotApplicable", "TaskOutput", "tool_call", "trace", "tracing_disabled", "uninstrument",
     "validate_flag_record",
 ]
 
 
 def init(project: str, api_key: str | None = None, endpoint: str | None = None, *, ui_url: str | None = None,
-         traces: bool = True) -> Config:
+         traces: bool = True, redact: Redact | None = KEEP_REDACT) -> Config:
     """Set the project, key and address. Starts sending OpenTelemetry spans to Humax OS unless ``traces`` is False.
 
     ``project`` is the OpenTelemetry service name. Humax OS shows the traces on the connected agent with the same service name.
     The key falls back to HUMAX_API_KEY, the address to HUMAX_ENDPOINT, and ``ui_url`` (where people open the app)
     to HUMAX_UI_URL and then to the address. The earlier AQ_API_KEY, AQ_ENDPOINT and AQ_UI_URL still work.
+
+    ``redact`` gets every error text before it leaves for Humax OS: the status text, and the message and stack trace
+    of each exception, on the spans of this SDK and of every other instrumented library in the process. It returns the
+    text to send, or None to leave the text out. It runs on a background thread. It does not see span attributes, and
+    ``wrap``, ``model_call`` and ``tool_call`` still take their own ``redact``. A later ``init`` without ``redact`` keeps it,
+    and ``redact=None`` turns it off.
     """
     config = build(project, api_key, endpoint, ui_url)
+    if redact is not None and redact is not KEEP_REDACT:
+        set_redact(redact)  # Before the first span can leave.
     if traces:
         setup(config)
+    if redact is None:
+        set_redact(None)  # After setup() sent what the previous exporter still held under the previous function.
     set_config(config)
     return config
 

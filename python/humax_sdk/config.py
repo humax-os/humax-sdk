@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
@@ -13,9 +14,17 @@ ENV_ENDPOINT = "HUMAX_ENDPOINT"
 ENV_UI = "HUMAX_UI_URL"
 ENV_PROJECT = "HUMAX_PROJECT"
 ENV_FINAL_CHECK_GRANT = "HUMAX_FINAL_CHECK_GRANT"
+ENV_TRACING_DISABLED = "HUMAX_TRACING_DISABLED"
 FINAL_CHECK_GRANT_HEADER = "X-Humax-Final-Check-Grant"
 # The earlier names still work. The HUMAX_ name wins when both are set.
-LEGACY_ENV = {ENV_KEY: "AQ_API_KEY", ENV_ENDPOINT: "AQ_ENDPOINT", ENV_UI: "AQ_UI_URL", ENV_PROJECT: "AQ_PROJECT"}
+LEGACY_ENV = {
+    ENV_KEY: "AQ_API_KEY",
+    ENV_ENDPOINT: "AQ_ENDPOINT",
+    ENV_UI: "AQ_UI_URL",
+    ENV_PROJECT: "AQ_PROJECT",
+    ENV_TRACING_DISABLED: "AQ_TRACING_DISABLED",
+}
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 _GITHUB_TOKEN_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_")
 # Reject C0 controls, DEL, C1 controls, and non-ASCII bytes (httpx encodes headers as ASCII).
 INVALID_HEADER_VALUE = re.compile(r"[^\x20-\x7e]")
@@ -41,6 +50,15 @@ def check_humax_api_key(key: str) -> str:
 def env(name: str) -> str | None:
     """The value of ``name``, or of its earlier ``AQ_`` name when ``name`` is not set."""
     return os.environ.get(name) or os.environ.get(LEGACY_ENV.get(name, name)) or None
+
+
+def tracing_disabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``HUMAX_TRACING_DISABLED`` (or legacy ``AQ_TRACING_DISABLED``) is set to a truthy value."""
+    values = os.environ if environ is None else environ
+    raw = values.get(ENV_TRACING_DISABLED)
+    if raw is None or not raw.strip():
+        raw = values.get(LEGACY_ENV[ENV_TRACING_DISABLED], "")
+    return raw.strip().lower() in _TRUTHY_ENV
 
 
 def resolve_final_check_grant(final_check_grant: str | None = None, *, allow_env: bool = False) -> str | None:

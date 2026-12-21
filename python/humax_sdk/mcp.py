@@ -39,7 +39,7 @@ from opentelemetry.trace import Status, StatusCode
 
 from . import __version__, doctor, tracing
 from .client import Client, UUID
-from .config import build
+from .config import build, tracing_disabled
 from .errors import HumaxError
 from .feedback import (
     DEFAULT_SESSION_CAP as DEFAULT_FEEDBACK_SESSION_CAP, FEEDBACK_EVENT_NAME as FEEDBACK_EVENT_NAME, FEEDBACK_ID_ATTR as FEEDBACK_ID_ATTR,
@@ -830,7 +830,7 @@ class MCPServer:
             fallback_sink=self._feedback_sink, session_cap=self.feedback_session_cap,
             span_provider=lambda: otel_trace.get_current_span(), emit_event=True, secrets=self._secrets,
         )
-        if self.trace_service and self.url and self._api_key:
+        if self.trace_service and self.url and self._api_key and not tracing_disabled():
             tracing.setup(build(self.trace_service, self._api_key, self.url, None))
             self._tracing_enabled = True
 

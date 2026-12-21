@@ -352,6 +352,22 @@ export function taskOutcome(exp: Experiment, verdict: TaskVerdict | null | undef
       || !["meets", "below", "unknown", "not_evaluable"].includes(verdict.status)) {
     return { code: UNJUDGED, reason: `The candidate's task verdict could not be verified. ${error ?? ""}`.trim() };
   }
+  const acceptanceReason = verdict.acceptance_reason;
+  if (acceptanceReason === "commit_mismatch") {
+    const recorded = typeof verdict.commit_sha === "string" ? verdict.commit_sha.trim() : "";
+    const requested = typeof verdict.requested_commit_sha === "string" ? verdict.requested_commit_sha.trim() : "";
+    if (recorded && requested) {
+      return { code: UNJUDGED, reason: `The experiment ran on commit ${recorded}, which does not match --commit ${requested}.` };
+    }
+    return { code: UNJUDGED, reason: "The experiment's recorded commit SHA does not match the requested --commit." };
+  }
+  if (acceptanceReason === "commit_unbound") {
+    const requested = typeof verdict.requested_commit_sha === "string" ? verdict.requested_commit_sha.trim() : "";
+    if (requested) {
+      return { code: UNJUDGED, reason: `The experiment has no recorded commit SHA, so it cannot be verified against --commit ${requested}.` };
+    }
+    return { code: UNJUDGED, reason: "The experiment has no recorded commit SHA, so it cannot be verified against --commit." };
+  }
   if (verdict.status === "below") {
     return { code: REGRESSION, reason: `The candidate is below the task's signed bar version ${verdict.bar_version}.` };
   }

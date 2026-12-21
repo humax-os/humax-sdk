@@ -53,13 +53,27 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
-from .fail_open import (
+ENV_TRACING_DISABLED = "HUMAX_TRACING_DISABLED"
+_LEGACY_TRACING_DISABLED_ENV = "AQ_TRACING_DISABLED"
+_TRUE = {"1", "true", "yes", "on"}
+
+
+def tracing_disabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``HUMAX_TRACING_DISABLED`` (or legacy ``AQ_TRACING_DISABLED``) is set to a truthy value."""
+    values = os.environ if env is None else env
+    raw = values.get(ENV_TRACING_DISABLED)
+    if raw is None or not raw.strip():
+        raw = values.get(_LEGACY_TRACING_DISABLED_ENV, "")
+    return raw.strip().lower() in _TRUE
+
+
+from .fail_open import (  # noqa: E402
     DEFAULT_CONNECT_TIMEOUT_S, DEFAULT_COOLDOWN_S, DEFAULT_FAILURE_THRESHOLD, ENV_PROXY_URL, ENV_ROUTING,
     ROUTE_FALLBACK_REASON_ATTR, ROUTE_PATH_ATTR, AsyncFailOpenTransport, BreakerTicket, CircuitBreaker,
     FailOpenTransport, RouteEvent, acall_with_fail_open, call_with_fail_open, get_circuit_breaker,
     get_route_metadata, normalize_proxy_origin, reset_circuit_breakers, wrap_fail_open,
 )
-from .skills import Skill, select_skills
+from .skills import Skill, select_skills  # noqa: E402
 
 __all__ = [
     "ALLOWED_KEYS",
@@ -68,6 +82,7 @@ __all__ = [
     "DESCRIBE_KEY",
     "DESCRIBE_SPAN_ATTR",
     "ENV_FLAG",
+    "ENV_TRACING_DISABLED",
     "LEGACY_OVERRIDE_ATTR_PREFIX",
     "MAX_SYSTEM_PROMPT_CHARS",
     "MAX_TOKENS_LIMIT",
@@ -99,6 +114,7 @@ __all__ = [
     "respond",
     "sha256",
     "stepdown_allowed",
+    "tracing_disabled",
     "AsyncFailOpenTransport", "BreakerTicket", "CircuitBreaker", "DEFAULT_CONNECT_TIMEOUT_S",
     "DEFAULT_COOLDOWN_S", "DEFAULT_FAILURE_THRESHOLD", "ENV_PROXY_URL", "ENV_ROUTING",
     "FailOpenTransport", "ROUTE_FALLBACK_REASON_ATTR", "ROUTE_PATH_ATTR", "RouteEvent",
@@ -130,7 +146,6 @@ _CONTEXT_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 MAX_SYSTEM_PROMPT_CHARS = 20_000
 MAX_TOKENS_LIMIT = 64_000
 REASONING_EFFORTS = ("low", "medium", "high")
-_TRUE = {"1", "true", "yes", "on"}
 
 # Bedrock model families with reasoning, by foundation model ID. Sources: the
 # Amazon Nova 2 extended thinking guide and the Bedrock guides for Claude
@@ -634,6 +649,8 @@ def _current_otel_context() -> Any:
 
 
 def _set_call_attributes(receipt: Mapping[str, Any], span: Any, *, context: Any = None) -> None:
+    if tracing_disabled():
+        return
     attributes = {"aq.call.index": receipt["index"], "aq.call.node": receipt["node"],
                   "aq.call.model_id": receipt["model_id"]}
     for key in ("tokens_in", "tokens_out", "max_tokens", "reasoning_effort"):
@@ -1134,8 +1151,10 @@ def resolve(
     )
 
 
-def _mark_describe_span() -> None:
+def _mark_describe_span(env: Mapping[str, str] | None = None) -> None:
     """Stamp ``aq.describe = True`` on the active OpenTelemetry span, if any is recording."""
+    if tracing_disabled(env):
+        return
     try:
         from opentelemetry import trace
     except ImportError:
@@ -1172,7 +1191,7 @@ def describe(
     """
     if not isinstance(payload, Mapping) or payload.get(DESCRIBE_KEY) is not True:
         return None
-    _mark_describe_span()
+    _mark_describe_span(env)
     if not overrides_enabled(env):
         return {"aq": {"describe": None, "describe_ignored": f"{ENV_FLAG} is not set on this deployment"}}
     declared = _declared_nodes(nodes)
@@ -1222,6 +1241,8 @@ def record_span_attributes(resolved: Resolved, span: Any = None) -> dict[str, An
     can also pass them to Strands as ``trace_attributes``.
     """
     attributes = resolved.span_attributes()
+    if tracing_disabled():
+        return attributes
     if span is None:
         try:
             from opentelemetry import trace

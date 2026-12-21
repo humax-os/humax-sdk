@@ -11,6 +11,7 @@ from __future__ import annotations
 import atexit
 import functools
 import inspect
+import os
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -22,10 +23,103 @@ from opentelemetry import trace as otel_trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.trace import Status, StatusCode
 
-from .config import Config
+from .config import Config, tracing_disabled
+from .errors import HumaxError
+
+
+Redact = Callable[[str], str | None]
+_redact: Redact | None = None  # Set by ``init``. Read when spans leave, so it covers the spans that wait.
+KEEP_REDACT: Any = object()  # ``init`` without ``redact``: the function that is set stays.
+_ERROR_TEXTS = ("exception.message", "exception.stacktrace")
+
+
+def set_redact(redact: Redact | None) -> None:
+    """Pass the error texts of every span through ``redact`` before the span leaves for Humax OS. None sends them raw."""
+    global _redact
+    if redact is not None and not callable(redact):
+        raise HumaxError("redact must be a function from text to text or None.",
+                         "Pass redact=my_function to init(), or leave it out.")
+    _redact = redact
+
+
+class _Copy:
+    """A finished span or event with some fields replaced. The original stays as it is, because every exporter of the
+    tracer provider gets the same object."""
+
+    def __init__(self, original: Any, **replaced: Any) -> None:
+        self.__dict__.update(replaced, _original=original)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.__dict__["_original"], name)
+
+
+def _redacted(span: Any, redact: Redact) -> Any:
+    """``span`` with its ERROR status text and the message and stack trace of its exceptions through ``redact``. A text
+    for which ``redact`` returns None is left out, and the status then names the type of the exception. When
+    ``redact`` fails, all of them are left out and ``aq.redaction.failed`` says so."""
+    status, events = span.status, span.events
+    text = status.description if status is not None and status.status_code is StatusCode.ERROR else None
+    if not text and not any(key in (event.attributes or {}) for event in events for key in _ERROR_TEXTS):
+        return span
+
+    def clean(raw: Any) -> str | None:
+        out = redact(str(raw))
+        if out is not None and not isinstance(out, str):
+            raise TypeError("redact did not return text or None")
+        return out
+
+    def rebuild(through: Callable[[Any], str | None]) -> dict[str, Any]:
+        copies, kind = [], None
+        for event in events:
+            attributes = dict(event.attributes or {})
+            kind = attributes.get("exception.type", kind)
+            for key in _ERROR_TEXTS:
+                if key in attributes and (value := through(attributes.pop(key))) is not None:
+                    attributes[key] = value
+            copies.append(_Copy(event, attributes=attributes))
+        if not text:
+            return {"events": copies}
+        description = through(text)
+        if description is None and kind is not None:
+            description = str(kind).rpartition(".")[2]
+        return {"events": copies, "status": Status(StatusCode.ERROR, description)}
+
+    try:
+        return _Copy(span, **rebuild(clean))
+    except Exception:  # noqa: BLE001 - the customer's function failed, so none of the texts leaves the process
+        return _Copy(span, attributes={**(span.attributes or {}), "aq.redaction.failed": True},
+                     **rebuild(lambda raw: None))
+
+
+class _KillSwitchSpanExporter(SpanExporter):
+    """Drop all OTLP exports immediately with zero network I/O when tracing is disabled."""
+
+    def __init__(self, inner: SpanExporter) -> None:
+        self._inner = inner
+
+    def export(self, spans: Any) -> SpanExportResult:
+        global _last_failure
+        if tracing_disabled():
+            return SpanExportResult.SUCCESS
+        result = SpanExportResult.FAILURE
+        try:
+            redact = _redact
+            result = self._inner.export(spans if redact is None else [_redacted(span, redact) for span in spans])
+            return result
+        finally:
+            if result is not SpanExportResult.SUCCESS:
+                _last_failure = object()
+
+    def force_flush(self, timeout_millis: int = 30_000) -> bool:
+        if tracing_disabled():
+            return True
+        return bool(self._inner.force_flush(timeout_millis))
+
+    def shutdown(self) -> None:
+        self._inner.shutdown()
 
 class _DelegatingSpanProcessor(SpanProcessor):
     def __init__(self, inner: SpanProcessor | None) -> None:
@@ -33,18 +127,24 @@ class _DelegatingSpanProcessor(SpanProcessor):
         self._inner = inner
 
     def on_start(self, span: Any, parent_context: Any = None) -> None:
+        if tracing_disabled():
+            return
         with self._lock:
             inner = self._inner
         if inner is not None:
             inner.on_start(span, parent_context)
 
     def on_end(self, span: Any) -> None:
+        if tracing_disabled():
+            return
         with self._lock:
             inner = self._inner
         if inner is not None:
             inner.on_end(span)
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
+        if tracing_disabled():
+            return True
         with self._lock:
             inner = self._inner
         return True if inner is None else bool(inner.force_flush(timeout_millis))
@@ -88,8 +188,12 @@ def setup(config: Config) -> TracerProvider | None:
     """Install or replace the exporter for ``config``'s endpoint and key. Returns the provider that carries it.
 
     OpenTelemetry's global tracer provider keeps its initial ``service.name`` resource if ``project`` changes later.
+    Returns ``None`` without creating an exporter or background processor when tracing is disabled.
     """
     global _provider, _active_marker, _exit_hook
+    if tracing_disabled():
+        shutdown()
+        return None
     endpoint = config.endpoint.rstrip("/")
     marker = (endpoint, config.api_key)
     with _lock:
@@ -99,8 +203,10 @@ def setup(config: Config) -> TracerProvider | None:
                 and (active_slot := _delegates.get(_provider)) is not None and active_slot.is_active()):
             return _provider
 
-    exporter = OTLPSpanExporter(endpoint=endpoint + TRACES_PATH,
-                                headers={"Authorization": f"Bearer {config.api_key}"})
+    exporter = _KillSwitchSpanExporter(OTLPSpanExporter(
+        endpoint=endpoint + TRACES_PATH,
+        headers={"Authorization": f"Bearer {config.api_key}"},
+    ))
     next_proc: SpanProcessor = BatchSpanProcessor(exporter)
     detached: list[SpanProcessor] = []
     attached = False
@@ -167,7 +273,8 @@ def shutdown() -> None:
 
 def reset_tracing() -> None:
     """Forget what ``setup`` installed. For tests."""
-    global _provider, _active_marker
+    global _provider, _active_marker, _redact
+    _redact = None
     with _lock:
         slot = _delegates.get(_provider) if _provider is not None else None
         prev = slot.swap(None) if slot is not None else None
@@ -177,11 +284,77 @@ def reset_tracing() -> None:
     _shutdown_quietly(prev)
 
 
+# OpenTelemetry's batch processor ignores the timeout of ``force_flush`` in current versions, and it answers True for
+# spans the server refused. So the flush runs on a thread of its own, and the exporter above notes each failure.
+_last_failure: object | None = None  # A new object for each export that failed.
+_flush_lock = threading.RLock()  # Reentrant: a signal handler may flush while its thread is in here.
+_flush_calls: list[_FlushCall] = []  # Not yet picked up by the thread.
+_flush_thread: threading.Thread | None = None
+
+
+class _FlushCall:
+    def __init__(self, timeout_ms: float) -> None:
+        self.timeout_ms = timeout_ms
+        self.failure_before = _last_failure
+        self.sent = False
+        self.done = threading.Event()
+
+
+def _run_flushes() -> None:
+    """Answer the waiting calls, then end. Calls that wait together share one flush, so callers do not pile up
+    threads while Humax OS is down. A call never joins a flush that already runs: that one may have missed its spans."""
+    global _flush_thread
+    while True:
+        with _flush_lock:
+            calls = _flush_calls[:]
+            _flush_calls.clear()
+            if not calls:
+                _flush_thread = None
+                return
+        provider, flushed = _provider, False
+        try:
+            flushed = provider is None or bool(provider.force_flush(max(call.timeout_ms for call in calls)))
+        except BaseException:  # noqa: BLE001 - a processor that breaks must not leave the callers without an answer
+            pass
+        for call in calls:
+            call.sent = flushed and _last_failure is call.failure_before
+            call.done.set()
+
+
+def _forget_flushes() -> None:
+    """In a forked child the flush thread is gone, and the lock may be held for good."""
+    global _flush_lock, _flush_thread
+    _flush_lock, _flush_thread = threading.RLock(), None
+    _flush_calls.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_flushes)
+
+
 def flush(timeout_ms: int = 10_000) -> bool:
-    """Send the spans that are still waiting. Call it before a short script ends."""
-    with _lock:
-        provider = _provider
-    return True if provider is None else bool(provider.force_flush(timeout_ms))
+    """Send the spans that are still waiting, and wait for that no longer than ``timeout_ms``. Call it before a short
+    script ends.
+
+    True means that every one of them was sent. False means that some were not: the time ran out, and the send goes on
+    in the background, or Humax OS refused them or could not be reached. It never raises.
+    """
+    global _flush_thread
+    if tracing_disabled() or _provider is None:
+        return True
+    timeout_ms = min(timeout_ms, threading.TIMEOUT_MAX * 1000)
+    call = _FlushCall(timeout_ms)
+    with _flush_lock:
+        _flush_calls.append(call)
+        if _flush_thread is None:
+            thread = threading.Thread(target=_run_flushes, name="humax-sdk-flush", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:  # No new thread can start. The batch processor still sends the spans on its own.
+                _flush_calls.clear()
+                return False
+            _flush_thread = thread
+    return call.done.wait(timeout_ms / 1000) and call.sent
 
 
 def _tracer() -> otel_trace.Tracer:
@@ -200,6 +373,9 @@ _failed: ContextVar[list[bool] | None] = ContextVar("humax_sdk_span_failed", def
 @contextmanager
 def _span(name: str, attributes: dict[str, Any], ok: list[bool]) -> Iterator[otel_trace.Span]:
     """``ok[0]`` says whether a block that ends normally may end with status OK. The caller can clear it."""
+    if tracing_disabled():
+        yield otel_trace.INVALID_SPAN
+        return
     parent, mine = _failed.get(), [False]
     token = _failed.set(mine)
     try:

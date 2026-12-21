@@ -91,6 +91,8 @@ export interface TaskVerdict {
   thresholds: TaskThreshold[];
   requirements?: TaskRequirement[];
   acceptance_reason?: string | null;
+  commit_sha?: string | null;
+  requested_commit_sha?: string | null;
   adoptable?: boolean;
   adopt_waits_for?: JudgeWait[];
   slice_metadata_status?: string;

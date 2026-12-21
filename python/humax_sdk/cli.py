@@ -119,7 +119,7 @@ def parser() -> argparse.ArgumentParser:
     gate.add_argument("--system-prompt-file", help="Read the system prompt override from a file.")
     gate.add_argument("--model-id", help="Override the agent's model for this run.")
     gate.add_argument("--agent-endpoint", help="AgentCore endpoint name or same-origin HTTP URL.")
-    gate.add_argument("--commit", help="Full 40 or 64 character hex commit SHA declared by the caller.")
+    gate.add_argument("--commit", help="Full 40 or 64 character hex commit SHA. With --experiment, verifies the experiment's stored commit SHA and exits 3 on mismatch or if absent.")
     gate.add_argument("--report-file", help="Write a Markdown summary for a pull request.")
     gate.add_argument("--junit", help="Write a JUnit XML report with per-threshold testcases.")
     gate.add_argument("--timeout", type=float, default=3600.0, help="Seconds to wait for the run.")
@@ -539,6 +539,7 @@ def run_gate(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
     client = client or Client(build(None, None, args.endpoint, args.ui_url))
 
     kind: str | None = None
+    commit_block_reason: str | None = None
     if args.experiment:
         exp = client.experiment(args.experiment)
         agent: dict[str, Any] | None = None
@@ -566,22 +567,48 @@ def run_gate(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
             dataset_id = ds["id"]
         state["started"] = True
         task = client.resolve_task(args.task, agent_id=agent_id, dataset_id=dataset_id)
-        previous = signal.signal(signal.SIGTERM, _on_term) if threading.current_thread() is threading.main_thread() else None
         reason = None
-        try:
-            exp = client.wait(exp["id"], poll_s=args.poll, timeout_s=args.timeout, cancel_on_interrupt=False,
-                              on_progress=lambda e: say(
-                f"  {e['progress'].get('finished', 0)} of {e['progress'].get('total', '?')} calls done"))
-        except KeyboardInterrupt:
-            say("Stopped waiting for the experiment.")
-            return report.UNJUDGED
-        except HumaxError as exc:
-            if exc.code != "wait_timeout":
-                raise
-            reason = _safe_error(exc)
-        finally:
-            if previous is not None:
-                signal.signal(signal.SIGTERM, previous)
+        if args.commit is not None:
+            raw_sha = target.get("commit_sha") if isinstance(target, dict) else None
+            stored_sha = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
+            if stored_sha is None:
+                commit_block_reason = (
+                    f"Experiment {exp['id']} has no recorded commit SHA, so it cannot be verified against --commit {args.commit}."
+                )
+            elif stored_sha.lower() != args.commit.lower():
+                commit_block_reason = (
+                    f"Experiment {exp['id']} ran on commit {stored_sha}, which does not match --commit {args.commit}."
+                )
+        if commit_block_reason is None:
+            previous = signal.signal(signal.SIGTERM, _on_term) if threading.current_thread() is threading.main_thread() else None
+            try:
+                exp = client.wait(exp["id"], poll_s=args.poll, timeout_s=args.timeout, cancel_on_interrupt=False,
+                                  on_progress=lambda e: say(
+                    f"  {e['progress'].get('finished', 0)} of {e['progress'].get('total', '?')} calls done"))
+            except KeyboardInterrupt:
+                say("Stopped waiting for the experiment.")
+                return report.UNJUDGED
+            except HumaxError as exc:
+                if exc.code != "wait_timeout":
+                    raise
+                reason = _safe_error(exc)
+            finally:
+                if previous is not None:
+                    signal.signal(signal.SIGTERM, previous)
+            if args.commit is not None:
+                settled_target = exp.get("target")
+                raw_sha = settled_target.get("commit_sha") if isinstance(settled_target, dict) else None
+                stored_sha = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else None
+                if stored_sha is None:
+                    commit_block_reason = (
+                        f"Experiment {exp['id']} has no recorded commit SHA, so it cannot be verified against --commit {args.commit}."
+                    )
+                elif stored_sha.lower() != args.commit.lower():
+                    commit_block_reason = (
+                        f"Experiment {exp['id']} ran on commit {stored_sha}, which does not match --commit {args.commit}."
+                    )
+        if commit_block_reason is not None:
+            reason = commit_block_reason
     else:
         if not args.agent:
             raise HumaxError("humax gate needs --agent (or --experiment to inspect an existing run).")
@@ -666,9 +693,12 @@ def run_gate(args: argparse.Namespace, out: TextIO, err: TextIO, client: Client 
                 signal.signal(signal.SIGTERM, previous)
 
     code, task_verdict, task_error = report.UNJUDGED, None, None
-    if exp["status"] in ("completed", "stopped_budget", "failed", "cancelled", "interrupted"):
+    if commit_block_reason is None and exp["status"] in ("completed", "stopped_budget", "failed", "cancelled", "interrupted"):
         try:
-            task_verdict = client.task_verdict(exp["id"], task["id"])
+            if args.experiment and args.commit is not None:
+                task_verdict = client.task_verdict(exp["id"], task["id"], commit_sha=args.commit)
+            else:
+                task_verdict = client.task_verdict(exp["id"], task["id"])
         except HumaxError as exc:
             task_error = _safe_error(exc)
         code, reason = report.outcome(exp, None, None, compare_wanted=False, fail_on=None,
