@@ -17,13 +17,13 @@ Use this skill when connecting an AI agent repository to Humax OS for tracing an
 
 Inspect the codebase to identify the runtime and framework, then make the smallest edit that exports spans to `POST /v1/otel/v1/traces` with `Authorization: Bearer ${HUMAX_API_KEY}` and resource attribute `service.name` equal to the agent's **Agent ID in requests** in Humax OS:
 
-1. **Python (`humax-sdk`):** install from the workspace wheel (`pip install "humax-sdk @ https://<your-humax-host>/sdk/humax_sdk-0.1.3-py3-none-any.whl"`, or with extras such as `pip install "humax-sdk[langgraph] @ https://<your-humax-host>/sdk/humax_sdk-0.1.3-py3-none-any.whl"` or `[openai-agents]`). Call `humax.init("<agent-service-name>")` at startup, enable the framework hook (`humax.instrument("langgraph")` or `humax.instrument("openai-agents")` for OpenInference, `GoogleGenAiSdkInstrumentor` with `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY` or OpenInference `GoogleGenAIInstrumentor` for `google-genai`), and call `humax.flush()` before short-lived processes exit. For LiteLLM, configure `litellm.callbacks = ["otel"]`, `LITELLM_OTEL_V2=true`, `OTEL_EXPORTER=otlp_http`, `OTEL_ENDPOINT="${HUMAX_ENDPOINT}/v1/otel/v1/traces"`, `OTEL_HEADERS="Authorization=Bearer%20${HUMAX_API_KEY}"`, and `OTEL_SERVICE_NAME="<agent-service-name>"` instead of calling `humax.init(...)`.
+1. **Python (`humax-sdk`):** install from the workspace wheel (`pip install "humax-sdk @ https://<your-humax-host>/sdk/humax_sdk-0.1.4-py3-none-any.whl"`, or with extras such as `pip install "humax-sdk[langgraph] @ https://<your-humax-host>/sdk/humax_sdk-0.1.4-py3-none-any.whl"` or `[openai-agents]`). Call `humax.init("<agent-service-name>")` at startup, enable the framework hook (`humax.instrument("langgraph")` or `humax.instrument("openai-agents")` for OpenInference, `GoogleGenAiSdkInstrumentor` with `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_ONLY` or OpenInference `GoogleGenAIInstrumentor` for `google-genai`), and call `humax.flush()` before short-lived processes exit. For LiteLLM, configure `litellm.callbacks = ["otel"]`, `LITELLM_OTEL_V2=true`, `OTEL_EXPORTER=otlp_http`, `OTEL_ENDPOINT="${HUMAX_ENDPOINT}/v1/otel/v1/traces"`, `OTEL_HEADERS="Authorization=Bearer%20${HUMAX_API_KEY}"`, and `OTEL_SERVICE_NAME="<agent-service-name>"` instead of calling `humax.init(...)`.
 2. **TypeScript / Node.js (`@humax-os/sdk`, ESM-only):** install from the local build tarball (or npm once published), import with `import * as humax from "@humax-os/sdk"`, call `humax.init({ project: "<agent-service-name>" })`, attach instrumentation so spans are emitted (`await humax.instrument("langgraph")`, `await humax.instrument("openai-agents")`, `humax.wrapAnthropic(client)`, or `humax.span(...)` / `humax.modelCall(...)` / `humax.toolCall(...)`), and call `await humax.flush()` on exit.
 3. **Existing OpenTelemetry / OpenInference setup:** keep existing exporters untouched and add a second OTLP/HTTP `OTLPSpanExporter` targeting `${HUMAX_ENDPOINT}/v1/otel/v1/traces` with `Authorization: Bearer $HUMAX_API_KEY` and `service.name` set to the agent ID.
 
 ## Step 2: Connect Through `humax mcp`
 
-The `--read-only` flag is opt-in on `humax mcp`. Pass `["mcp", "--read-only"]` by default here so write and feedback tools (`estimate_experiment`, `run_experiment`, `cancel_experiment`, `ensure_reported_check`, `send_feedback`) stay omitted unless the user explicitly asks for bounded Practice candidate runs.
+The `--read-only` flag is opt-in on `humax mcp`. Pass `["mcp", "--read-only"]` by default here so write, proposal and feedback tools (`estimate_experiment`, `run_experiment`, `cancel_experiment`, `ensure_reported_check`, `propose_alert`, `propose_pattern`, `propose_discovery_budget`, `propose_investigation`, `send_feedback`) stay omitted unless the user explicitly asks for bounded Practice candidate runs.
 
 Claude Code (`.mcp.json` or `~/.claude.json`):
 
@@ -59,7 +59,7 @@ Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`):
 }
 ```
 
-Read-only MCP tools are `list_agents`, `list_tasks`, `list_datasets`, `list_dataset_rows`, `list_checks`, `list_experiments`, `get_experiment`, `get_verdict`, `compare_experiments`, `get_configuration_label`, and `doctor_preflight`. Reading `list_dataset_rows` or `compare_experiments` accesses assigned Practice (`development`) rows only and reserves read rows for development even when `--read-only` is set.
+Read-only MCP tools are `list_agents`, `list_tasks`, `list_datasets`, `list_dataset_rows`, `list_checks`, `list_experiments`, `get_experiment`, `get_verdict`, `compare_experiments`, `get_configuration_label`, `list_issues`, `get_issue`, and `doctor_preflight`. Reading `list_dataset_rows` or `compare_experiments` accesses assigned Practice (`development`) rows only and reserves read rows for development even when `--read-only` is set.
 
 ## Step 3: Send One Test Trace and Confirm First-Trace Arrival
 

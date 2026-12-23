@@ -35,10 +35,10 @@ Inspect the repository first to detect the language, model client, and agent fra
 Install `humax-sdk` from the workspace wheel (or from PyPI once published):
 
 ```bash
-pip install "humax-sdk @ https://<your-humax-host>/sdk/humax_sdk-0.1.3-py3-none-any.whl"
+pip install "humax-sdk @ https://<your-humax-host>/sdk/humax_sdk-0.1.4-py3-none-any.whl"
 # Optional framework extras (OpenInference instrumentors):
-pip install "humax-sdk[langgraph] @ https://<your-humax-host>/sdk/humax_sdk-0.1.3-py3-none-any.whl"
-pip install "humax-sdk[openai-agents] @ https://<your-humax-host>/sdk/humax_sdk-0.1.3-py3-none-any.whl"
+pip install "humax-sdk[langgraph] @ https://<your-humax-host>/sdk/humax_sdk-0.1.4-py3-none-any.whl"
+pip install "humax-sdk[openai-agents] @ https://<your-humax-host>/sdk/humax_sdk-0.1.4-py3-none-any.whl"
 ```
 
 For `humax-sdk` setups (except LiteLLM below), initialize tracing once at agent startup so `HUMAX_ENDPOINT` and `HUMAX_API_KEY` are read from the environment:
@@ -112,8 +112,9 @@ If `humax` lives inside a virtual environment not on `PATH`, set `"command"` to 
 
 ### Available `humax mcp` Tools
 
-- Read-only inspection tools (always enabled): `list_agents`, `list_tasks`, `list_datasets`, `list_dataset_rows`, `list_checks`, `list_experiments`, `get_experiment`, `get_verdict`, `compare_experiments`, `get_configuration_label`, `doctor_preflight`.
+- Read-only inspection tools (always enabled): `list_agents`, `list_tasks`, `list_datasets`, `list_dataset_rows`, `list_checks`, `list_experiments`, `get_experiment`, `get_verdict`, `compare_experiments`, `get_configuration_label`, `list_issues`, `get_issue`, `doctor_preflight`.
 - Bounded candidate and check tools (omitted when `--read-only` is passed): `estimate_experiment`, `run_experiment`, `cancel_experiment`, `ensure_reported_check`, `send_feedback`.
+- Proposal tools (omitted when `--read-only` is passed): `propose_alert`, `propose_pattern`, `propose_discovery_budget`, `propose_investigation`. Each one stores a request. Nothing changes until a signed-in person accepts it in Humax OS.
 
 Practice-only rule: `list_dataset_rows` and `compare_experiments` access assigned Practice (`development`) rows only, and reading Practice rows reserves them for development even when `--read-only` is set. If you enable MCP tool tracing with `--trace-service humax-mcp`, give it its own service name, never the evaluated agent's `service.name`.
 

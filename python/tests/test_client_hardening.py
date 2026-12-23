@@ -201,6 +201,47 @@ def test_error_handles_non_sequence_loc_and_non_dict_list_items() -> None:
     assert "111.100" not in err_bytes.message
 
 
+def _refusal(detail: Any, *, status: int = 422, api_key: str = "k") -> HumaxError:
+    c = _make_client(lambda _: httpx.Response(status, json={"detail": detail}), api_key=api_key)
+    try:
+        with pytest.raises(HumaxError) as exc:
+            c.datasets()
+        return exc.value
+    finally:
+        c.close()
+
+
+def test_error_names_the_refused_fields_of_an_object_detail() -> None:
+    opaque_key = "opaqueKeyValue98765"
+    base = {"code": "invalid_request", "message": "Some fields are not valid.", "fix": "Check the fields named in errors."}
+    errors: list[Any] = [
+        {"type": "greater_than_equal", "loc": ["body", "discovery_budget", "monthly_budget_usd"],
+         "msg": "Input should be greater than or equal to 0", "input": "INPUT_VALUE"},
+        {"loc": ["body", "rows", 3, "split"], "msg": f"Rejected {opaque_key} and humax_live_synthetic_token_val."},
+        {"loc": ["query", "limit"], "msg": "Input should be less than or equal to 500"},
+        {"loc": ["body"], "msg": "Field required"},
+    ]
+    malformed: list[Any] = [None, 7, "text", [], {}, {"msg": "no loc"}, {"loc": ["body", "x"]}, {"loc": "body.x", "msg": "bad"}, {"loc": [], "msg": "bad"},
+                            {"loc": ["body", {"input": "INPUT_VALUE"}], "msg": "bad"}, {"loc": ["body", "x"], "msg": {"input": "INPUT_VALUE"}},
+                            {"loc": ["body", "x"], "msg": " "}]
+    err = _refusal({**base, "errors": [*malformed, *errors]}, api_key=opaque_key)
+    assert err.message == (
+        "Some fields are not valid. discovery_budget.monthly_budget_usd: Input should be greater than or equal to 0; "
+        "rows.3.split: Rejected [REDACTED] and [REDACTED]; query.limit: Input should be less than or equal to 500; body: Field required.")
+    assert (err.fix, err.code, err.status) == (base["fix"], "invalid_request", 422)
+    # At most five fields, inside the limit of every message, and a cut never leaves part of a secret.
+    many = _refusal({**base, "errors": [{"loc": ["body", f"field_{i}"], "msg": "Field required"} for i in range(9)]})
+    assert many.message.count("Field required") == 5 and "field_4" in many.message and "field_5" not in many.message
+    text = "x" * (1000 - len(base["message"]) - len(" a: ") - 6)
+    assert "opaque" not in _refusal({**base, "errors": [{"loc": ["body", "a"], "msg": text + opaque_key}]}, api_key=opaque_key).message
+    assert len(_refusal({**base, "errors": [{"loc": ["body"] + ["x"] * 2000, "msg": "e" * 5000}]}).message) == 1000
+    # Without a usable list, and for any other status, the answer reads as before.
+    for unusable in (None, {}, "text", 7, [], malformed, {"loc": ["body", "x"], "msg": "bad"}):
+        assert _refusal({**base, "errors": unusable}).message == base["message"]
+    assert _refusal(base).message == base["message"]
+    assert _refusal({**base, "errors": errors}, status=409).message == base["message"]
+
+
 def test_error_coerces_non_string_detail_fields_and_humax_error_str_never_raises() -> None:
     for detail in (
         {"message": 42, "fix": 99, "code": 7},

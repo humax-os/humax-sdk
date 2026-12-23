@@ -8,7 +8,8 @@
  */
 import { Client } from "./client.js";
 import { build, Config, setConfig } from "./config.js";
-import { setRedact, setup, type Redact } from "./tracing.js";
+import { HumaxError } from "./errors.js";
+import { setOnlyOwnSpans, setRedact, setup, type Redact } from "./tracing.js";
 import type { Dataset, DatasetWithRows, Scorer } from "./types.js";
 
 export {
@@ -71,6 +72,12 @@ export interface InitOptions {
    * `toolCall` still take their own `redact`. A later `init` without it keeps the function, and null turns it off.
    */
   redact?: Redact | null;
+  /**
+   * True sends only the spans that this SDK and its helpers make. By default every OpenTelemetry span of the process
+   * is sent, whatever library made it. Left out, a later `init` keeps what an earlier one said, and else
+   * HUMAX_ONLY_OWN_SPANS decides. Other exporters on the same tracer provider still get every span.
+   */
+  onlyOwnSpans?: boolean | null;
 }
 
 /**
@@ -79,9 +86,14 @@ export interface InitOptions {
  */
 export function init(options: InitOptions = {}): Config {
   const config = build(options.project, options.apiKey, options.endpoint, options.uiUrl);
+  if (options.onlyOwnSpans != null && typeof options.onlyOwnSpans !== "boolean") {
+    throw new HumaxError("onlyOwnSpans must be true or false.", "Pass onlyOwnSpans: true to init(), or leave it out.");
+  }
   if (options.redact != null) setRedact(options.redact); // Before the first span can leave.
+  if (options.onlyOwnSpans) setOnlyOwnSpans(true);
   if (options.traces ?? true) setup(config);
   if (options.redact === null) setRedact(null);
+  if (options.onlyOwnSpans === false) setOnlyOwnSpans(false); // After setup, which can fail.
   setConfig(config);
   return config;
 }

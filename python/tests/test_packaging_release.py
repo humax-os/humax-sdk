@@ -15,7 +15,7 @@ PACKAGES_ROOT = SDK_ROOT.parent
 TS_ROOT = PACKAGES_ROOT / ("aq-sdk-ts" if (PACKAGES_ROOT / "aq-sdk-ts").is_dir() else "typescript")
 OVERRIDES_ROOT = PACKAGES_ROOT / ("aq-overrides" if (PACKAGES_ROOT / "aq-overrides").is_dir() else "overrides")
 WHEEL = (
-    PACKAGES_ROOT.parent / "apps/web-ui/public/sdk/humax_sdk-0.1.3-py3-none-any.whl"
+    PACKAGES_ROOT.parent / "apps/web-ui/public/sdk/humax_sdk-0.1.4-py3-none-any.whl"
     if PACKAGES_ROOT.name == "packages"
     else None
 )
@@ -96,6 +96,18 @@ def test_readmes_put_registry_install_before_self_hosted():
 
     overrides_readme = (OVERRIDES_ROOT / "README.md").read_text(encoding="utf-8")
     assert overrides_readme.index("pip install humax-overrides") < overrides_readme.index(".whl")
+
+
+@pytest.mark.parametrize(
+    ("pkg_dir", "runner", "switch"),
+    [(SDK_ROOT, "tool_runner", "open_telemetry=False"), (TS_ROOT, "toolRunner", "openTelemetry: false")],
+    ids=["aq-sdk", "aq-sdk-ts"],
+)
+def test_readmes_say_that_the_anthropic_tool_runner_leaves_a_gap(pkg_dir: Path, runner: str, switch: str):
+    """With only own spans sent, the runner's own span and its tool spans are left out, also for a wrapped client."""
+    readme = (pkg_dir / "README.md").read_text(encoding="utf-8")
+    section = readme.split("### What is sent\n", 1)[1].split("\n### ", 1)[0]
+    assert f"`{runner}`" in section and f"`{switch}`" in section
 
 
 def test_no_internal_references_in_public_readmes_and_sources():

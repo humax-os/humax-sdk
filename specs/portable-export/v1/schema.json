@@ -166,6 +166,18 @@
         { "properties": { "name": { "const": "verdicts" }, "file": { "const": "verdicts.jsonl" } } }
       ]
     },
+    "manifestPart_agent_overviews": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "agent_overviews" }, "file": { "const": "agent_overviews.jsonl" } } }
+      ]
+    },
+    "manifestPart_owner_answers": {
+      "allOf": [
+        { "$ref": "#/$defs/manifestPartBase" },
+        { "properties": { "name": { "const": "owner_answers" }, "file": { "const": "owner_answers.jsonl" } } }
+      ]
+    },
     "manifest": {
       "type": "object",
       "required": [
@@ -221,9 +233,9 @@
           "type": "array",
           "oneOf": [
             {
-              "description": "Format 1 full part list (17 parts, including optional upload_prompts).",
+              "description": "Format 1 full part list (17 parts, including optional upload_prompts, and agent_overviews and owner_answers when the file has them).",
               "minItems": 17,
-              "maxItems": 17,
+              "maxItems": 19,
               "prefixItems": [
                 { "$ref": "#/$defs/manifestPart_slice_settings" },
                 { "$ref": "#/$defs/manifestPart_agents" },
@@ -241,7 +253,9 @@
                 { "$ref": "#/$defs/manifestPart_bars" },
                 { "$ref": "#/$defs/manifestPart_evidence_packs" },
                 { "$ref": "#/$defs/manifestPart_decisions" },
-                { "$ref": "#/$defs/manifestPart_verdicts" }
+                { "$ref": "#/$defs/manifestPart_verdicts" },
+                { "$ref": "#/$defs/manifestPart_agent_overviews" },
+                { "$ref": "#/$defs/manifestPart_owner_answers" }
               ],
               "items": false
             },
@@ -797,6 +811,44 @@
           "second_approved_at": { "$ref": "#/$defs/isoDateTimeTz" }
         }
       }]
+    },
+    "part_agent_overviews": {
+      "type": "object",
+      "required": ["id", "agent_id", "version", "state", "revision", "content", "created_by", "created_at", "updated_by", "updated_at", "accepted_by", "accepted_at", "closed_at"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "agent_id": { "$ref": "#/$defs/uuid" },
+        "version": { "type": "integer", "minimum": 1 },
+        "state": { "enum": ["draft", "accepted", "superseded"] },
+        "revision": { "type": "integer", "minimum": 1 },
+        "content": { "type": "object", "required": ["lines", "not_known"], "properties": { "lines": { "type": "array" }, "not_known": { "type": "array" } } },
+        "created_by": { "$ref": "#/$defs/personRef" },
+        "created_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "updated_by": { "$ref": "#/$defs/personRef" },
+        "updated_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "accepted_by": { "$ref": "#/$defs/nullablePersonRef" },
+        "accepted_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" },
+        "closed_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" }
+      }
+    },
+    "part_owner_answers": {
+      "type": "object",
+      "required": ["id", "agent_id", "version", "status", "question", "rule", "expires_at", "history", "written_by", "written_at", "closed_at"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "agent_id": { "$ref": "#/$defs/uuid" },
+        "version": { "type": "integer", "minimum": 1 },
+        "status": { "enum": ["active", "withdrawn"] },
+        "question": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "rule": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "expires_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" },
+        "history": { "type": "array", "items": { "type": "object", "required": ["version", "question", "rule", "expires_at", "written_by", "written_at"] } },
+        "written_by": { "$ref": "#/$defs/personRef" },
+        "written_at": { "$ref": "#/$defs/isoDateTimeTz" },
+        "closed_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" }
+      }
     },
     "part_verdicts": {
       "type": "object",

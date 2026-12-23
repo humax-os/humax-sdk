@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 from .calls import model_call, tool_call  # noqa: E402
 from .client import Client  # noqa: E402
@@ -30,7 +30,9 @@ from .publisher import (  # noqa: E402
     CheckRunResult, DEFAULT_CHECK_APP_ID, PrCheckState, PublicationResult,
     publish_check_run, publish_pr_comment, resolve_pr_check_state,
 )
-from .tracing import KEEP_REDACT, Redact, flush, set_redact, setup, shutdown, span, trace  # noqa: E402
+from .tracing import (  # noqa: E402
+    KEEP_REDACT, Redact, flush, set_only_own_spans, set_redact, setup, shutdown, span, trace,
+)
 
 __all__ = [
     "AQError", "HumaxError", "Client", "Config", "ENV_TRACING_DISABLED", "Eval", "EvalResult", "RegressionError", "__version__",
@@ -49,7 +51,7 @@ __all__ = [
 
 
 def init(project: str, api_key: str | None = None, endpoint: str | None = None, *, ui_url: str | None = None,
-         traces: bool = True, redact: Redact | None = KEEP_REDACT) -> Config:
+         traces: bool = True, redact: Redact | None = KEEP_REDACT, only_own_spans: bool | None = None) -> Config:
     """Set the project, key and address. Starts sending OpenTelemetry spans to Humax OS unless ``traces`` is False.
 
     ``project`` is the OpenTelemetry service name. Humax OS shows the traces on the connected agent with the same service name.
@@ -61,14 +63,26 @@ def init(project: str, api_key: str | None = None, endpoint: str | None = None, 
     text to send, or None to leave the text out. It runs on a background thread. It does not see span attributes, and
     ``wrap``, ``model_call`` and ``tool_call`` still take their own ``redact``. A later ``init`` without ``redact`` keeps it,
     and ``redact=None`` turns it off.
+
+    By default every OpenTelemetry span of the process is sent, whatever library made it. ``only_own_spans=True`` sends
+    only the spans that humax_sdk and humax_overrides make. That leaves out the framework spans of ``instrument`` too,
+    because OpenInference makes them. Left out, a later ``init`` keeps what an earlier one said, and else
+    HUMAX_ONLY_OWN_SPANS decides. Other exporters on the same tracer provider still get every span.
     """
     config = build(project, api_key, endpoint, ui_url)
+    if only_own_spans is not None and not isinstance(only_own_spans, bool):
+        raise HumaxError("only_own_spans must be True, False or None.",
+                         "Pass only_own_spans=True to init(), or leave it out.")
     if redact is not None and redact is not KEEP_REDACT:
         set_redact(redact)  # Before the first span can leave.
+    if only_own_spans:
+        set_only_own_spans(True)
     if traces:
         setup(config)
     if redact is None:
         set_redact(None)  # After setup() sent what the previous exporter still held under the previous function.
+    if only_own_spans is False:
+        set_only_own_spans(False)  # After setup(), so the previous exporter gets no span it was not to get.
     set_config(config)
     return config
 

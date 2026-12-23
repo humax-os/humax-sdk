@@ -15,6 +15,7 @@ ENV_UI = "HUMAX_UI_URL"
 ENV_PROJECT = "HUMAX_PROJECT"
 ENV_FINAL_CHECK_GRANT = "HUMAX_FINAL_CHECK_GRANT"
 ENV_TRACING_DISABLED = "HUMAX_TRACING_DISABLED"
+ENV_ONLY_OWN_SPANS = "HUMAX_ONLY_OWN_SPANS"
 FINAL_CHECK_GRANT_HEADER = "X-Humax-Final-Check-Grant"
 # The earlier names still work. The HUMAX_ name wins when both are set.
 LEGACY_ENV = {
@@ -23,6 +24,7 @@ LEGACY_ENV = {
     ENV_UI: "AQ_UI_URL",
     ENV_PROJECT: "AQ_PROJECT",
     ENV_TRACING_DISABLED: "AQ_TRACING_DISABLED",
+    ENV_ONLY_OWN_SPANS: "AQ_ONLY_OWN_SPANS",
 }
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 _GITHUB_TOKEN_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_")
@@ -52,13 +54,18 @@ def env(name: str) -> str | None:
     return os.environ.get(name) or os.environ.get(LEGACY_ENV.get(name, name)) or None
 
 
+def env_flag(name: str, environ: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``name``, or its earlier ``AQ_`` name when ``name`` is blank, is set to a truthy value."""
+    values = os.environ if environ is None else environ
+    raw = values.get(name)
+    if raw is None or not raw.strip():
+        raw = values.get(LEGACY_ENV[name], "")
+    return raw.strip().lower() in _TRUTHY_ENV
+
+
 def tracing_disabled(environ: Mapping[str, str] | None = None) -> bool:
     """Return True when ``HUMAX_TRACING_DISABLED`` (or legacy ``AQ_TRACING_DISABLED``) is set to a truthy value."""
-    values = os.environ if environ is None else environ
-    raw = values.get(ENV_TRACING_DISABLED)
-    if raw is None or not raw.strip():
-        raw = values.get(LEGACY_ENV[ENV_TRACING_DISABLED], "")
-    return raw.strip().lower() in _TRUTHY_ENV
+    return env_flag(ENV_TRACING_DISABLED, environ)
 
 
 def resolve_final_check_grant(final_check_grant: str | None = None, *, allow_env: bool = False) -> str | None:

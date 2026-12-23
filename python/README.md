@@ -30,10 +30,10 @@ Humax OS server also serves the wheel directly. Replace `https://humax.example.c
 with your Humax OS address:
 
 ```bash
-pip install "humax-sdk @ https://humax.example.com/sdk/humax_sdk-0.1.3-py3-none-any.whl"
-pip install "humax-sdk[langgraph] @ https://humax.example.com/sdk/humax_sdk-0.1.3-py3-none-any.whl"
-pip install "humax-sdk[openai-agents] @ https://humax.example.com/sdk/humax_sdk-0.1.3-py3-none-any.whl"
-pip install "humax-sdk[evidence] @ https://humax.example.com/sdk/humax_sdk-0.1.3-py3-none-any.whl"
+pip install "humax-sdk @ https://humax.example.com/sdk/humax_sdk-0.1.4-py3-none-any.whl"
+pip install "humax-sdk[langgraph] @ https://humax.example.com/sdk/humax_sdk-0.1.4-py3-none-any.whl"
+pip install "humax-sdk[openai-agents] @ https://humax.example.com/sdk/humax_sdk-0.1.4-py3-none-any.whl"
+pip install "humax-sdk[evidence] @ https://humax.example.com/sdk/humax_sdk-0.1.4-py3-none-any.whl"
 ```
 
 Import and CLI:
@@ -104,12 +104,52 @@ the OpenTelemetry service name. Humax OS shows the traces on the connected
 agent with the same service name. Set the service name when you connect the
 agent. Other traces are stored without an agent.
 
+An attribute can be text, a number, a boolean, or a list of one of these types.
+Any other value is sent as text. Names with dots go in as a dictionary, for
+example `humax.span("chat", **{"gen_ai.response.finish_reasons": ["length"]})`.
+
 `span` and `trace` end their span with status OK when the block ends normally,
 and with status ERROR when it raises. A status you set in the block is kept. A
 block that recorded an exception, or holds a span of this SDK that failed, is
 not marked OK. Humax OS counts a request as delivered only when its root span
 and the span that holds its answer end with status OK. Spans from
 `instrument()` and other OpenTelemetry libraries keep the status they set.
+
+### What is sent
+
+By default `init` sends every OpenTelemetry span of the process, not only the
+spans of your agent. Many libraries make spans on their own as soon as a tracer
+provider exists. The Google BigQuery client, for example, records the project,
+the job ID and the table. In a service that does more than run one agent, spans
+of unrelated requests are sent too.
+
+To send only the spans that the Humax packages make:
+
+```python
+humax.init(project="my-agent", only_own_spans=True)   # or set HUMAX_ONLY_OWN_SPANS=1
+```
+
+- This sends the spans of `humax_sdk` (`span`, `trace`) and `humax_overrides`
+  (`wrap`, `model_call`, `tool_call`). It leaves out the framework spans that
+  `humax.instrument` turns on, because OpenInference makes them.
+- What you or the SDK write on another library's span, such as a fingerprint or
+  the feedback of `send_feedback`, is left out with that span.
+- The argument wins over the variable. A later `init` without it keeps what an
+  earlier one said. Other exporters on your tracer provider still get every span.
+- A span whose parent was left out stays in its trace. Humax OS shows one
+  request, says that some of its details are missing, and does not score it
+  with online scoring. This happens when a web framework's span is the outer one,
+  and with the Anthropic SDK's `tool_runner`.
+- The Anthropic SDK makes its own span around each `tool_runner` run and each
+  tool call, also when `wrap` wraps the client. Both are left out, so the tool
+  steps are missing. `humax.span` around the run does not close the gap. To
+  close it, create the client with `open_telemetry=False`, put `humax.span`
+  around the run and use `tool_call` in your tools. Your other exporters then
+  get no spans from the Anthropic SDK either.
+- Masking covers only the spans that the Humax packages make: `wrap`,
+  `model_call` and `tool_call` take a `redact` for prompts, answers and tool
+  data. The attributes of other libraries' spans are sent as they are. For the
+  error texts of all spans, see [below](#keep-personal-data-out-of-error-texts).
 
 ### Measure response time
 
@@ -169,7 +209,7 @@ a function to `init` that takes a text and returns the text to send:
 humax.init(project="my-agent", redact=my_redact)
 ```
 
-- `init` sends the spans of every OpenTelemetry-instrumented library in the
+- By default `init` sends the spans of every OpenTelemetry-instrumented library in the
   process, not only your own. `redact` covers the error texts of all of them,
   but not their attributes: the status text of a failed span, and the message
   and stack trace of each exception.
@@ -849,6 +889,14 @@ It runs offline using the Python standard library only and sends nothing. Omit
 when available. Missing scores, costs, and latencies stay `null` (never `0`),
 and execution errors, provider outages, timeouts, and conflicting provider
 runtime identities are marked `evaluable: false` and `decision: "blocked"`.
+
+A wrong answer is a fail with its score, and its reason is in `diagnosis`.
+promptfoo writes that reason into its `error` field and sets `failureReason` to
+`1`, and the converter reads both. Version 0.1.3 and earlier marked such a row as
+not scored. When the model that grades an answer failed itself, the row stays
+`blocked`, because nothing was graded. promptfoo marks that since 0.121.7. A file
+from an older version, or one that does not name its version, keeps every row
+with an `error` as `blocked`. So convert the whole export, not only its rows.
 
 In Python:
 

@@ -165,6 +165,7 @@ def test_client_pr_replay_methods_send_exact_routes_and_payloads() -> None:
             "sample_size": 25,
             "max_budget_usd": "2.5",
             "window_days": 2,
+            "write_tools": [],  # tells the server that this client can show a different write
         }
 
         c.start_pr_replay(AGENT_ID, window_days=14)
@@ -209,6 +210,10 @@ def test_client_pr_replay_validates_inputs_before_network() -> None:
             c.start_pr_replay(AGENT_ID, max_budget_usd=True)
         with pytest.raises(HumaxError, match="mock_tools"):
             c.start_pr_replay(AGENT_ID, mock_tools={"bad": "not-a-dict"})  # type: ignore[dict-item]
+        for bad in ("search_kb", [""], [1]):
+            for field in ("reuse_tools", "write_tools"):
+                with pytest.raises(HumaxError, match=field):
+                    c.start_pr_replay(AGENT_ID, **{field: bad})  # type: ignore[arg-type]
         with pytest.raises(HumaxError, match="mock_tools"):
             c.start_pr_replay(AGENT_ID, mock_tools={"bad": {"x": float("nan")}})
         for bad_id in (
@@ -307,7 +312,7 @@ def test_cli_replay_reads_files_resolves_agent_name_and_prints_text(tmp_path) ->
             [
                 "replay", "--agent", "support-bot", "--commit", COMMIT_SHA, "--pr-number", "42",
                 "--system-prompt-file", str(prompt_file), "--model-id", "eu.amazon.nova-pro-v1:0",
-                "--max-tokens", "768", "--mock-tools-file", str(mock_file),
+                "--max-tokens", "768", "--mock-tools-file", str(mock_file), "--reuse-tools", " search_kb, get_policy ,", "--write-tools", "issue_refund,",
                 "--sample-size", "30", "--budget", "1.50", "--window-hours", "72",
             ],
             out=out, err=err, client=c,
@@ -324,6 +329,7 @@ def test_cli_replay_reads_files_resolves_agent_name_and_prints_text(tmp_path) ->
     assert sent["agent_id"] == AGENT_ID
     assert sent["system_prompt"] == "You are a careful refund specialist."
     assert sent["mock_tools"] == {"get_policy": {"window_days": 30}}
+    assert sent["reuse_tools"] == ["search_kb", "get_policy"] and sent["write_tools"] == ["issue_refund"]
     assert sent["max_tokens"] == 768
     assert sent["sample_size"] == 30
     assert sent["max_budget_usd"] == "1.50"
@@ -398,6 +404,14 @@ def test_pr_replay_summary_renders_all_statistics_clusters_and_deltas() -> None:
     )
     md = report.pr_replay_summary(run_obj, base_url="https://app.test")
     lines = md.splitlines()
+    # The count is new (#4089): a run of an older server has no row for it.
+    assert "Tool answers from other requests" not in md
+    counted = {**run_obj, "summary": {**run_obj["summary"], "tool_answers": 14, "other_request_answers": 3, "other_request_traces": 2}}
+    assert "| Tool answers from other requests | 3 / 14 (in 2 traces) |" in report.pr_replay_summary(counted).splitlines()
+    counted["summary"].update(other_request_answers=0, other_request_traces=0)
+    assert "| Tool answers from other requests | 0 / 14 |" in report.pr_replay_summary(counted).splitlines()
+    counted["summary"]["not_replayable_count"] = 1
+    assert "lookup\\_invoice; 1 more could not be replayed |" in report.pr_replay_summary(counted)
     assert lines[0] == f"<!-- humax-pr-replay:{AGENT_ID} -->"
     assert "## Humax PR Replay: Regression" in md
     assert "40.0% (95% CI 21.9%–61.3%)" in md
@@ -449,6 +463,38 @@ def test_pr_replay_summary_no_clear_difference_and_inconclusive_and_error() -> N
 
     err = report.pr_replay_summary(_replay_run("error", status="failed", reason="sandbox_verifier_unavailable"))
     assert "## Humax PR Replay: Replay failed closed (sandbox\\_verifier\\_unavailable)" in err
+
+
+def test_a_different_write_leads_the_report_unless_the_verdict_is_worse() -> None:
+    writes = [{"trace_id": "t1", "tool": "issue_refund", "change": "changed", "arguments": ["amount"]},
+              {"trace_id": "t2", "tool": "issue_refund", "change": "changed", "arguments": ["amount"]},
+              {"trace_id": "t3", "tool": "send|sms", "change": "missing", "arguments": []},
+              {"trace_id": "t4", "tool": "odd", "change": "from a newer server", "arguments": []}]
+
+    def with_writes(verdict: str, **kw: Any) -> dict[str, Any]:
+        run = _replay_run(verdict, **kw)
+        run["summary"].update(different_write_count=4, different_writes=writes)
+        return run
+
+    for verdict in ("no_clear_difference", "improvement"):
+        run = with_writes(verdict)
+        md = report.pr_replay_summary(run)
+        assert "## Humax PR Replay: Different writes on 4/20 traces" in md
+        assert "Nothing was executed. Check these writes before you merge." in md
+        assert "| Different writes | 4 / 20: issue\\_refund (other arguments: amount) x2, send\\|sms (not made) |" in md.splitlines()
+        assert any("Different writes: 4: issue_refund (other arguments: amount) x2" in line for line in report.pr_replay_lines(run))
+        assert report.pr_replay_outcome(run) == (report.OK, None)
+        code, why = report.pr_replay_outcome(run, fail_on="inconclusive")
+        assert code == report.USAGE and "4/20" in str(why)
+        assert report.pr_replay_outcome(run, fail_on="never") == (report.OK, None)
+    odd = with_writes("improvement")
+    odd["summary"]["different_writes"] = [{"tool": "a\n::warning::b", "change": "changed", "arguments": ["x\ny", "AKIAIOSFODNN7EXAMPLE"]}]
+    shown = "\n".join(report.pr_replay_lines(odd))
+    assert "a ::warning::b (other arguments: x y, [redacted])" in shown and "\n::warning" not in shown and "AKIA" not in shown
+    worse = with_writes("regression")
+    assert "## Humax PR Replay: Regression" in report.pr_replay_summary(worse) and "| Different writes | 4 / 20" in report.pr_replay_summary(worse)
+    assert report.pr_replay_outcome(worse)[0] == report.REGRESSION
+    assert "Different writes" not in report.pr_replay_summary(_replay_run("no_clear_difference"))
 
 
 def test_pr_replay_summary_escapes_markdown_and_html_injection_and_bounds_quotes() -> None:

@@ -76,6 +76,8 @@ ROW_SCOPES = frozenset({"development"})
 EXPERIMENT_ROLES = frozenset({"current", "candidate"})
 EXPERIMENT_SOURCES = frozenset({"playground", "experiments", "sdk"})
 CONFIG_LABELS = frozenset({"dev", "staging", "prod"})
+ISSUE_STATUSES = ("open", "confirmed", "fixing", "resolved", "reopened", "dismissed")
+ISSUE_KINDS = ("cluster", "pattern", "investigation", "cost_cause", "check_health", "alert", "trend", "red_team")
 
 _SAFE_PATH_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _COMMIT_SHA = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
@@ -101,6 +103,9 @@ FORBIDDEN_HUMAN_ONLY_TOOLS = frozenset({
     "set_experiment_role",
     "sign_off",
     "mark_final_check",
+    "accept_proposal",
+    "refuse_proposal",
+    "change_issue_status",
 })
 
 SERVER_INSTRUCTIONS = (
@@ -109,6 +114,8 @@ SERVER_INSTRUCTIONS = (
     "and bounded run tools to estimate or start budgeted candidate runs. "
     "Read, tune, estimate, and run on assigned Practice rows only. Read questions stay in Practice. "
     "Reserve Final check rows for an independent human check. "
+    "Read the issue queue, and propose an alert, a tracked pattern, a discovery budget or an investigation. "
+    "A proposal changes nothing until a signed-in person accepts it in Humax OS. "
     "Human-only governance actions (signing quality bars, confirming expected answers, adjudicating labels, "
     "and adopting changes) always require a signed-in person in Humax OS."
 )
@@ -139,6 +146,33 @@ class ToolSpec:
                 "openWorldHint": False,
             },
         }
+
+
+def _propose_tool(name: str, title: str, what: str, properties: dict[str, Any], required: tuple[str, ...]) -> ToolSpec:
+    """A tool that only stores a request. A signed-in person accepts or refuses it in Humax OS."""
+    return ToolSpec(
+        name=name,
+        title=title,
+        description=f"{what} Nothing changes until a signed-in person accepts the proposal in Humax OS. It ends after 14 days "
+                    "(POST /v1/agent-proposals).",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "agent_id": {"type": "string", "description": "Connected agent ID."},
+                **properties,
+                "reason": {
+                    "type": "string",
+                    "maxLength": 300,
+                    "description": "Why, in one or two short sentences of plain text. The person who decides reads it.",
+                },
+            },
+            "required": ["agent_id", *required],
+            "additionalProperties": False,
+        },
+        read_only=False,
+        sdk_routes=(("POST", "/v1/agent-proposals"),),
+        handler_name=f"_tool_{name}",
+    )
 
 
 def _with_intent(spec: ToolSpec) -> ToolSpec:
@@ -344,6 +378,59 @@ _BASE_TOOLS: tuple[ToolSpec, ...] = (
         read_only=True,
         sdk_routes=(("GET", "/v1/connected-agents/{agent_id}/configuration-label"),),
         handler_name="_tool_get_configuration_label",
+    ),
+    ToolSpec(
+        name="list_issues",
+        title="List issues",
+        description=(
+            "List one agent's problems that Humax OS found, the most severe first, with the facts behind each severity "
+            "(GET /v1/agent-issues)."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "agent_id": {"type": "string", "description": "Connected agent ID."},
+                "status": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(ISSUE_STATUSES)},
+                    "description": "Only issues with one of these statuses. Every status when omitted.",
+                },
+                "kind": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": list(ISSUE_KINDS)},
+                    "description": "Only issues that one of these sources found. Every source when omitted.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
+                    "default": 50,
+                    "description": "Maximum number of issues to return (1 to 500, default 50).",
+                },
+            },
+            "required": ["agent_id"],
+            "additionalProperties": False,
+        },
+        read_only=True,
+        sdk_routes=(("GET", "/v1/agent-issues"),),
+        handler_name="_tool_list_issues",
+    ),
+    ToolSpec(
+        name="get_issue",
+        title="Get issue",
+        description=(
+            "Read one issue with the IDs of its requests and the changes linked as its fix "
+            "(GET /v1/agent-issues/{issue_id})."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {"issue_id": {"type": "string", "description": "Issue ID from list_issues."}},
+            "required": ["issue_id"],
+            "additionalProperties": False,
+        },
+        read_only=True,
+        sdk_routes=(("GET", "/v1/agent-issues/{issue_id}"),),
+        handler_name="_tool_get_issue",
     ),
     ToolSpec(
         name="doctor_preflight",
@@ -568,6 +655,80 @@ _BASE_TOOLS: tuple[ToolSpec, ...] = (
             ("PUT", "/v1/scorers/{scorer_id}"),
         ),
         handler_name="_tool_ensure_reported_check",
+    ),
+    _propose_tool(
+        "propose_alert", "Propose an alert", "Propose an alert rule for one agent. A person adds a webhook later, if they want one.",
+        {
+            "name": {"type": "string", "minLength": 1, "maxLength": 120, "description": "A short name for the alert."},
+            "metric": {
+                "type": "string",
+                "enum": ["error_rate", "latency_p95_ms", "cost_per_day_usd", "score_mean", "provider_quota", "throttle_rate"],
+                "description": "What the alert measures.",
+            },
+            "threshold": {"type": "number", "description": "The value that fires the alert. Shares are 0 to 1, for example 0.05."},
+            "comparison": {
+                "type": "string",
+                "enum": ["above", "below"],
+                "description": "Which side of the threshold fires. The usual side of the metric when omitted.",
+            },
+            "window_minutes": {"type": "integer", "minimum": 5, "maximum": 1440, "default": 60, "description": "How far back it looks."},
+            "min_traces": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000,
+                "default": 5,
+                "description": "The fewest requests in the window that can fire it.",
+            },
+            "cooldown_minutes": {"type": "integer", "minimum": 5, "maximum": 10080, "default": 60, "description": "The shortest time between two messages."},
+            "scorer_id": {"type": "string", "description": "The check to watch, for a score metric."},
+            "tool_name": {"type": "string", "maxLength": 120, "description": "Provider quota only: the tool to count."},
+            "warn_share": {"type": "number", "description": "Provider quota only: the share of the limit that sends a warning."},
+            "reset_day": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 28,
+                "description": "Provider quota only: the day of the month the provider resets the plan.",
+            },
+        },
+        ("name", "metric", "threshold"),
+    ),
+    _propose_tool(
+        "propose_pattern", "Propose tracking a pattern", "Propose to track a pattern that Humax OS found, so it is counted every day.",
+        {"pattern_id": {
+            "type": "string",
+            "description": "The source.id of an issue from list_issues whose source.kind is 'pattern' or 'investigation'.",
+        }},
+        ("pattern_id",),
+    ),
+    _propose_tool(
+        "propose_discovery_budget", "Propose a discovery budget",
+        "Propose the most that failure discovery and the trace investigator may spend on one agent in a month.",
+        {"monthly_budget_usd": {
+            "oneOf": [{"type": "string"}, {"type": "number"}],
+            "description": "US dollars for each month, for example '25.00'. '0' stops the spending.",
+        }},
+        ("monthly_budget_usd",),
+    ),
+    _propose_tool(
+        "propose_investigation", "Propose an investigation",
+        "Propose one question about an agent's requests and test results for a model to answer. It costs money, and it starts only when a person accepts.",
+        {
+            "title": {"type": "string", "minLength": 1, "maxLength": 120, "description": "A short title."},
+            "question": {"type": "string", "minLength": 3, "maxLength": 1000, "description": "The question to answer."},
+            "budget_usd": {
+                "oneOf": [{"type": "string"}, {"type": "number"}],
+                "description": "The most it may cost in US dollars, for example '2.00'. The person sees this amount.",
+            },
+            "window_days": {"type": "integer", "minimum": 1, "maximum": 30, "default": 7, "description": "How many days of requests it reads."},
+            "sources": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["requests", "tests"]},
+                "minItems": 1,
+                "maxItems": 2,
+                "description": "What it reads. Both when omitted.",
+            },
+        },
+        ("title", "question", "budget_usd"),
     ),
     ToolSpec(
         name="send_feedback",
@@ -950,6 +1111,41 @@ class MCPServer:
         label = _optional_enum(args, "label", CONFIG_LABELS, default="prod") or "prod"
         return self._get_client().configuration(agent_id.strip(), label)
 
+    def _tool_list_issues(self, args: dict[str, Any]) -> Any:
+        agent_id = _require_path_id(args, "agent_id")
+        picked = {key: _optional_string_list(args, key) for key in ("status", "kind")}
+        for key, allowed in (("status", ISSUE_STATUSES), ("kind", ISSUE_KINDS)):
+            if unknown := set(picked[key]) - set(allowed):
+                raise HumaxError(f"Unknown {key}: {', '.join(sorted(unknown))}.", f"Use one of: {', '.join(allowed)}.")
+        limit = _optional_int(args, "limit", minimum=1, maximum=500, default=50)
+        return self._get_client().get("/v1/agent-issues", agent_id=agent_id, limit=limit, **{k: v or None for k, v in picked.items()})
+
+    def _tool_get_issue(self, args: dict[str, Any]) -> Any:
+        issue_id = _require_path_id(args, "issue_id")
+        return self._get_client().get(f"/v1/agent-issues/{issue_id}")
+
+    def _propose(self, kind: str, args: dict[str, Any], **checked: Any) -> Any:
+        """Store one proposal. The server checks every value and changes nothing else."""
+        spec = TOOL_BY_NAME[f"propose_{kind}"]
+        for key in spec.input_schema["required"]:
+            if args.get(key) is None or args[key] == "":
+                raise HumaxError(f"{key} is required.", f"Pass {key}. See this tool's inputSchema.")
+        sent = {key: value for key, value in args.items() if value is not None}
+        return self._get_client().post("/v1/agent-proposals", {**sent, **checked, "kind": kind, "agent_id": _require_path_id(args, "agent_id")})
+
+    def _tool_propose_alert(self, args: dict[str, Any]) -> Any:
+        return self._propose("alert", args)
+
+    def _tool_propose_pattern(self, args: dict[str, Any]) -> Any:
+        return self._propose("pattern", args)
+
+    def _tool_propose_discovery_budget(self, args: dict[str, Any]) -> Any:
+        return self._propose("discovery_budget", args)
+
+    def _tool_propose_investigation(self, args: dict[str, Any]) -> Any:
+        budget = _parse_budget_usd(args.get("budget_usd"), required=False)
+        return self._propose("investigation", args, **({} if budget is None else {"budget_usd": budget}))
+
     def _tool_doctor_preflight(self, args: dict[str, Any]) -> Any:
         timeout_raw = args.get("timeout", 10.0)
         if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float)) or not math.isfinite(timeout_raw):
@@ -1232,7 +1428,7 @@ class MCPServer:
                 msg_id,
                 INVALID_PARAMS,
                 f"Tool '{tool_name}' is not available. Signing bars, confirming expected answers, adjudicating labels, "
-                "and adopting changes are human-only governance actions that require a signed-in person in Humax OS.",
+                "accepting proposals and adopting changes are human-only governance actions that require a signed-in person in Humax OS.",
             )
 
         spec = TOOL_BY_NAME.get(tool_name)

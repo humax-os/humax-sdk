@@ -26,7 +26,7 @@ from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.trace import Status, StatusCode
 
-from .config import Config, tracing_disabled
+from .config import ENV_ONLY_OWN_SPANS, Config, env_flag, tracing_disabled
 from .errors import HumaxError
 
 
@@ -43,6 +43,30 @@ def set_redact(redact: Redact | None) -> None:
         raise HumaxError("redact must be a function from text to text or None.",
                          "Pass redact=my_function to init(), or leave it out.")
     _redact = redact
+
+
+# The tracer names of the Humax packages. A name with a dot after one of these is ours too.
+_OWN_SCOPES = ("humax_sdk", "humax_overrides")
+_only_own: bool | None = None  # Set by ``init``. None: the environment variable decides.
+
+
+def set_only_own_spans(value: bool) -> None:
+    """True sends only the spans that the Humax packages make. False sends every span of the process."""
+    global _only_own
+    _only_own = value
+
+
+def only_own_spans() -> bool:
+    """What the last ``init`` that named it said, else ``HUMAX_ONLY_OWN_SPANS``."""
+    return env_flag(ENV_ONLY_OWN_SPANS) if _only_own is None else _only_own
+
+
+def _is_own(span: Any) -> bool:
+    """Whether a Humax package made ``span``. A span whose scope cannot be read counts as not ours."""
+    try:
+        return (span.instrumentation_scope.name + ".").startswith(tuple(f"{name}." for name in _OWN_SCOPES))
+    except Exception:  # noqa: BLE001 - this runs in the customer's code, when any library ends a span
+        return False
 
 
 class _Copy:
@@ -135,7 +159,7 @@ class _DelegatingSpanProcessor(SpanProcessor):
             inner.on_start(span, parent_context)
 
     def on_end(self, span: Any) -> None:
-        if tracing_disabled():
+        if tracing_disabled() or (only_own_spans() and not _is_own(span)):
             return
         with self._lock:
             inner = self._inner
@@ -273,8 +297,8 @@ def shutdown() -> None:
 
 def reset_tracing() -> None:
     """Forget what ``setup`` installed. For tests."""
-    global _provider, _active_marker, _redact
-    _redact = None
+    global _provider, _active_marker, _redact, _only_own
+    _redact = _only_own = None
     with _lock:
         slot = _delegates.get(_provider) if _provider is not None else None
         prev = slot.swap(None) if slot is not None else None
@@ -362,7 +386,16 @@ def _tracer() -> otel_trace.Tracer:
 
 
 def _attribute(value: Any) -> Any:
-    return value if isinstance(value, (str, bool, int, float)) else str(value)
+    """The value as OpenTelemetry takes it: text, a number, a bool, or a list of one of these types. Else text."""
+    if isinstance(value, (str, bool, int, float)):
+        return value
+    if isinstance(value, (list, tuple)):
+        kinds = {next((kind for kind in (str, bool, int, float) if isinstance(item, kind)), None) for item in value}
+        if len(kinds) <= 1 and None not in kinds:
+            # OpenTelemetry drops a list that holds a subclass, such as an enum, so each item becomes the plain type.
+            # str() of a text enum is its name, not its value.
+            return [str.__str__(item) if isinstance(item, str) else next(iter(kinds))(item) for item in value]
+    return str(value)
 
 
 # Whether a block of an open span went wrong: it raised, ended with ERROR, recorded an exception, or holds a

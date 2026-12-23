@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from enum import Enum, IntEnum
 
 import pytest
 from opentelemetry import trace as otel_trace
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -32,6 +34,46 @@ def test_context_manager_sets_attributes_and_records_exceptions(memory):
     assert ok.name == "lookup" and ok.attributes["tier"] == "gold" and ok.attributes["count"] == 3
     assert isinstance(ok.attributes["odd"], str) and ok.attributes["extra"] is True
     assert bad.status.status_code.name == "ERROR" and bad.events[0].name == "exception"
+
+
+class Stop(str, Enum):
+    MAX_TOKENS = "max_tokens"
+
+
+class Code(IntEnum):
+    LENGTH = 2
+
+
+@pytest.mark.parametrize(("value", "sent"), [
+    (["length"], ("length",)),
+    (("stop", "length"), ("stop", "length")),
+    ([1, 2], (1, 2)),
+    ([0.5, 1.5], (0.5, 1.5)),
+    ([True, False], (True, False)),
+    ([], ()),
+    # OpenTelemetry drops a list whose items are of a subclass, such as an enum of a model library.
+    ([Stop.MAX_TOKENS], ("max_tokens",)),
+    ([Code.LENGTH], (2,)),
+    # OpenTelemetry has no list for these. They stay text, so the attribute is not lost.
+    (["a", 1], "['a', 1]"),
+    ([True, 1], "[True, 1]"),
+    (["a", None], "['a', None]"),
+    ([["a"]], "[['a']]"),
+    ({"a": 1}, "{'a': 1}"),
+    (None, "None"),
+])
+def test_a_list_of_one_plain_type_stays_a_list(memory, value, sent):
+    """A list became text, so Humax OS could not read gen_ai.response.finish_reasons and missed cut answers."""
+    key = "gen_ai.response.finish_reasons"
+    with humax_sdk.span("chat", **{key: value}):
+        pass
+    humax_sdk.trace(name="decorated", **{key: value})(lambda: None)()
+    for done in memory.get_finished_spans():
+        assert done.attributes[key] == sent
+        if isinstance(sent, tuple):
+            assert [type(v) for v in done.attributes[key]] == [type(v) for v in sent]
+            wire = encode_spans([done]).resource_spans[0].scope_spans[0].spans[0].attributes
+            assert [a.value.WhichOneof("value") for a in wire if a.key == key] == ["array_value"]
 
 
 def test_a_block_that_ends_normally_reads_ok_unless_it_set_a_status(memory):

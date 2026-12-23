@@ -3,7 +3,7 @@
 - **Status:** Stable (Format 1)
 - **Format identifier:** `aq.workspace-export`
 - **Format version:** `1`
-- **Schema:** [`schema.json`](schema.json) (JSON Schema Draft 2020-12 — manifest + all 17 JSONL part record schemas)
+- **Schema:** [`schema.json`](schema.json) (JSON Schema Draft 2020-12 — manifest + all 19 JSONL part record schemas)
 - **License:** Apache-2.0
 
 A workspace owner can download the whole evaluation work of a workspace as one file and take it to another Humax OS install. This is the exit route promised for portability: a manifest over parts that are already portable. `POST /v1/workspace/import` brings the file into an empty workspace of another install (see [Import](#import)).
@@ -54,7 +54,7 @@ Validated by the top-level schema in [`schema.json`](schema.json).
 
 A member ID never leaves as it is. Every place that names a member holds a reference instead: the lowercase 64-character hex SHA-256 of the workspace ID, a zero byte (`0x00`), and the member ID (`sha256(workspace_id + "\x00" + member_id)`). The signed audit export (`POST /v1/audit/exports`) uses the same reference as `actor_ref`, so the two can be read together. The same person always has the same reference inside one workspace.
 
-- The columns `created_by`, `updated_by`, `started_by`, `signed_by`, `decided_by`, `owner_id`, and `approver_id`, `expected_origin.by` of a test set row, and `owner_id` and `approver_id` in a decision binding always hold a reference, whatever their value.
+- The columns `created_by`, `updated_by`, `accepted_by`, `written_by`, `started_by`, `signed_by`, `decided_by`, `owner_id`, and `approver_id`, `expected_origin.by` of a test set row, and `owner_id` and `approver_id` in a decision binding always hold a reference, whatever their value.
 - Inside other values, a whole string becomes a reference only when it is the ID of a current member, a UUID that one of the columns above holds (so a member who left and signed something is covered too), or a current member's email in any letter case. An email becomes the reference of that member's ID.
 - After a signer is reassigned, a task's `owner` and `approver` hold the member's label, which can be an email. It is replaced. A name a person typed stays as typed.
 - Other text stays as stored, even when it equals a value of a people column that is not a member ID, such as a typed signer name.
@@ -68,7 +68,7 @@ Humax OS strips where the customer's agent, model provider, or knowledge base li
 | Part and field | Taken out |
 |---|---|
 | `experiments.target` | Top level: `connection_id`, `region`, `http`, `knowledge_base`, `agent_endpoint`, `effective_agent_endpoint`. Of the frozen `agent` only `id`, `name`, `kind`, `supports_overrides`, and `non_production` stay |
-| `experiments.target.simulation` | Top level: `connection_id`, `judge_connection_id`, `region`. Its `provider`: `base_url`, `project`, `credentials_secret`, `connection_id`, `region`, `endpoint_host` |
+| `experiments.target.simulation` | Top level: `connection_id`, `judge_connection_id`, `region`. Its `provider`: `base_url`, `project`, `credentials_secret`, `google_identity`, `connection_id`, `region`, `endpoint_host` |
 | `experiments.scorers[]` and `tasks.eval_setup.checks` | `judge_connection_id`. Top level of `config`: `connection_id`, `judge_connection_id`, `region`. Provider keys above from `judge_provider` |
 | `checks.config` | Top level: `connection_id`, `judge_connection_id`, `region` |
 | `experiment_scores.details` of a judge | Provider keys above at top level, in `judge_provider`, and in each entry of `steps` |
@@ -102,6 +102,8 @@ Every part has `schema_version: 1`. Field names are the API's names: `dataset_id
 15. **`evidence_packs.jsonl`** (order: `created_at`, `id`) — Fields: `id`, `agent_id`, `base_experiment_id`, `candidate_experiment_id`, `fallback_experiment_id`, `decision`, `comparison_verdict`, `envelope`, `withheld`, `pack_sha256`, `public_key_sha256`, `timestamped_at`, `created_by`, `created_at`. `envelope` is preserved byte for byte so `humax evidence verify` still succeeds (or `null` with `withheld: "control_mapping_pending_review"` when pending legal review).
 16. **`decisions.jsonl`** (order: `task_id`, `created_at`, `id`) — Fields: `id`, `task_id`, `experiment_id`, `bar_version`, `decision`, `decided_by`, `note`, `evidence_pack_id`, `binding`, `conduct`, `created_by`, `created_at`.
 17. **`verdicts.jsonl`** (order: tasks by `created_at`, `id`, then experiments by `created_at`, `id`) — Fields: `task_id`, `experiment_id`, `bar_version`, `verdict`, `strict`, `verdict_sha256`, `verdict_rules_version`. Computed at export time as the round-trip verification oracle.
+18. **`agent_overviews.jsonl`** *(optional part, added after format 1 first shipped; order: `agent_id`, `version`)* — Fields: `id`, `agent_id`, `version`, `state`, `revision`, `content` (`lines` and `not_known`), `created_by`, `created_at`, `updated_by`, `updated_at`, `accepted_by`, `accepted_at`, `closed_at`. Older format 1 bundles omit this part and member.
+19. **`owner_answers.jsonl`** *(optional part, added after format 1 first shipped; order: `agent_id`, `written_at`, `id`)* — Fields: `id`, `agent_id`, `version`, `status`, `question`, `rule`, `expires_at`, `history` (the texts before each change), `written_by`, `written_at`, `closed_at`. Older format 1 bundles omit this part and member.
 
 ---
 

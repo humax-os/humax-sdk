@@ -138,6 +138,10 @@ def parser() -> argparse.ArgumentParser:
     rep.add_argument("--model-id", help="Override the candidate model ID.")
     rep.add_argument("--max-tokens", type=int, help="Override max output tokens (1 to 64000).")
     rep.add_argument("--mock-tools-file", help="JSON file mapping read-only tool names to declarative JSON responses.")
+    rep.add_argument("--reuse-tools", help="Tool names separated by commas. Their recorded answers may come from other requests "
+                                           "of the agent. Name only tools that change nothing and whose answer depends on their arguments alone.")
+    rep.add_argument("--write-tools", help="Tool names separated by commas that change something, such as issue_refund. A call that differs "
+                                           "from the recorded request is reported as a different write. No tool is ever called.")
     rep.add_argument("--sample-size", type=int, default=20, help="Stratified live trace sample size (1 to 100). Default: 20.")
     rep.add_argument("--budget", help="Maximum replay budget in USD (clamped to the workspace SDK cap).")
     rep.add_argument("--window-days", type=int, help="Lookback window in days (1 to 365) for eligible live traces.")
@@ -145,7 +149,7 @@ def parser() -> argparse.ArgumentParser:
     rep.add_argument("--report-file", help="Write a Markdown PR replay summary. Does not post it.")
     rep.add_argument("--junit", help="Write a JUnit XML report for CI integration.")
     rep.add_argument("--fail-on", choices=list(report.PR_REPLAY_FAIL_ON), default="regression",
-                     help="Exit non-zero on regression (default, exit 1), inconclusive (also exit 2 on >20%% diverged), or never.")
+                     help="Exit non-zero on regression (default, exit 1), inconclusive (also exit 2 on >20%% diverged or on a different write), or never.")
     rep.add_argument("--timeout", type=float, default=300.0, help="HTTP request timeout in seconds. Default: 300.")
     rep.add_argument("--endpoint", help="Humax OS address. Default: HUMAX_ENDPOINT.")
     rep.add_argument("--ui-url", help="Where people open the app, for the report link. Default: HUMAX_UI_URL, then the address.")
@@ -774,6 +778,8 @@ def run_replay(args: argparse.Namespace, out: TextIO, err: TextIO, client: Clien
             model_id=overrides.get("model_id"), max_tokens=args.max_tokens, mock_tools=mock_tools,
             sample_size=args.sample_size, max_budget_usd=args.budget,
             window_days=getattr(args, "window_days", None), window_hours=args.window_hours,
+            reuse_tools=[n.strip() for n in (args.reuse_tools or "").split(",") if n.strip()] or None,
+            write_tools=[n.strip() for n in (args.write_tools or "").split(",") if n.strip()] or None,
         )
     finally:
         if own:

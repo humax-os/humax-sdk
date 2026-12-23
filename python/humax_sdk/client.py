@@ -38,6 +38,7 @@ MAX_ROW_PAGES = 10_000
 RETRY_AFTER_CAP_S = 30.0
 MAX_ERROR_DETAIL_CHARS = 1000
 MAX_STRING_DETAIL_CHARS = 300
+MAX_ERROR_FIELDS = 5
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", re.ASCII)
 _RETRY_AFTER_SECONDS = re.compile(r"\d+(?:\.\d+)?", re.ASCII)
@@ -124,6 +125,20 @@ def _encode_segment(value: str, name: str) -> str:
     return quote(value, safe="")
 
 
+def _refused_fields(errors: Any, secrets: Sequence[str]) -> str:
+    """Each refused field with its reason, from ``loc`` and ``msg`` only, scrubbed. An entry in another form is left out."""
+    fields: list[str] = []
+    for entry in errors if isinstance(errors, list) else ():
+        loc, msg = (entry.get("loc"), entry.get("msg")) if isinstance(entry, Mapping) else (None, None)
+        if not (isinstance(loc, list) and loc and all(type(part) in (str, int) for part in loc) and isinstance(msg, str) and msg.strip()):
+            continue
+        where = loc[1:] if loc[0] == "body" and len(loc) > 1 else loc
+        fields.append(scrub_text(f"{'.'.join(map(str, where))}: {msg.strip().rstrip('.')}", secrets))
+        if len(fields) == MAX_ERROR_FIELDS:
+            break
+    return "; ".join(fields)
+
+
 def _error(resp: httpx.Response, *, secrets: Sequence[str] = ()) -> HumaxError:
     message, fix, code = f"Humax OS answered {resp.status_code}.", None, None
     try:
@@ -137,6 +152,8 @@ def _error(resp: httpx.Response, *, secrets: Sequence[str] = ()) -> HumaxError:
             cleaned = _clean_error_text(safe_error_text(raw_message), MAX_ERROR_DETAIL_CHARS, secrets)
             if cleaned:
                 message = cleaned
+        if resp.status_code == 422 and (refused := _refused_fields(detail.get("errors"), secrets)):
+            message = f"{message} {refused}."[:MAX_ERROR_DETAIL_CHARS]
         raw_fix = detail.get("fix")
         if isinstance(raw_fix, str):
             fix = _clean_error_text(raw_fix, MAX_ERROR_DETAIL_CHARS, secrets)
@@ -677,9 +694,17 @@ class Client:
         system_prompt: str | None = None, model_id: str | None = None, max_tokens: int | None = None,
         mock_tools: Mapping[str, Mapping[str, Any]] | None = None, sample_size: int = 20,
         max_budget_usd: Decimal | str | float | int | None = None, window_hours: int | None = None,
-        window_days: int | None = None, seed: str | None = None,
+        window_days: int | None = None, seed: str | None = None, reuse_tools: Sequence[str] | None = None,
+        write_tools: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Run an isolated PR shadow/sandbox replay on stratified live traces.
+
+        ``reuse_tools`` names tools whose recorded answers may come from other requests of the agent. Name only tools
+        that change nothing and whose answer depends on their arguments alone.
+
+        ``write_tools`` names tools that change something. A call that differs from the recorded request ends its
+        replay as a different write instead of diverged. A recorded call with ``aq.tool.effect = write`` counts too,
+        also without a name here. No tool is ever called.
 
         Matches ``PrReplayCreateIn`` on ``POST /v1/experiments/pr-replay``. ``window_hours`` is a convenience
         alias that rounds up to whole ``window_days`` (mutually exclusive with ``window_days``).
@@ -718,6 +743,13 @@ class Client:
                 raise HumaxError("mock_tools payloads must be valid JSON.", "Use plain JSON values.") from None
             if len(body["mock_tools"]) != len(mock_tools):
                 raise HumaxError("Each mock_tools entry must map a tool name to a JSON object.", "Provide read-only dicts only.")
+        for field, value, example in (("reuse_tools", reuse_tools, "search_kb"), ("write_tools", write_tools, "issue_refund")):
+            names = [] if value is None or isinstance(value, str) else list(value)
+            if isinstance(value, str) or any(not isinstance(n, str) or not n.strip() for n in names):
+                raise HumaxError(f"{field} must be a list of tool names.", f'Pass a list such as ["{example}"].')
+            # An empty write_tools still tells the server that this client can show a different write.
+            if names or field == "write_tools":
+                body[field] = [n.strip() for n in names]
         return self.post("/v1/experiments/pr-replay", body)
 
     def pr_replay(self, replay_id: str) -> dict[str, Any]:

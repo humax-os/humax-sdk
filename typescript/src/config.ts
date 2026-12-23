@@ -7,6 +7,7 @@ export const ENV_UI = "HUMAX_UI_URL";
 export const ENV_PROJECT = "HUMAX_PROJECT";
 export const ENV_FINAL_CHECK_GRANT = "HUMAX_FINAL_CHECK_GRANT";
 export const ENV_TRACING_DISABLED = "HUMAX_TRACING_DISABLED";
+export const ENV_ONLY_OWN_SPANS = "HUMAX_ONLY_OWN_SPANS";
 export const FINAL_CHECK_GRANT_HEADER = "X-Humax-Final-Check-Grant";
 
 /** Earlier AQ_* names still work; HUMAX_* wins when both are set. */
@@ -16,20 +17,27 @@ export const LEGACY_ENV: Record<string, string> = {
   [ENV_UI]: "AQ_UI_URL",
   [ENV_PROJECT]: "AQ_PROJECT",
   [ENV_TRACING_DISABLED]: "AQ_TRACING_DISABLED",
+  [ENV_ONLY_OWN_SPANS]: "AQ_ONLY_OWN_SPANS",
 };
 
 const TRUTHY_ENV = new Set(["1", "true", "yes", "on"]);
 
-/** Return true when HUMAX_TRACING_DISABLED (or legacy AQ_TRACING_DISABLED) is set to a truthy value. */
-export function isTracingDisabled(
+/** Return true when `name`, or its earlier AQ_* name when `name` is blank, is set to a truthy value. */
+export function envFlag(
+  name: string,
   env: Record<string, string | undefined> | undefined = typeof process !== "undefined" ? process.env : undefined,
 ): boolean {
   if (!env) return false;
-  let raw = env[ENV_TRACING_DISABLED];
+  let raw = env[name];
   if (typeof raw !== "string" || !raw.trim()) {
-    raw = env[LEGACY_ENV[ENV_TRACING_DISABLED]];
+    raw = env[LEGACY_ENV[name]];
   }
   return typeof raw === "string" && TRUTHY_ENV.has(raw.trim().toLowerCase());
+}
+
+/** Return true when HUMAX_TRACING_DISABLED (or legacy AQ_TRACING_DISABLED) is set to a truthy value. */
+export function isTracingDisabled(env?: Record<string, string | undefined>): boolean {
+  return envFlag(ENV_TRACING_DISABLED, env);
 }
 
 function readEnv(name: string): string | undefined {

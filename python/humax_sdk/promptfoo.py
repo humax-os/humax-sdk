@@ -11,8 +11,14 @@ anywhere. Output conforms to ``specs/results/v1/schema.json``:
   timeouts (``response.metadata.harnessTimeout``), execution errors, and
   conflicting provider runtime observations become ``evaluable: false``,
   ``passed: false``, ``decision: "blocked"``, and ``execution_status: "incomplete"``.
-- Execution errors never fabricate scores: any non-empty ``error`` forces
-  ``score: null``.
+- Execution errors never fabricate scores: a non-empty ``error`` forces
+  ``score: null``, except on a wrong answer.
+- A wrong answer stays a wrong answer: promptfoo also writes the reason of a
+  failed check into ``error``. ``failureReason == 1`` marks that case, so the row
+  counts as a fail with its score, and the reason goes to ``diagnosis``. When the
+  model that grades failed itself, nothing was graded and the row stays blocked.
+  Only promptfoo 0.121.7 and newer mark that. In a file that does not name such a
+  version, every row with an ``error`` stays blocked.
 - Unknown is ``null``, never ``0``: missing ``score``, ``cost_usd``, and
   ``latency_ms`` stay ``null``.
 - Observed runtime identity only: ``runtime`` reads only ``response`` and
@@ -68,6 +74,14 @@ _IDENTITY_KEYS = (
     "django_bedrockAgentId",
     "bedrockAgentId",
 )
+
+# promptfoo's own values of ``failureReason``: 0 none, 1 a check failed, 2 an error.
+_CHECK_FAILED, _RUN_ERROR = 1, 2
+
+# Since this version promptfoo marks a check whose grading model failed. Before it,
+# such a row looks the same as a wrong answer.
+_MARKS_GRADER_ERRORS_SINCE = (0, 121, 7)
+_VERSION_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)")
 
 # Explicit trace ids first, then the runtime session id, which locates the
 # trace in the agent runtime's own observability.
@@ -212,6 +226,7 @@ def convert_promptfoo_results(
         validated_created_at if validated_created_at is not None else _extract_created_at(raw)
     )
 
+    grader_errors_marked = _marks_grader_errors(raw)
     seen_attempts: dict[str, int] = {}
     cases: list[dict[str, Any]] = []
     for index, row in enumerate(dict_rows):
@@ -226,6 +241,7 @@ def convert_promptfoo_results(
                 split=validated_split,
                 run_id=effective_run_id,
                 created_at=effective_created_at,
+                grader_errors_marked=grader_errors_marked,
             )
         )
 
@@ -462,6 +478,15 @@ def _extract_run_id(raw: dict[str, Any] | list[Any]) -> str | None:
     return None
 
 
+def _marks_grader_errors(raw: dict[str, Any] | list[Any]) -> bool:
+    """Whether the file names a promptfoo version that tells a failed grader from a wrong answer. Up to 0.117
+    promptfoo set ``failureReason`` without its version in the file, so a file without one may be that old."""
+    metadata = raw.get("metadata") if isinstance(raw, dict) else None
+    version = metadata.get("promptfooVersion") if isinstance(metadata, dict) else None
+    match = _VERSION_RE.match(version) if isinstance(version, str) else None
+    return match is not None and tuple(map(int, match.groups())) >= _MARKS_GRADER_ERRORS_SINCE
+
+
 def _extract_created_at(raw: dict[str, Any] | list[Any]) -> str | None:
     if not isinstance(raw, dict):
         return None
@@ -564,8 +589,11 @@ def _convert_row(
     split: str,
     run_id: str | None,
     created_at: str | None,
+    grader_errors_marked: bool,
 ) -> dict[str, Any]:
-    error_str = _error(row)
+    error_text = _error(row)
+    wrong_answer = grader_errors_marked and _is_wrong_answer(row)
+    error_str = None if wrong_answer else error_text
     runtime_observed = _runtime(row)
     reason_code: str | None = None
     if runtime_observed is None:
@@ -592,7 +620,7 @@ def _convert_row(
         "execution_status": execution_status,
         "decision": decision,
         "reason_code": reason_code,
-        "diagnosis": _diagnosis(row, error_str=error_str),
+        "diagnosis": _diagnosis(row, error_str=error_text),
         "trace_ref": _trace_ref(row),
         "cost_usd": _cost_usd(row),
         "latency_ms": _latency_ms(row),
@@ -633,10 +661,34 @@ def _case_id(row: dict[str, Any], *, fallback: str) -> str:
     return fallback
 
 
+def _is_wrong_answer(row: dict[str, Any]) -> bool:
+    """A check failed on a real answer, so ``error`` holds the reason and not an execution error."""
+    reason = row.get("failureReason")
+    if isinstance(reason, bool) or reason != _CHECK_FAILED:
+        return False
+    if _passed(row) or not _evaluable(row) or _response_error(row) is not None:
+        return False
+    return not _grader_failed(row.get("gradingResult"))
+
+
+def _grader_failed(grading: Any) -> bool:
+    if not isinstance(grading, dict):
+        return False
+    metadata = grading.get("metadata")
+    if isinstance(metadata, dict) and metadata.get("graderError") is True:
+        return True
+    components = grading.get("componentResults")
+    return isinstance(components, list) and any(_grader_failed(c) for c in components)
+
+
 def _error(row: dict[str, Any]) -> str | None:
     err = row.get("error")
     if isinstance(err, str) and err.strip():
         return err
+    return _response_error(row)
+
+
+def _response_error(row: dict[str, Any]) -> str | None:
     for field in ("response", "providerResponse"):
         response = row.get(field)
         if isinstance(response, dict):
@@ -648,7 +700,7 @@ def _error(row: dict[str, Any]) -> str | None:
 
 def _evaluable(row: dict[str, Any]) -> bool:
     """Provider/timeout/harness failures are not product failures."""
-    if row.get("failureReason") == 2:
+    if row.get("failureReason") == _RUN_ERROR:
         return False
     for field in ("response", "providerResponse"):
         response = row.get(field)

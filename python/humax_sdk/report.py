@@ -1003,6 +1003,24 @@ def pr_replay_link(config: Config, run: dict[str, Any]) -> str | None:
     base, agent = _safe_http_url(getattr(config, "ui_url", None)), _safe_str(run.get("agent_id") or "") if isinstance(run, dict) else ""
     return f"{base.rstrip('/')}/#/agents/{agent}/monitor" if base and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", agent) else None
 
+WRITE_CHANGES = {"changed": "other arguments", "new": "not in the recording", "repeated": "made again", "missing": "not made"}
+
+def _different_writes(s: dict[str, Any]) -> tuple[int, list[str]]:
+    """How many requests ended at a different write, and each kind of write once with its count. No argument values."""
+    count = s.get("different_write_count")
+    seen: dict[str, int] = {}
+    for w in _as_list(s.get("different_writes")):
+        if isinstance(w, dict) and isinstance(w.get("tool"), str) and (what := _word(WRITE_CHANGES, w.get("change"))) is not None:
+            # The model chose these names, so they stay on one line and hold no secret.
+            tool, *names = (_scrub_public_secrets(" ".join(_safe_str(x).split()))[:80] for x in (w["tool"], *_as_list(w.get("arguments"))) if isinstance(x, str))
+            text = f"{tool} ({what}" + (": " + ", ".join(names[:6]) if names else "") + ")"
+            seen[text] = seen.get(text, 0) + 1
+    return (count if type(count) is int and count > 0 else 0), [t + (f" x{n}" if n > 1 else "") for t, n in seen.items()]
+
+def _writes_lead(v: Any, s: dict[str, Any]) -> int:
+    """The different writes, when they matter more than the verdict: the pass rates say nothing about those requests."""
+    return _different_writes(s)[0] if v in ("improvement", "no_clear_difference") else 0
+
 def pr_replay_outcome(run: dict[str, Any], *, fail_on: str = "regression") -> tuple[int, str | None]:
     if fail_on not in PR_REPLAY_FAIL_ON:
         raise ValueError(f"fail_on must be one of {', '.join(PR_REPLAY_FAIL_ON)}.")
@@ -1019,6 +1037,8 @@ def pr_replay_outcome(run: dict[str, Any], *, fail_on: str = "regression") -> tu
         div, tot = s.get("diverged_count"), s.get("total_traces") or run.get("sample_size")
         msg = f"Tool replay diverged on {div}/{tot} traces." if type(div) is int and type(tot) is int else "Tool replay diverged above 20%."
         return (USAGE, msg) if fail_on == "inconclusive" else (OK, None)
+    if fail_on == "inconclusive" and (n := _writes_lead(v, s)):
+        return USAGE, f"The candidate wrote something else than the recording on {n}/{_count(s.get('total_traces'))} traces."
     return OK, None
 
 def _pr_replay_headline(run: dict[str, Any], *, escape_md: bool) -> str:
@@ -1027,6 +1047,8 @@ def _pr_replay_headline(run: dict[str, Any], *, escape_md: bool) -> str:
     if v != "error" and status != "completed":
         st_label = _md_safe(status or "unknown", 60) if escape_md else " ".join(_safe_str(status or "unknown").split())[:60]
         return f"Replay did not complete (status {st_label})"
+    if n := _writes_lead(v, s):
+        return f"Different writes on {n}/{_count(s.get('total_traces'))} traces"
     if (word := _word(VERDICT_WORDS, v)) is not None:
         return word
     if v == "inconclusive_diverged":
@@ -1087,11 +1109,20 @@ def pr_replay_summary(run: dict[str, Any], *, base_url: str | None = None, inclu
     sample_cell = f"{paired_n} paired / {total_n} total" + (f" (both pass {s['both_pass']}, candidate only {s['candidate_only']}, baseline only {s['baseline_only']}, both fail {s['both_fail']})" if all(type(s.get(k)) is int for k in ("both_pass", "candidate_only", "baseline_only", "both_fail")) else "")
     div_pct = _fmt_pct(div_cnt / total_n, 1) if div_cnt > 0 and total_n > 0 and None not in (_finite(div_cnt), _finite(total_n)) else None
     div_cell = f"{div_cnt} / {total_n}" + (f" ({div_pct})" if div_pct is not None else "") + (" — missing read-only mocks: " + ", ".join(_md_safe(t, 80) for t in div_tools[:12]) if div_cnt > 0 and div_tools else "")
+    if type(s.get("not_replayable_count")) is int and s["not_replayable_count"] > 0:
+        div_cell += f"; {s['not_replayable_count']} more could not be replayed"
+    other_n, answers_n, other_tr = (s.get(k) if type(s.get(k)) is int else None for k in ("other_request_answers", "tool_answers", "other_request_traces"))
+    # A server older than this count never took an answer from another request, so the row is left out.
+    other_row = [] if None in (other_n, answers_n, other_tr) else [f"| Tool answers from other requests | {other_n} / {answers_n}" + (f" (in {other_tr} traces)" if other_n else "") + " |"]
+    write_n, write_list = _different_writes(s)
+    if write_n:
+        lines.append(f"The candidate wrote something else than the recorded request on {write_n} of {total_n} traces. Nothing was executed. Check these writes before you merge. None of these traces counts as passed.")
+        other_row.insert(0, f"| Different writes | {write_n} / {total_n}" + (": " + ", ".join(_md_safe(t, 200) for t in write_list[:12]) if write_list else "") + " |")
     cost_d = _finite(s.get("cost_delta_usd"))
     cost_cell = (f"{cost_d:+.6f} USD" if cost_d is not None else "n/a") + (f" · replay spend {_md_safe(run['cost_usd'], 24)} USD" if isinstance(run.get("cost_usd"), str) and run["cost_usd"].strip() else "")
-    lines.append("\n".join(["| Metric | Value |", "| --- | --- |", f"| Baseline pass rate (Wilson 95% CI) | {_fmt_rate_ci(base_r, s.get('baseline_wilson'))} |", f"| Candidate pass rate (Wilson 95% CI) | {_fmt_rate_ci(cand_r, s.get('candidate_wilson'))} |", f"| Paired difference (95% CI) | {diff_str} |", f"| McNemar mid-p | {p_str} |", f"| Sample size | {sample_cell} |", f"| Diverged traces | {div_cell} |", f"| Gray-zone execution-verified traces | {gz_cnt} |", f"| Cost delta vs production baseline | {cost_cell} |", f"| Latency p50 delta | {_fmt_lat(s, 'p50')} |", f"| Latency p95 delta | {_fmt_lat(s, 'p95')} |"]))
+    lines.append("\n".join(["| Metric | Value |", "| --- | --- |", f"| Baseline pass rate (Wilson 95% CI) | {_fmt_rate_ci(base_r, s.get('baseline_wilson'))} |", f"| Candidate pass rate (Wilson 95% CI) | {_fmt_rate_ci(cand_r, s.get('candidate_wilson'))} |", f"| Paired difference (95% CI) | {diff_str} |", f"| McNemar mid-p | {p_str} |", f"| Sample size | {sample_cell} |", f"| Diverged traces | {div_cell} |", *other_row, f"| Gray-zone execution-verified traces | {gz_cnt} |", f"| Cost delta vs production baseline | {cost_cell} |", f"| Latency p50 delta | {_fmt_lat(s, 'p50')} |", f"| Latency p95 delta | {_fmt_lat(s, 'p95')} |"]))
     if verdict == "inconclusive_diverged" and div_tools:
-        lines.append("Provide declarative read-only JSON responses via mock tools for: " + ", ".join(_md_safe(t, 80) for t in div_tools[:12]) + ".")
+        lines.append("Provide declarative read-only JSON responses via mock tools for: " + ", ".join(_md_safe(t, 80) for t in div_tools[:12]) + ". For a tool that only reads and answers everyone the same, `--reuse-tools` can take the answer from other requests.")
     lines.extend("\n".join(b) for title, key in (("New failure clusters", "new_failure_clusters"), ("Resolved failure clusters", "resolved_failure_clusters")) if (b := _cluster_md_lines(title, s.get(key), include_quotes=include_quotes)))
     return "\n\n".join(lines) + "\n"
 
@@ -1102,7 +1133,7 @@ def pr_replay_lines(run: dict[str, Any], *, base_url: str | None = None) -> list
     diff_str, p_str = _fmt_diff_p(s)
     base_r, cand_r = (s.get(k) if s.get(k) is not None else run.get(k) for k in ("baseline_pass_rate", "candidate_pass_rate"))
     div_tools = [t for t in _as_list(s.get("diverged_tools")) if isinstance(t, str) and t.strip()]
-    return [f"PR Replay verdict: {_pr_replay_headline(run, escape_md=False)}", f"  Baseline: {_fmt_rate_ci(base_r, s.get('baseline_wilson'))} | Candidate: {_fmt_rate_ci(cand_r, s.get('candidate_wilson'))}", f"  Paired diff: {diff_str}, McNemar mid-p {p_str} | Sample: {_count(s.get('paired_n', 0))}/{_count(s.get('total_traces', run.get('sample_size', 0)))}, diverged {_count(s.get('diverged_count', 0))}, gray-zone {_count(s.get('gray_zone_verified_count', 0))}", *(["  Missing read-only mock tools: " + ", ".join(div_tools)] if div_tools else []), *([f"  Monitor: {_safe_str(base_url)}"] if base_url else [])]
+    return [f"PR Replay verdict: {_pr_replay_headline(run, escape_md=False)}", f"  Baseline: {_fmt_rate_ci(base_r, s.get('baseline_wilson'))} | Candidate: {_fmt_rate_ci(cand_r, s.get('candidate_wilson'))}", f"  Paired diff: {diff_str}, McNemar mid-p {p_str} | Sample: {_count(s.get('paired_n', 0))}/{_count(s.get('total_traces', run.get('sample_size', 0)))}, diverged {_count(s.get('diverged_count', 0))}, gray-zone {_count(s.get('gray_zone_verified_count', 0))}", *([f"  Different writes: {_different_writes(s)[0]}: " + ", ".join(_different_writes(s)[1][:12])] if _different_writes(s)[0] else []), *(["  Missing read-only mock tools: " + ", ".join(div_tools)] if div_tools else []), *([f"  Monitor: {_safe_str(base_url)}"] if base_url else [])]
 
 def pr_replay_junit_xml(run: dict[str, Any], *, fail_on: str = "regression", include_quotes: bool = False) -> str:
     """Render a valid JUnit XML report for a PR shadow/sandbox replay run."""

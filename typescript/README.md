@@ -23,8 +23,8 @@ If you are working from source or installing in an air-gapped environment:
 ```bash
 npm ci
 npm run build
-npm pack   # creates humax-os-sdk-0.1.3.tgz
-npm install ./humax-os-sdk-0.1.3.tgz
+npm pack   # creates humax-os-sdk-0.1.4.tgz
+npm install ./humax-os-sdk-0.1.4.tgz
 ```
 
 Import and CLI:
@@ -188,6 +188,41 @@ default, and never rejects. It resolves to `true` when every waiting span was
 sent. It resolves to `false` when the time ran out, and the send then goes on in
 the background, or when Humax OS refused the spans or could not be reached.
 
+### What is sent
+
+By default `init` sends every OpenTelemetry span of the process, not only the
+spans of your agent. Many libraries make spans on their own as soon as a tracer
+provider exists. The Google BigQuery client, for example, records the project,
+the job ID and the table. In a service that does more than run one agent, spans
+of unrelated requests are sent too.
+
+To send only the spans that this SDK makes:
+
+```ts
+humax.init({ project: "my-agent", onlyOwnSpans: true }); // or set HUMAX_ONLY_OWN_SPANS=1
+```
+
+- This sends the spans of `span`, `traced`, `wrapAnthropic`, `modelCall`,
+  `toolCall` and `instrument`. It also covers `humax.spanProcessor(config)`.
+- What you or the SDK write on another library's span, such as a fingerprint or
+  the feedback of `send_feedback`, is left out with that span.
+- The argument wins over the variable. A later `init` without it keeps what an
+  earlier one said. Other exporters on your tracer provider still get every span.
+- A span whose parent was left out stays in its trace. Humax OS shows one
+  request, says that some of its details are missing, and does not score it
+  with online scoring. This happens when a web framework's span is the outer one,
+  and with the Anthropic SDK's `toolRunner`.
+- The Anthropic SDK (from 0.134) makes its own span around each `toolRunner` run
+  and each tool call, also when `wrapAnthropic` wraps the client. Both are left
+  out, so the tool steps are missing. `humax.span` around the run does not close
+  the gap. To close it, create the client with `openTelemetry: false`, put
+  `humax.span` around the run and use `toolCall` in your tools. Your other
+  exporters then get no spans from the Anthropic SDK either.
+- Masking covers only the spans that this SDK makes: `wrapAnthropic`,
+  `modelCall` and `toolCall` take a `redact` for prompts, answers and tool data.
+  The attributes of other libraries' spans are sent as they are. For the error
+  texts of all spans, see [below](#keep-personal-data-out-of-error-texts).
+
 ### Keep personal data out of error texts
 
 An error often quotes the input, for example `no user anna@example.com`. Pass
@@ -197,7 +232,7 @@ a function to `init` that takes a text and returns the text to send:
 humax.init({ project: "my-agent", redact: myRedact });
 ```
 
-- `init` sends the spans of every OpenTelemetry-instrumented library in the
+- By default `init` sends the spans of every OpenTelemetry-instrumented library in the
   process, not only your own. `redact` covers the error texts of all of them,
   but not their attributes: the status text of a failed span, and the message
   and stack trace of each exception. It also covers `humax.spanProcessor(config)`.

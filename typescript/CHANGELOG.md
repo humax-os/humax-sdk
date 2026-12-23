@@ -2,6 +2,10 @@
 
 All notable changes to `@humax-os/sdk` are recorded here.
 
+## 0.1.4
+
+- **`init({ onlyOwnSpans: true })`:** Sends only the spans that this SDK and its Anthropic, OpenAI Agents and LangGraph helpers make, instead of every OpenTelemetry span of the process. `HUMAX_ONLY_OWN_SPANS` (or `AQ_ONLY_OWN_SPANS`) set to `1`, `true`, `yes` or `on` does the same. It also covers `spanProcessor()`. A span whose maker cannot be read is not sent. Other exporters on the same tracer provider still get every span. A later `init` without the option keeps the setting. Without it, nothing changes.
+
 ## 0.1.3
 
 - **Tracing kill switch:** Setting `HUMAX_TRACING_DISABLED` (or legacy `AQ_TRACING_DISABLED`) to `1`, `true`, `yes`, or `on` (case-insensitive) cleanly skips OpenTelemetry exporter creation, background processor scheduling, span creation, framework instrumentation, Anthropic wrapper/call spans, feedback span writes, and network export across `init()`, `spanProcessor()`, `span()`, `traced()`, `instrument()`, `wrapAnthropic()`, `modelCall()`, `toolCall()`, `createSendFeedbackHandler()`, and `flush()` without altering application or model calls. Added `ENV_TRACING_DISABLED` and `isTracingDisabled()`.

@@ -18,7 +18,7 @@ import {
 } from "@opentelemetry/sdk-trace-base";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 
-import { assertSafeEndpoint, isTracingDisabled, type Config } from "./config.js";
+import { assertSafeEndpoint, ENV_ONLY_OWN_SPANS, envFlag, isTracingDisabled, type Config } from "./config.js";
 import { AQError } from "./errors.js";
 
 export const TRACES_PATH = "/v1/otel/v1/traces";
@@ -54,6 +54,26 @@ export function setRedact(next: Redact | null | undefined): void {
       "Pass redact: myFunction to init(), or leave it out.");
   }
   redact = next ?? null;
+}
+
+/** The tracer names of this SDK. A name with a dot after one of these is ours too. */
+const OWN_SCOPES = [TRACER_NAME];
+let onlyOwn: boolean | null = null; // Set by `init`. Null: the environment variable decides.
+
+/** True sends only the spans that this SDK and its helpers make. False sends every span of the process. */
+export function setOnlyOwnSpans(value: boolean): void {
+  onlyOwn = value;
+}
+
+/** Whether `span` may go to Humax OS. With the option on, a span whose scope cannot be read may not. */
+function maySend(span: ReadableSpan): boolean {
+  if (!(onlyOwn ?? envFlag(ENV_ONLY_OWN_SPANS))) return true;
+  try {
+    const name: unknown = span.instrumentationScope.name;
+    return typeof name === "string" && OWN_SCOPES.some((own) => `${name}.`.startsWith(`${own}.`));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -167,7 +187,7 @@ class DelegatingSpanProcessor implements SpanProcessor {
   }
 
   onEnd(ended: ReadableSpan): void {
-    if (isTracingDisabled()) return;
+    if (isTracingDisabled() || !maySend(ended)) return;
     this.inner?.onEnd(ended);
   }
 
@@ -321,6 +341,7 @@ export function resetTracing(): void {
   delegates = new WeakMap();
   sending.clear();
   redact = null;
+  onlyOwn = null;
   provider = null;
   activeMarker = null;
   shutdownQuietly(prev);

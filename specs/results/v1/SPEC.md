@@ -93,8 +93,9 @@ When converting raw Promptfoo JSON exports (`{"results": {"results": [...]}}`, `
 1. `case_id` resolution priority: `testCase.vars.{case_id,caseId,id}` → `testCase.metadata.{case_id,caseId,id}` → bare row `{case_id,id}` → `"desc-" + sha256(testCase.description)[:16]` → `testIdx` → `"case-{i}"`.
 2. `evaluable` becomes `false` (with `execution_status: "incomplete"`, `decision: "blocked"`, `passed: false`) if `runtime` has conflicting provider observations (`reason_code: "identity_mismatch"`) or if `failureReason == 2` or `response.metadata.harnessTimeout is True` (`reason_code: "not_evaluable"`).
 3. `attempt` is assigned sequentially (`0, 1, ...`) per distinct `case_id` in appearance order.
-4. Missing `cost` or `latencyMs` stay `null`, never `0`.
-5. `trace_ref` is extracted from `{trace_id, traceId, session_id, sessionId}` on the row/metadata/response and excluded from `runtime`.
+4. A non-empty row `error` blocks the attempt, except on a wrong answer. Promptfoo writes the reason of a failed check into `error` and sets `failureReason: 1`. Such a row stays `evaluable: true` with `decision: "fail"` and its score, the reason goes to `diagnosis`, and `error` is left out. It is blocked all the same when a check carries `metadata.graderError: true` (the grading model failed), or when the export does not name Promptfoo 0.121.7 or newer in `metadata.promptfooVersion`. Older versions do not write that mark.
+5. Missing `cost` or `latencyMs` stay `null`, never `0`.
+6. `trace_ref` is extracted from `{trace_id, traceId, session_id, sessionId}` on the row/metadata/response and excluded from `runtime`.
 
 ---
 

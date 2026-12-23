@@ -27,11 +27,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SlowServer:
-    """Takes spans on localhost. Each request waits for ``answer`` before the server replies with ``status``."""
+    """Takes spans on localhost. Each request waits for ``answer`` before the server replies with ``status``.
+    With ``answer_after``, the server sets ``answer`` itself as soon as a span of each of these names is there."""
 
     def __init__(self) -> None:
         self.answer, self.reached, self.status = threading.Event(), threading.Event(), 200
         self.names: list[str] = []
+        self.arrived: set[str] = set()  # Also the spans of requests that still wait.
+        self.answer_after: set[str] = set()
         self.answer.set()
         outer = self
 
@@ -39,12 +42,16 @@ class SlowServer:
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers.get("content-length") or 0))
                 body = gzip.decompress(body) if self.headers.get("content-encoding") == "gzip" else body
-                outer.reached.set()
-                outer.answer.wait(30)
                 request = ExportTraceServiceRequest()
                 request.ParseFromString(body)
+                names = [s.name for r in request.resource_spans for g in r.scope_spans for s in g.spans]
+                outer.arrived.update(names)
+                outer.reached.set()
+                if outer.answer_after and outer.answer_after <= outer.arrived:
+                    outer.answer.set()
+                outer.answer.wait(30)
                 if outer.status == 200:
-                    outer.names += [s.name for r in request.resource_spans for g in r.scope_spans for s in g.spans]
+                    outer.names += names
                 try:
                     self.send_response(outer.status)
                     self.send_header("content-length", "0")
@@ -290,11 +297,18 @@ atexit.register(at_exit)
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
 def test_a_forked_child_can_flush_while_the_parent_is_flushing(server):
+    # No request gets an answer until the child's span is there too, so the parent's flush is open during the fork.
+    # The parent flushes on a second thread, because old OpenTelemetry versions end a flush at its timeout.
     server.answer.clear()
-    threading.Timer(1.0, server.answer.set).start()
+    server.answer_after = {"parent", "child"}
     out, _ = run_script(server, """
-import os
+import os, threading, time
+from humax_sdk import tracing
 with humax_sdk.span('parent'): pass
+sent = []
+waiting = threading.Thread(target=lambda: sent.append(humax_sdk.flush(30_000)))
+waiting.start()
+while tracing._flush_thread is None: time.sleep(0.01)
 print('parent', humax_sdk.flush(200), flush=True)
 pid = os.fork()
 if pid == 0:
@@ -302,7 +316,8 @@ if pid == 0:
     print('child', humax_sdk.flush(8_000), flush=True)
     os._exit(0)
 os.waitpid(pid, 0)
-print('parent', humax_sdk.flush(8_000), flush=True)
+waiting.join()
+print('parent', *sent, flush=True)
 """)
     assert out.splitlines() == ["parent False", "child True", "parent True"]
     assert sorted(server.names) == ["child", "parent"]

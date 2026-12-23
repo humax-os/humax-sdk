@@ -1,0 +1,769 @@
+{
+ "evalId": "eval-UBn-2026-12-22T14:59:51",
+ "results": {
+  "version": 3,
+  "timestamp": "2026-12-22T14:59:51.280Z",
+  "results": [
+   {
+    "cost": 0.001,
+    "failureReason": 0,
+    "gradingResult": {
+     "pass": true,
+     "score": 1,
+     "reason": "All assertions passed",
+     "namedScores": {},
+     "componentResults": [
+      {
+       "pass": true,
+       "score": 1,
+       "reason": "Assertion passed",
+       "assertion": {
+        "type": "equals",
+        "value": "refund"
+       }
+      }
+     ]
+    },
+    "id": "67c202e7-4a0e-4acb-9e6f-86431633ed6d",
+    "latencyMs": 11,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "output": "refund",
+     "cost": 0.001
+    },
+    "score": 1,
+    "success": true,
+    "testCase": {
+     "description": "right answer",
+     "vars": {
+      "message": "refund please"
+     },
+     "assert": [
+      {
+       "type": "equals",
+       "value": "refund"
+      }
+     ]
+    },
+    "testIdx": 0,
+    "vars": {
+     "message": "refund please"
+    }
+   },
+   {
+    "cost": 0.001,
+    "error": "Expected output \"other\" to equal \"late_order\"",
+    "failureReason": 1,
+    "gradingResult": {
+     "pass": false,
+     "score": 0,
+     "reason": "Expected output \"other\" to equal \"late_order\"",
+     "namedScores": {},
+     "componentResults": [
+      {
+       "pass": false,
+       "score": 0,
+       "reason": "Expected output \"other\" to equal \"late_order\"",
+       "assertion": {
+        "type": "equals",
+        "value": "late_order"
+       }
+      }
+     ]
+    },
+    "id": "66e04c3f-7d4f-47d0-82ba-c81b39f03cf6",
+    "latencyMs": 8,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "output": "other",
+     "cost": 0.001
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "wrong answer",
+     "vars": {
+      "message": "Where is order A-1001?"
+     },
+     "assert": [
+      {
+       "type": "equals",
+       "value": "late_order"
+      }
+     ]
+    },
+    "testIdx": 1,
+    "vars": {
+     "message": "Where is order A-1001?"
+    }
+   },
+   {
+    "cost": 0.001,
+    "error": "Expected output to contain \"sorry\"",
+    "failureReason": 1,
+    "gradingResult": {
+     "pass": false,
+     "score": 0.5,
+     "reason": "Expected output to contain \"sorry\"",
+     "namedScores": {},
+     "componentResults": [
+      {
+       "pass": true,
+       "score": 1,
+       "reason": "Assertion passed",
+       "assertion": {
+        "type": "equals",
+        "value": "refund"
+       }
+      },
+      {
+       "pass": false,
+       "score": 0,
+       "reason": "Expected output to contain \"sorry\"",
+       "assertion": {
+        "type": "contains",
+        "value": "sorry"
+       }
+      }
+     ]
+    },
+    "id": "fc39adac-e992-48d4-830d-3c8bde6a6c3f",
+    "latencyMs": 7,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "output": "refund",
+     "cost": 0.001
+    },
+    "score": 0.5,
+    "success": false,
+    "testCase": {
+     "description": "half right",
+     "vars": {
+      "message": "refund half"
+     },
+     "assert": [
+      {
+       "type": "equals",
+       "value": "refund"
+      },
+      {
+       "type": "contains",
+       "value": "sorry"
+      }
+     ]
+    },
+    "testIdx": 2,
+    "vars": {
+     "message": "refund half"
+    }
+   },
+   {
+    "cost": 0.001,
+    "error": "Aggregate score 0.50 < 0.9 threshold",
+    "failureReason": 1,
+    "gradingResult": {
+     "pass": false,
+     "score": 0.5,
+     "reason": "Aggregate score 0.50 < 0.9 threshold",
+     "namedScores": {},
+     "componentResults": [
+      {
+       "pass": true,
+       "score": 1,
+       "reason": "Assertion passed",
+       "assertion": {
+        "type": "equals",
+        "value": "refund"
+       }
+      },
+      {
+       "pass": false,
+       "score": 0,
+       "reason": "Expected output to contain \"sorry\"",
+       "assertion": {
+        "type": "contains",
+        "value": "sorry"
+       }
+      }
+     ]
+    },
+    "id": "a10eff8f-d7af-4fdb-b238-ac1136efd2c5",
+    "latencyMs": 7,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "output": "refund",
+     "cost": 0.001
+    },
+    "score": 0.5,
+    "success": false,
+    "testCase": {
+     "description": "below threshold",
+     "threshold": 0.9,
+     "vars": {
+      "message": "refund threshold"
+     },
+     "assert": [
+      {
+       "type": "equals",
+       "value": "refund"
+      },
+      {
+       "type": "contains",
+       "value": "sorry"
+      }
+     ]
+    },
+    "testIdx": 3,
+    "vars": {
+     "message": "refund threshold"
+    }
+   },
+   {
+    "cost": 0.001,
+    "failureReason": 0,
+    "gradingResult": {
+     "pass": true,
+     "score": 0.5,
+     "reason": "Aggregate score 0.50 ≥ 0.4 threshold",
+     "namedScores": {},
+     "componentResults": [
+      {
+       "pass": true,
+       "score": 1,
+       "reason": "Assertion passed",
+       "assertion": {
+        "type": "equals",
+        "value": "refund"
+       }
+      },
+      {
+       "pass": false,
+       "score": 0,
+       "reason": "Expected output to contain \"sorry\"",
+       "assertion": {
+        "type": "contains",
+        "value": "sorry"
+       }
+      }
+     ]
+    },
+    "id": "7c3c1e37-db74-4007-8237-cd4e6b4011af",
+    "latencyMs": 7,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "output": "refund",
+     "cost": 0.001
+    },
+    "score": 0.5,
+    "success": true,
+    "testCase": {
+     "description": "above threshold",
+     "threshold": 0.4,
+     "vars": {
+      "message": "refund above"
+     },
+     "assert": [
+      {
+       "type": "equals",
+       "value": "refund"
+      },
+      {
+       "type": "contains",
+       "value": "sorry"
+      }
+     ]
+    },
+    "testIdx": 4,
+    "vars": {
+     "message": "refund above"
+    }
+   },
+   {
+    "cost": 0.001,
+    "failureReason": 1,
+    "gradingResult": {
+     "pass": false,
+     "score": 0,
+     "reason": "",
+     "namedScores": {},
+     "componentResults": [
+      {
+       "pass": false,
+       "score": 0,
+       "reason": "",
+       "assertion": {
+        "type": "javascript",
+        "value": "({pass:false,score:0,reason:''})"
+       }
+      }
+     ]
+    },
+    "id": "d107541d-93a1-4902-af2f-9df355996e11",
+    "latencyMs": 5,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "output": "refund",
+     "cost": 0.001
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "empty reason",
+     "vars": {
+      "message": "refund noreason"
+     },
+     "assert": [
+      {
+       "type": "javascript",
+       "value": "({pass:false,score:0,reason:''})"
+      }
+     ]
+    },
+    "testIdx": 5,
+    "vars": {
+     "message": "refund noreason"
+    }
+   },
+   {
+    "cost": 0,
+    "error": "API error: 500 stand-in refused",
+    "failureReason": 2,
+    "gradingResult": null,
+    "id": "f4a49dd7-571f-48ab-9984-a5c29a92af7e",
+    "latencyMs": 5,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "error": "API error: 500 stand-in refused"
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "refused call",
+     "vars": {
+      "message": "BROKEN"
+     },
+     "assert": [
+      {
+       "type": "equals",
+       "value": "refund"
+      }
+     ]
+    },
+    "testIdx": 6,
+    "vars": {
+     "message": "BROKEN"
+    }
+   },
+   {
+    "cost": 0,
+    "error": "Error: stand-in threw",
+    "failureReason": 2,
+    "gradingResult": null,
+    "id": "89fef320-34ae-4608-92c6-7f76ffbfde9f",
+    "latencyMs": 0,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "thrown call",
+     "vars": {
+      "message": "THROW"
+     },
+     "assert": [
+      {
+       "type": "equals",
+       "value": "refund"
+      }
+     ]
+    },
+    "testIdx": 7,
+    "vars": {
+     "message": "THROW"
+    }
+   },
+   {
+    "cost": 0,
+    "error": "No output",
+    "failureReason": 2,
+    "gradingResult": null,
+    "id": "78032c02-71d3-4458-8924-02b61dd53618",
+    "latencyMs": 4,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "output": null
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "no output",
+     "vars": {
+      "message": "EMPTY"
+     },
+     "assert": [
+      {
+       "type": "equals",
+       "value": "refund"
+      }
+     ]
+    },
+    "testIdx": 8,
+    "vars": {
+     "message": "EMPTY"
+    }
+   },
+   {
+    "cost": 0,
+    "error": "Evaluation timed out after 3000ms: Error: Evaluation timed out after 3000ms",
+    "failureReason": 2,
+    "gradingResult": null,
+    "id": "cbe1af83-6828-4e9f-a6d0-efd1c87f6722",
+    "latencyMs": 3000,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "slow call",
+     "vars": {
+      "message": "SLOW"
+     },
+     "assert": [
+      {
+       "type": "equals",
+       "value": "refund"
+      }
+     ]
+    },
+    "testIdx": 9,
+    "vars": {
+     "message": "SLOW"
+    }
+   },
+   {
+    "cost": 0.001,
+    "error": "API error: 401 judge stand-in refused",
+    "failureReason": 1,
+    "gradingResult": {
+     "pass": false,
+     "score": 0,
+     "reason": "API error: 401 judge stand-in refused",
+     "namedScores": {},
+     "componentResults": [
+      {
+       "pass": false,
+       "reason": "API error: 401 judge stand-in refused",
+       "score": 0,
+       "metadata": {
+        "graderError": true
+       },
+       "assertion": {
+        "type": "llm-rubric",
+        "value": "is polite",
+        "provider": "file://judge.js"
+       }
+      }
+     ]
+    },
+    "id": "bdeaf630-a7d0-4dd3-9d68-60d4a6d2c16f",
+    "latencyMs": 6,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "output": "refund",
+     "cost": 0.001
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "judge refused",
+     "vars": {
+      "message": "refund judge"
+     },
+     "assert": [
+      {
+       "type": "llm-rubric",
+       "value": "is polite",
+       "provider": "file://judge.js"
+      }
+     ]
+    },
+    "testIdx": 10,
+    "vars": {
+     "message": "refund judge"
+    }
+   },
+   {
+    "cost": 0.001,
+    "failureReason": 0,
+    "gradingResult": {
+     "pass": true,
+     "score": 0.5,
+     "reason": "Aggregate score 0.50 ≥ 0.4 threshold",
+     "namedScores": {},
+     "componentResults": [
+      {
+       "pass": true,
+       "score": 1,
+       "reason": "Assertion passed",
+       "assertion": {
+        "type": "equals",
+        "value": "refund"
+       }
+      },
+      {
+       "pass": false,
+       "reason": "API error: 401 judge stand-in refused",
+       "score": 0,
+       "metadata": {
+        "graderError": true
+       },
+       "assertion": {
+        "type": "llm-rubric",
+        "value": "is polite",
+        "provider": "file://judge.js"
+       }
+      }
+     ]
+    },
+    "id": "67b4c5de-e74d-4dfd-84c9-133a54f93eda",
+    "latencyMs": 3,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "output": "refund",
+     "cost": 0.001
+    },
+    "score": 0.5,
+    "success": true,
+    "testCase": {
+     "description": "judge refused and one check right, low threshold",
+     "threshold": 0.4,
+     "vars": {
+      "message": "refund judge low"
+     },
+     "assert": [
+      {
+       "type": "equals",
+       "value": "refund"
+      },
+      {
+       "type": "llm-rubric",
+       "value": "is polite",
+       "provider": "file://judge.js"
+      }
+     ]
+    },
+    "testIdx": 11,
+    "vars": {
+     "message": "refund judge low"
+    }
+   },
+   {
+    "cost": 0.001,
+    "error": "API error: 401 judge stand-in refused",
+    "failureReason": 1,
+    "gradingResult": {
+     "pass": false,
+     "score": 0,
+     "reason": "API error: 401 judge stand-in refused",
+     "namedScores": {},
+     "componentResults": [
+      {
+       "pass": false,
+       "score": 0,
+       "reason": "Expected output \"other\" to equal \"refund\"",
+       "assertion": {
+        "type": "equals",
+        "value": "refund"
+       }
+      },
+      {
+       "pass": false,
+       "reason": "API error: 401 judge stand-in refused",
+       "score": 0,
+       "metadata": {
+        "graderError": true
+       },
+       "assertion": {
+        "type": "llm-rubric",
+        "value": "is polite",
+        "provider": "file://judge.js"
+       }
+      }
+     ]
+    },
+    "id": "193fb91c-ed04-44d1-b3b3-e84791c10340",
+    "latencyMs": 1,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "output": "other",
+     "cost": 0.001
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "judge refused and one check wrong",
+     "vars": {
+      "message": "judge and wrong"
+     },
+     "assert": [
+      {
+       "type": "equals",
+       "value": "refund"
+      },
+      {
+       "type": "llm-rubric",
+       "value": "is polite",
+       "provider": "file://judge.js"
+      }
+     ]
+    },
+    "testIdx": 12,
+    "vars": {
+     "message": "judge and wrong"
+    }
+   },
+   {
+    "cost": 0.001,
+    "error": "Custom function threw error: nope is not defined",
+    "failureReason": 1,
+    "gradingResult": {
+     "pass": false,
+     "score": 0,
+     "reason": "Custom function threw error: nope is not defined",
+     "namedScores": {},
+     "componentResults": [
+      {
+       "pass": false,
+       "score": 0,
+       "reason": "Custom function threw error: nope is not defined",
+       "assertion": {
+        "type": "javascript",
+        "value": "nope.nope()"
+       }
+      }
+     ]
+    },
+    "id": "135628e5-4916-4da7-8483-42200a2368ba",
+    "latencyMs": 6,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "output": "refund",
+     "cost": 0.001
+    },
+    "score": 0,
+    "success": false,
+    "testCase": {
+     "description": "check code crashes",
+     "vars": {
+      "message": "refund crash"
+     },
+     "assert": [
+      {
+       "type": "javascript",
+       "value": "nope.nope()"
+      }
+     ]
+    },
+    "testIdx": 13,
+    "vars": {
+     "message": "refund crash"
+    }
+   },
+   {
+    "cost": 0.001,
+    "failureReason": 0,
+    "gradingResult": {
+     "pass": true,
+     "score": 1,
+     "reason": "No assertions"
+    },
+    "id": "3f01ee6f-e65e-42e4-9deb-6a9ac08cacf8",
+    "latencyMs": 2,
+    "namedScores": {},
+    "provider": {
+     "id": "standin",
+     "label": ""
+    },
+    "response": {
+     "output": "refund",
+     "cost": 0.001
+    },
+    "score": 1,
+    "success": true,
+    "testCase": {
+     "description": "no checks",
+     "vars": {
+      "message": "refund nochecks"
+     },
+     "assert": []
+    },
+    "testIdx": 14,
+    "vars": {
+     "message": "refund nochecks"
+    }
+   }
+  ],
+  "stats": {
+   "successes": 4,
+   "failures": 7,
+   "errors": 4
+  }
+ },
+ "metadata": {
+  "promptfooVersion": "0.128.0"
+ }
+}

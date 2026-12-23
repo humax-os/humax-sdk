@@ -24,6 +24,8 @@ EXP_BASE_UUID = "44444444-4444-4444-4444-444444444444"
 EXP_CAND_UUID = "55555555-5555-5555-5555-555555555555"
 TASK_UUID = "66666666-6666-6666-6666-666666666666"
 RESOURCE_UUID = "77777777-7777-7777-7777-777777777777"
+ISSUE_UUID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+PROPOSE_TOOLS = ("propose_alert", "propose_pattern", "propose_discovery_budget", "propose_investigation")
 
 
 def _valid_config_bundle(agent_id: str = AGENT_UUID, label: str = "prod") -> dict[str, Any]:
@@ -204,11 +206,14 @@ def test_mcp_initialize_notifications_ping_and_tools_list():
         "get_verdict",
         "compare_experiments",
         "get_configuration_label",
+        "list_issues",
+        "get_issue",
         "doctor_preflight",
         "estimate_experiment",
         "run_experiment",
         "cancel_experiment",
         "ensure_reported_check",
+        *PROPOSE_TOOLS,
         "send_feedback",
     ]
     for tool in tools:
@@ -281,6 +286,8 @@ def test_mcp_read_only_mode_hides_and_refuses_write_tools():
                 "name": "send_feedback",
                 "arguments": {"kind": "bug", "observed": "Cannot call in read-only mode."},
             }},
+            *({"jsonrpc": "2.0", "id": 7 + i, "method": "tools/call", "params": {"name": name, "arguments": {"agent_id": AGENT_UUID}}}
+              for i, name in enumerate(PROPOSE_TOOLS)),
         ],
         argv=["mcp", "--url", "https://humax.example.com", "--api-key", "aq_live_ro", "--read-only"],
     )
@@ -290,7 +297,8 @@ def test_mcp_read_only_mode_hides_and_refuses_write_tools():
     tools = responses[0]["result"]["tools"]
     assert {t["name"] for t in tools if not t["annotations"]["readOnlyHint"]} == {"list_dataset_rows", "compare_experiments"}
     names = {t["name"] for t in tools}
-    assert not (names & {"estimate_experiment", "run_experiment", "cancel_experiment", "ensure_reported_check", "send_feedback"})
+    assert not (names & {"estimate_experiment", "run_experiment", "cancel_experiment", "ensure_reported_check", "send_feedback", *PROPOSE_TOOLS})
+    assert {"list_issues", "get_issue"} <= names
     for resp in responses[1:]:
         assert resp["error"]["code"] == mcp.INVALID_PARAMS
         assert "--read-only" in resp["error"]["message"]
@@ -386,6 +394,98 @@ def test_mcp_all_read_tools_dispatch_and_return_structured_json():
     assert cmp_req.url.params.get_list("slice") == ["language"]
     assert cmp_req.url.params.get("slice_min_difference") == "0.1"
     assert "aq_live_test_secret_12345" not in raw_out
+
+
+# ── Issues and proposals (#3756) ─────────────────────────────────────────────
+
+def _call(tool: str, /, **arguments: Any) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+
+
+def _answer(response: dict[str, Any]) -> tuple[bool, Any]:
+    return response["result"]["isError"], json.loads(response["result"]["content"][0]["text"])
+
+
+def test_mcp_issue_tools_read_the_queue_with_filters():
+    issue = {"id": ISSUE_UUID, "title": "Pattern", "source": {"kind": "pattern", "id": RESOURCE_UUID}}
+    _, responses, _, stderr, seen = _rpc_session([
+        _call("list_issues", agent_id=AGENT_UUID),
+        _call("list_issues", agent_id=AGENT_UUID, status=["open", "reopened"], kind=["pattern"], limit=5),
+        _call("get_issue", issue_id=ISSUE_UUID),
+        _call("list_issues", agent_id=AGENT_UUID, status=["gone"]),
+        _call("list_issues"),
+        _call("get_issue", issue_id="../api-keys"),
+    ], argv=["mcp", "--url", "https://humax.example.com", "--api-key", "aq_live_ro", "--read-only"], overrides={
+        ("GET", "/v1/agent-issues"): (200, {"total": 1, "issues": [issue]}),
+        ("GET", f"/v1/agent-issues/{ISSUE_UUID}"): (200, issue),
+    })
+    assert stderr == ""
+    answers = [_answer(r) for r in responses]
+    assert answers[0] == (False, {"total": 1, "issues": [issue]}) and answers[2] == (False, issue)
+    assert [is_error for is_error, _ in answers] == [False, False, False, True, True, True]
+    assert answers[3][1]["error"] == "Unknown status: gone."
+    assert [sorted(r.url.params.multi_items()) for r in seen] == [
+        [("agent_id", AGENT_UUID), ("limit", "50")],
+        [("agent_id", AGENT_UUID), ("kind", "pattern"), ("limit", "5"), ("status", "open"), ("status", "reopened")], []]
+
+
+def test_mcp_propose_tools_send_one_proposal_and_nothing_else():
+    waiting = {"id": ISSUE_UUID, "status": "waiting"}
+    _, responses, _, stderr, seen = _rpc_session([
+        _call("propose_alert", agent_id=AGENT_UUID, name="Errors", metric="error_rate", threshold=0.05, reason="It went up.", scorer_id=None),
+        _call("propose_pattern", agent_id=AGENT_UUID, pattern_id=RESOURCE_UUID),
+        _call("propose_discovery_budget", agent_id=AGENT_UUID, monthly_budget_usd=0),
+        _call("propose_investigation", agent_id=AGENT_UUID, title="Refunds", question="Why do refunds fail?", budget_usd=2.5, sources=["requests"]),
+    ], overrides={("POST", "/v1/agent-proposals"): (201, waiting)})
+    assert stderr == "" and [_answer(r) for r in responses] == [(False, waiting)] * 4
+    assert {(r.method, r.url.path) for r in seen} == {("POST", "/v1/agent-proposals")}
+    assert [json.loads(r.content) for r in seen] == [
+        {"kind": "alert", "agent_id": AGENT_UUID, "name": "Errors", "metric": "error_rate", "threshold": 0.05, "reason": "It went up."},
+        {"kind": "pattern", "agent_id": AGENT_UUID, "pattern_id": RESOURCE_UUID},
+        {"kind": "discovery_budget", "agent_id": AGENT_UUID, "monthly_budget_usd": 0},
+        {"kind": "investigation", "agent_id": AGENT_UUID, "title": "Refunds", "question": "Why do refunds fail?", "budget_usd": "2.5", "sources": ["requests"]},
+    ]
+
+
+def test_mcp_propose_tools_refuse_bad_arguments_and_show_a_refusal():
+    refused = {"detail": {"message": "A person refused this same change in the last 30 days.", "fix": "Do not ask again.", "code": "proposal_refused"}}
+    budget = {"agent_id": AGENT_UUID, "monthly_budget_usd": "40"}
+    _, responses, _, _, seen = _rpc_session([
+        _call("propose_alert", agent_id=AGENT_UUID, name="Errors", metric="error_rate"),
+        _call("propose_alert", agent_id=AGENT_UUID, name="Errors", metric="error_rate", threshold=0.05, webhook_url="https://example.com"),
+        _call("propose_discovery_budget", **budget, kind="alert"),
+        _call("propose_investigation", agent_id=AGENT_UUID, title="Refunds", question="Why?", budget_usd="free"),
+        _call("propose_pattern", agent_id="../x", pattern_id=RESOURCE_UUID),
+        _call("propose_discovery_budget", **budget),
+    ], overrides={("POST", "/v1/agent-proposals"): (409, refused)})
+    answers = [_answer(r) for r in responses]
+    assert all(is_error for is_error, _ in answers) and len(seen) == 1
+    assert answers[0][1]["error"] == "threshold is required."
+    assert "webhook_url" in answers[1][1]["error"] and "kind" in answers[2][1]["error"]
+    assert "refused this same change" in answers[5][1]["error"] and answers[5][1]["status"] == 409
+
+
+def test_mcp_propose_tool_says_which_field_was_refused_and_why():
+    refused = {"detail": {
+        "code": "invalid_request", "message": "Some fields are missing or not valid.", "fix": "Check the fields named in errors, correct them and send the request again.",
+        "errors": [{"type": "greater_than_equal", "loc": ["body", "discovery_budget", "monthly_budget_usd"], "msg": "Input should be greater than or equal to 0"}],
+    }}
+    _, responses, _, stderr, _ = _rpc_session([_call("propose_discovery_budget", agent_id=AGENT_UUID, monthly_budget_usd="-5")],
+                                              overrides={("POST", "/v1/agent-proposals"): (422, refused)})
+    assert stderr == "" and _answer(responses[0]) == (True, {
+        "error": "Some fields are missing or not valid. discovery_budget.monthly_budget_usd: Input should be greater than or equal to 0.",
+        "fix": refused["detail"]["fix"], "code": "invalid_request", "status": 422})
+
+
+def test_mcp_no_tool_accepts_a_proposal_or_changes_an_issue():
+    assert {"accept_proposal", "refuse_proposal", "change_issue_status"} <= mcp.FORBIDDEN_HUMAN_ONLY_TOOLS
+    assert {t.name for t in mcp.TOOLS if ("POST", "/v1/agent-proposals") in t.sdk_routes} == set(PROPOSE_TOOLS)
+    for tool in mcp.TOOLS:
+        assert not any("proposals/" in path or (method != "GET" and "issues" in path) for method, path in tool.sdk_routes), tool.name
+    for name in PROPOSE_TOOLS:
+        spec = mcp.TOOL_BY_NAME[name]
+        assert spec.read_only is False and "until a signed-in person accepts" in spec.description
+        assert not {"webhook_url", "model_id", "expires_at", "status"} & set(spec.input_schema["properties"])
 
 
 # ── Bounded run & check tools ────────────────────────────────────────────────
