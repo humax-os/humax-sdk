@@ -7,6 +7,8 @@
  * registered. Traces map to a connected agent by `service.name`, which is the
  * `project` you pass to `init`.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import {
   INVALID_SPAN_CONTEXT, SpanStatusCode, trace, type Attributes, type AttributeValue, type Context, type Span,
   type Tracer,
@@ -460,9 +462,43 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return !!value && typeof (value as { then?: unknown }).then === "function";
 }
 
+/** Whether the block of an open span went wrong: it threw, ended with ERROR, recorded an exception, or holds such a span. */
+interface Block {
+  failed: boolean;
+}
+
+const blocks = new AsyncLocalStorage<Block>();
+
+/** Status OK for a block that ended normally, unless it set a status, went wrong as above, or ended the span itself. */
+function settle(current: Span, block: Block, ok: boolean): void {
+  try {
+    // The OpenTelemetry API has no way to read a status or the events, but the span of its SDK has both.
+    const { status, events } = current as Span & Partial<ReadableSpan>;
+    if (status?.code === SpanStatusCode.ERROR || events?.some((event) => event.name === "exception")) block.failed = true;
+    if (ok && !block.failed && status?.code === SpanStatusCode.UNSET && current.isRecording()) {
+      current.setStatus({ code: SpanStatusCode.OK });
+    }
+  } catch {
+    // Recording telemetry must never break caller code.
+  }
+}
+
+/** A result whose work runs after the span ends: a generator, an async iterator or a stream. */
+function isLazy(value: unknown): boolean {
+  try {
+    return Object.prototype.toString.call(value) === "[object Generator]"
+      || typeof (value as Partial<AsyncIterable<unknown>> | null | undefined)?.[Symbol.asyncIterator] === "function";
+  } catch {
+    return true;
+  }
+}
+
 /**
  * A custom span around `fn`. `fn` may be sync or async. An error inside is
- * recorded on the span and thrown again.
+ * recorded on the span, which ends with status ERROR, and thrown again. A block
+ * that ends normally ends with status OK, unless it set a status itself,
+ * recorded an exception it handled, or holds a span of `span` or `traced` that
+ * went wrong. Humax OS counts a request as delivered only when its trace status is OK.
  *
  *     await aq.span("lookup", { tier: "gold" }, async (s) => {
  *       s.setAttribute("rows", 12);
@@ -475,21 +511,29 @@ export function span<T>(name: string, attrsOrFn: Record<string, unknown> | null 
   const fn = (typeof attrsOrFn === "function" ? attrsOrFn : maybeFn) as (span: Span) => T;
   if (isTracingDisabled()) return fn(NOOP_SPAN);
   const attrs = typeof attrsOrFn === "function" || attrsOrFn == null ? {} : attrsOrFn;
-  return tracer().startActiveSpan(name, { attributes: toAttributes(attrs) }, (current) => {
+  const parent = blocks.getStore();
+  const block: Block = { failed: false };
+  const end = (current: Span): void => {
+    if (block.failed && parent) parent.failed = true;
+    endQuietly(current);
+  };
+  return blocks.run(block, () => tracer().startActiveSpan(name, { attributes: toAttributes(attrs) }, (current) => {
     let isAsync = false;
     try {
       const result = fn(current);
       if (isPromiseLike(result)) {
         const promise = Promise.resolve(result).then(
           (value) => {
-            endQuietly(current);
+            settle(current, block, true);
+            end(current);
             return value;
           },
           (err: unknown) => {
+            block.failed = true;
             try {
               failed(current, err);
             } finally {
-              endQuietly(current);
+              end(current);
             }
             throw err;
           },
@@ -497,14 +541,16 @@ export function span<T>(name: string, attrsOrFn: Record<string, unknown> | null 
         isAsync = true;
         return promise as T;
       }
+      settle(current, block, !isLazy(result));
       return result;
     } catch (err) {
+      block.failed = true;
       failed(current, err);
       throw err;
     } finally {
-      if (!isAsync) endQuietly(current);
+      if (!isAsync) end(current);
     }
-  });
+  }));
 }
 
 /**

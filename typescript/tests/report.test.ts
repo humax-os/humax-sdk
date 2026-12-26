@@ -593,6 +593,24 @@ describe("report hardening (malformed inputs, escaping, and URL encoding)", () =
     expect(report.link({ uiUrl: 42 } as unknown as Config, experiment("cand", "cand"), null)).toBeNull();
   });
 
+  it.each([true, false, undefined])("says when a verdict is below only for too few questions, and still fails the gate: %s", (short) => {
+    const field = short === undefined ? {} : { too_few_questions: short };
+    const row = { metric: "quality", status: "below", value: 0.8, observed: 0.9, bound: 0.7, cases: 30, ...field };
+    const verdict = {
+      status: "below", bar_version: 2, experiment_id: RESULT, thresholds: [row], ...field,
+      slices: [{ dimension: "language", value: "tr", cases: 10, status: "below", thresholds: [row], ...field }],
+    };
+    const words = short ? ", not enough questions" : "";
+    expect(report.taskOutcome(experiment(RESULT, "cand"), verdict)).toEqual({ code: report.REGRESSION,
+      reason: `The candidate is below the task's signed bar version 2${short ? ": not enough questions to confirm it" : ""}.` });
+    const lines = report.taskLines({ id: "t", name: "Task" }, verdict).join("\n");
+    expect(lines).toContain(`Task "Task" (t): below${words}. Signed bar version 2.`);
+    expect(lines).toContain(`70.0% lower bound; bar: ≥ 80.0%. below${words}.`);
+    expect(lines).toContain(`Required slice language=tr: below${words}, 10 cases.`);
+    expect(report.prSummary({ exit_code: report.REGRESSION, task: { id: "t", name: "Task" }, task_verdict: verdict }))
+      .toContain(`Result: below the task bar${words}.`);
+  });
+
   it("ignores prototype keys in THRESHOLD_METRIC_NAMES", () => {
     const verdict = {
       status: "unknown",

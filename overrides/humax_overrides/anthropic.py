@@ -818,7 +818,7 @@ class _Call:
             log.warning("aq_overrides could not record the receipt of a model call", exc_info=True)
         finally:
             if self.span is not None:
-                _end(self.span, lambda: _response_attributes(self.cfg, message))
+                _end(self.span, lambda: _response_attributes(self.cfg, message), answer=message)
 
     def _record(self, message: Any) -> None:
         usage = _get(message, "usage")
@@ -898,11 +898,24 @@ def _record_exception(span: Any, exc: BaseException, redact: Callable[[str], str
     span.add_event("exception", attributes=attributes)
 
 
+def _set_ok(span: Any, answer: Any) -> None:
+    """Status OK when Claude finished ``answer``: it stopped with ``end_turn`` or ``stop_sequence``.
+
+    Humax OS reads status OK as delivered. Any other stop reason, such as a tool call or a token limit, leaves the
+    status as it is. So does a stream that ended before ``message_stop``. A status that is already set stays.
+    """
+    from opentelemetry.trace import Status, StatusCode
+    if (_get(answer, "stop_reason") in ("end_turn", "stop_sequence") and not _get(answer, "_partial")
+            and getattr(getattr(span, "status", None), "status_code", None) is StatusCode.UNSET):
+        span.set_status(Status(StatusCode.OK))
+
+
 def _end(span: Any, attributes: Callable[[], dict[str, Any]], exc: BaseException | None = None,
-         error: str | None = None, *, redact: Callable[[str], str | None] | None = None) -> None:
+         error: str | None = None, *, redact: Callable[[str], str | None] | None = None, answer: Any = None) -> None:
     """End ``span`` with its response attributes. A failure to read the response never reaches the caller.
 
-    ``exc``, or an ``error`` text without an exception ("" for none), ends it with status ERROR.
+    ``exc``, or an ``error`` text without an exception ("" for none), ends it with status ERROR. A finished
+    ``answer`` ends it with status OK.
     """
     try:
         span.set_attributes(attributes())
@@ -911,6 +924,8 @@ def _end(span: Any, attributes: Callable[[], dict[str, Any]], exc: BaseException
             if exc is not None:
                 _record_exception(span, exc, redact)
             span.set_status(Status(StatusCode.ERROR, type(exc).__name__ if exc is not None else error or None))
+        else:
+            _set_ok(span, answer)
     except Exception:
         log.warning("aq_overrides could not read the response of a model call", exc_info=True)
     finally:
@@ -931,7 +946,8 @@ class _Accumulator:
     """The message a raw event stream builds: model, usage, text, thinking and tool calls."""
 
     def __init__(self) -> None:
-        self.message: dict[str, Any] = {"content": [], "usage": {}}
+        # ``_partial`` goes when the stream reaches ``message_stop``.
+        self.message: dict[str, Any] = {"content": [], "usage": {}, "_partial": True}
         self._blocks: dict[int, dict[str, Any]] = {}
         self._chars, self._ignored_chars, self._max_idx = 0, 0, -1
 
@@ -966,6 +982,7 @@ class _Accumulator:
                 "model": _get(start, "model"),
                 "content": [],
                 "usage": dict(usage) if isinstance(usage, Mapping) else {},
+                "_partial": True,
             }
         elif kind == "content_block_start":
             block = _plain(_get(event, "content_block")) or {}
@@ -1010,6 +1027,8 @@ class _Accumulator:
             for key, value in (usage.items() if isinstance(usage, Mapping) else ()):
                 if value is not None:
                     self.message["usage"][key] = value
+        elif kind == "message_stop":
+            self.message.pop("_partial", None)
 
     def result(self) -> dict[str, Any]:
         for block in self.message["content"]:
@@ -1658,6 +1677,8 @@ def _result_span(cfg: _Config, batch_id: str, item: Any) -> None:
     if kind != "succeeded":
         error = _get(_get(_get(outcome, "error"), "error"), "type") or kind
         span.set_status(Status(StatusCode.ERROR, f"The batch request ended as {kind}: {error}."))
+    else:
+        _set_ok(span, message)
     span.end()
 
 

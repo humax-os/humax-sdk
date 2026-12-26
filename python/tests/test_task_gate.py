@@ -85,6 +85,25 @@ def test_below_task_blocks_even_when_comparison_would_pass(client, task_gate, co
     assert "Result: below the task bar." in path.read_text() and "55.0% lower bound" in path.read_text()
 
 
+@pytest.mark.parametrize("short", [True, False, None])
+def test_a_verdict_below_only_for_too_few_questions_says_so_and_still_exits_1(client, task_gate, tmp_path, short):
+    """The words come from the server's field. An older server sends none, and the output stays as it was."""
+    field = {} if short is None else {"too_few_questions": short}
+    row = {**task_gate.task_verdict["thresholds"][0], "status": "below", "observed": 0.9, "bound": 0.7, **field}
+    task_gate.task_verdict.update(status="below", thresholds=[row], **field, slices=[
+        {"dimension": "language", "value": "tr", "cases": 10, "status": "below", "thresholds": [row], **field}])
+    path = tmp_path / "short.md"
+    code, output, _ = run(client, "--compare-to", "current", "--task", TASK, "--report-file", str(path))
+    assert code == 1
+    words = ", not enough questions" if short else ""
+    assert f"signed bar version 2{': not enough questions to confirm it' if short else ''}." in output
+    assert f"Result: below the task bar{words}." in path.read_text()
+    for text in (output, path.read_text()):
+        assert f"): below{words}. Signed bar version 2." in text.replace("\\", "")
+        assert f"70.0% lower bound; bar: ≥ 80.0%. below{words}." in text
+        assert f"Required slice language=tr: below{words}, 10 cases." in text
+
+
 def test_one_must_pass_failure_blocks_and_reports_the_exact_server_bound(client, task_gate, tmp_path):
     task_gate.task_verdict.update(status="below", thresholds=[{
         "metric": "must_pass", "value": 0, "scorer_id": SC1, "category": "refuse", "status": "below",

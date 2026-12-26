@@ -1280,3 +1280,10 @@ def test_r1_f10_http_check_request_count_is_preserved_without_leaking_request_de
     summary = json.loads(gh.writes()[0].content)["output"]["summary"]
     assert "HTTP resource sends: 3 of 10." in summary
     assert "private.internal" not in summary and "secret_token_123456" not in summary
+
+
+def test_the_check_summary_keeps_the_reason_a_verdict_is_below():
+    verdict = {**_signed_verdict(status="below"), "too_few_questions": True}
+    verdict["thresholds"][0]["too_few_questions"] = True
+    kept = publisher._allowlist_result(_result(exit_code=1, task_verdict=verdict))["task_verdict"]
+    assert kept["too_few_questions"] is True and kept["thresholds"][0]["too_few_questions"] is True

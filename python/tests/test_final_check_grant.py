@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import io
 import logging
+import traceback
 import warnings
 
 import httpx
@@ -289,6 +290,32 @@ def test_final_check_purpose_keeps_normal_summary_comparison_and_return(rec_clie
     assert result.purpose == "final_check" and result.pass_rate_hidden is False
     assert result.experiment["id"] == rec_aq.result["id"]
     assert result.verdict == "no_clear_difference" and result.exit_code == 0
+
+
+def test_a_refused_final_check_upload_says_what_to_send(rec_client, rec_aq, held_out_row, monkeypatch):
+    """The server refuses answers of two prompts. The last line the user reads is its message and its fix."""
+    answer = type(rec_aq).__call__
+
+    def refuse(self, req):
+        resp = answer(self, req)
+        if req.url.path != "/v1/experiments/upload":
+            return resp
+        return httpx.Response(422, json={"detail": {
+            "code": "receipts_conflict", "message": "The answers of this upload report more than one model or prompt.",
+            "fix": "Run every row with one model and one prompt, and upload again."}})
+
+    monkeypatch.setattr(type(rec_aq), "__call__", refuse)
+    out = io.StringIO()
+    with pytest.raises(HumaxError) as exc:
+        Eval("weather", lambda row: "answer", ["States the value"], client=rec_client, out=out, poll_s=0,
+             row_scope="held_out", final_check_grant="fcg_refused").run()
+    assert (exc.value.status, exc.value.code) == (422, "receipts_conflict")
+    assert "".join(traceback.format_exception(exc.value)).splitlines()[-1] == (
+        "humax_sdk.errors.HumaxError: The answers of this upload report more than one model or prompt. "
+        "Run every row with one model and one prompt, and upload again.")
+    # Sent once, never as uploaded, and without the grant in what is printed.
+    assert [p for m, p, _ in rec_aq.headers_by_call if m == "POST"] == ["/v1/experiments/upload"]
+    assert "Uploaded" not in out.getvalue() and "fcg_refused" not in out.getvalue() + str(exc.value)
 
 
 def test_aq_sdk_alias_supports_final_check_grant(rec_client, rec_aq, held_out_row):

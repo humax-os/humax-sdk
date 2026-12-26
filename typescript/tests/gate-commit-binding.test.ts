@@ -351,10 +351,10 @@ describe("humax-js gate --experiment --commit", () => {
     expect(aq.calls.some(([m, p]) => m === "GET" && p.endsWith("/verdict"))).toBe(false);
   });
 
-  it("documents --commit verification behavior in GATE_HELP and bumps VERSION to 0.1.4", () => {
+  it("documents --commit verification behavior in GATE_HELP and bumps VERSION to 0.1.5", () => {
     expect(GATE_HELP).toContain("--commit");
     expect(GATE_HELP).toContain("exits 3");
-    expect(VERSION).toBe("0.1.4");
+    expect(VERSION).toBe("0.1.5");
   });
 });
 

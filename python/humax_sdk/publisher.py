@@ -376,8 +376,8 @@ def _allowlist_result(res: Mapping[str, Any]) -> dict[str, Any]:
         return _project(sc, ("scorer_id", "name", "status", "note", "base_mean", "candidate_mean", "difference", "improved", "regressed", "unchanged", "excluded", "verdict", "alpha_regression"),
                         {"interval": lambda iv: _project(iv, ("lower", "upper", "alpha", "method"))})
     def tv_f(v: Any) -> dict[str, Any]:
-        return _project(v, ("status", "bar_version", "experiment_id", "acceptance_reason", "aggregate_status", "slice_metadata_status", "dimension", "value", "cases", "reason", "adoptable"), {
-            "thresholds": lambda ts: [_project(t, ("metric", "value", "scorer_id", "scorer", "category", "status", "observed", "bound", "basis", "cases", "failures", "unresolved", "must_pass_status", "paired_quality_status", "reason", "uncategorized_cases", "undeclared_category_cases", "cost_is_lower_bound", "cost_status"),
+        return _project(v, ("status", "bar_version", "experiment_id", "acceptance_reason", "aggregate_status", "slice_metadata_status", "dimension", "value", "cases", "reason", "adoptable", "too_few_questions"), {
+            "thresholds": lambda ts: [_project(t, ("metric", "value", "scorer_id", "scorer", "category", "status", "observed", "bound", "basis", "cases", "failures", "unresolved", "must_pass_status", "paired_quality_status", "reason", "uncategorized_cases", "undeclared_category_cases", "cost_is_lower_bound", "cost_status", "too_few_questions"),
                                                {"resource_bound": lambda rb: _project(rb, ("eligible", "cost_ceiling_usd", "cost_runs_before_ceiling", "cost_requests_before_ceiling", "cost_scopes"))}) for t in (ts or []) if isinstance(t, Mapping)],
             "requirements": lambda rs: [_project(r, ("code", "status", "issue")) for r in (rs or []) if isinstance(r, Mapping)],
             "adopt_waits_for": lambda ws: [_project(w, ("scorer_id", "name", "scorer_name", "reason", "status")) for w in (ws or []) if isinstance(w, Mapping)],

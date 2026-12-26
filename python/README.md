@@ -788,7 +788,9 @@ dataset and have a signed bar before the run starts. The key needs
 calculate a second one or change the bar.
 
 A task verdict of `below`, including any must-pass failure, exits 1. `meets`
-passes. Unknown, incomplete or conflicting results exit 3. With
+passes. Unknown, incomplete or conflicting results exit 3. When too few questions
+are all that keeps the verdict `below`, the output says "not enough questions" and
+the exit code is still 1. With
 `--fail-on regression`, both the task and the comparison must pass. Without a
 comparison, name the scorers with `--scorer`.
 

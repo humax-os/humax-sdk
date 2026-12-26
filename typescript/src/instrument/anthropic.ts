@@ -8,7 +8,7 @@
  * This module traces only. It applies no model or parameter overrides.
  */
 import { context, createContextKey, SpanKind, SpanStatusCode, trace, type Attributes, type Context,
-         type Exception, type Span } from "@opentelemetry/api";
+         type Exception, type Span, type SpanStatus } from "@opentelemetry/api";
 
 import { isTracingDisabled } from "../config.js";
 import { AQError } from "../errors.js";
@@ -399,7 +399,23 @@ interface SpanFailure {
   errorKind?: string;
 }
 
-function endSpan(span: Span | undefined, attributes: () => Attributes, failure?: SpanFailure, redact?: Redact): void {
+/**
+ * Status OK when Claude finished `answer`: it stopped with `end_turn` or `stop_sequence`.
+ *
+ * Humax OS reads status OK as delivered. Any other stop reason, such as a tool call or a token limit, leaves the
+ * status as it is. So does a stream that ended before `message_stop`. A status that is already set stays.
+ */
+function setOk(span: Span, answer: unknown): void {
+  // The OpenTelemetry API has no way to read a status, but the span of its SDK has one.
+  const status = (span as Span & { status?: SpanStatus }).status;
+  if (["end_turn", "stop_sequence"].includes(get(answer, "stop_reason")) && !get(answer, "_partial")
+      && status?.code === SpanStatusCode.UNSET) {
+    span.setStatus({ code: SpanStatusCode.OK });
+  }
+}
+
+function endSpan(span: Span | undefined, attributes: () => Attributes, failure?: SpanFailure, redact?: Redact,
+                 answer?: unknown): void {
   if (!span) return;
   try {
     span.setAttributes(attributes());
@@ -418,6 +434,8 @@ function endSpan(span: Span | undefined, attributes: () => Attributes, failure?:
             : { code: SpanStatusCode.ERROR },
         );
       }
+    } else {
+      setOk(span, answer);
     }
   } catch {
     // The span ends without what could not be read.
@@ -490,13 +508,14 @@ class Call {
   private end(message: unknown, failure?: SpanFailure): void {
     if (this.done) return;
     this.done = true;
-    endSpan(this.span, () => responseAttributes(this.cfg, message), failure, this.cfg.redact);
+    endSpan(this.span, () => responseAttributes(this.cfg, message), failure, this.cfg.redact, message);
   }
 }
 
 /** The message a raw event stream builds: model, usage, text and tool calls. */
 class Accumulator {
-  private readonly message: Obj = { content: [], usage: {} };
+  // `_partial` goes when the stream reaches `message_stop`.
+  private readonly message: Obj = { content: [], usage: {}, _partial: true };
   private readonly blocks = new Map<number, Obj>();
   private lastBlock: Obj | undefined;
   private nextIndex = 0;
@@ -545,6 +564,8 @@ class Accumulator {
         for (const [key, value] of Object.entries(get(event, "usage") ?? {})) {
           if (value != null) this.message.usage[key] = value;
         }
+      } else if (kind === "message_stop") {
+        delete this.message._partial;
       }
     } catch {
       // An event that cannot be read is left out of the span.

@@ -360,6 +360,11 @@ def compare_lines(cmp: dict[str, Any], *, with_repeat: bool = True) -> list[str]
     return lines
 
 
+def _short_of_questions(part: dict[str, Any], words: str) -> str:
+    """``words`` when the server says that only the number of questions keeps this result below, else nothing."""
+    return words if part.get("status") == "below" and part.get("too_few_questions") is True else ""
+
+
 def task_outcome(exp: dict[str, Any], verdict: dict[str, Any] | None,
                  error: str | None = None) -> tuple[int, str | None]:
     """Use the server's task verdict; never derive a second bar or confidence bound."""
@@ -381,7 +386,8 @@ def task_outcome(exp: dict[str, Any], verdict: dict[str, Any] | None,
             return UNJUDGED, f"The experiment has no recorded commit SHA, so it cannot be verified against --commit {requested}."
         return UNJUDGED, "The experiment has no recorded commit SHA, so it cannot be verified against --commit."
     if verdict["status"] == "below":
-        return REGRESSION, f"The candidate is below the task's signed bar version {verdict['bar_version']}."
+        return REGRESSION, (f"The candidate is below the task's signed bar version {verdict['bar_version']}"
+                            f"{_short_of_questions(verdict, ': not enough questions to confirm it')}.")
     thresholds = verdict.get("thresholds")
     requirements = verdict.get("requirements", [])
     slices = verdict.get("slices", [])
@@ -449,7 +455,7 @@ def _task_measurement_lines(v: dict[str, Any]) -> list[str]:
                            f"{pct(t.get('bound'))} lower bound; bar: ≥ {pct(t.get('value'))}")
         else:
             observation, notes = _resource_observation(t)
-        lines.append(f"  {label}: {observation}. {_text(t.get('status'))}.")
+        lines.append(f"  {label}: {observation}. {_text(t.get('status'))}{_short_of_questions(t, ', not enough questions')}.")
         if metric in ("latency_p95_ms", "cost_per_row_usd", "cost_per_correct_task_usd"):
             lines.extend("    " + note for note in notes)
         if t.get("reason"):
@@ -470,7 +476,8 @@ def _task_measurement_lines(v: dict[str, Any]) -> list[str]:
 def task_lines(task: dict[str, Any], verdict: dict[str, Any] | None) -> list[str]:
     """Show the same task counts and server-provided bounds as the board."""
     t, v = _as_dict(task), _as_dict(verdict)
-    lines = [f"Task \"{_text(t.get('name'))}\" ({_text(t.get('id'))}): {_text(v.get('status'))}. "
+    lines = [f"Task \"{_text(t.get('name'))}\" ({_text(t.get('id'))}): {_text(v.get('status'))}"
+             f"{_short_of_questions(v, ', not enough questions')}. "
              f"Signed bar version {_count(v.get('bar_version'))}.", *_task_measurement_lines(v)]
     if "slice_metadata_status" in v:
         lines.append(f"  Slice metadata: {_text(v.get('slice_metadata_status'))}.")
@@ -483,7 +490,7 @@ def task_lines(task: dict[str, Any], verdict: dict[str, Any] | None) -> list[str
             continue
         lines.append(f"  Required slice {_text(s.get('dimension'))}="
                      f"{_text(s.get('value'))}: "
-                     f"{_text(s.get('status'))}, {_count(s.get('cases'))} cases.")
+                     f"{_text(s.get('status'))}{_short_of_questions(s, ', not enough questions')}, {_count(s.get('cases'))} cases.")
         lines.extend("  " + line for line in _task_measurement_lines(s))
         if s.get("reason"):
             lines.append("    " + _safe_str(s["reason"]).replace("_", " ") + ".")
@@ -802,8 +809,9 @@ def pr_summary(result: dict[str, Any]) -> str:
     task = result.get("task") if isinstance(result.get("task"), dict) else None
     lines = ["## Humax OS evaluation"]
     if code == REGRESSION:
-        lines.append("Result: below the task bar." if _as_dict(result.get("task_verdict")).get("status") == "below"
-                     else "Result: regression.")
+        verdict = _as_dict(result.get("task_verdict"))
+        lines.append(f"Result: below the task bar{_short_of_questions(verdict, ', not enough questions')}."
+                     if verdict.get("status") == "below" else "Result: regression.")
     elif code != OK:
         lines.append("Result: not judged.")
     elif task is not None:

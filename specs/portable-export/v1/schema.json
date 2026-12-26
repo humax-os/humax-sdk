@@ -676,6 +676,15 @@
         "eval_setup": {},
         "hard_block_release_gate": { "type": ["boolean", "null"] },
         "dual_approval_required": { "type": ["boolean", "null"] },
+        "bar_ended": {
+          "type": ["object", "null"],
+          "required": ["version", "changed", "removed"],
+          "properties": {
+            "version": { "type": "integer", "minimum": 1 },
+            "changed": { "type": "array", "items": { "$ref": "#/$defs/uuid" } },
+            "removed": { "type": "array", "items": { "$ref": "#/$defs/uuid" } }
+          }
+        },
         "created_by": { "$ref": "#/$defs/personRef" },
         "created_at": { "$ref": "#/$defs/isoDateTimeTz" },
         "archived_at": { "$ref": "#/$defs/nullableIsoDateTimeTz" },

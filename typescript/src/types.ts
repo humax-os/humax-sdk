@@ -51,6 +51,8 @@ export interface TaskThreshold {
   scorer?: string | null;
   category?: string | null;
   status: string;
+  /** True for a row that is below only because the questions are too few. */
+  too_few_questions?: boolean;
   observed?: number | null;
   bound?: number | null;
   cases?: number | null;
@@ -88,6 +90,8 @@ export interface TaskVerdict {
   status: "meets" | "below" | "unknown" | "not_evaluable" | string;
   bar_version: number;
   experiment_id: string;
+  /** True when too few questions are all that keeps the verdict below. */
+  too_few_questions?: boolean;
   thresholds: TaskThreshold[];
   requirements?: TaskRequirement[];
   acceptance_reason?: string | null;
@@ -97,7 +101,7 @@ export interface TaskVerdict {
   adopt_waits_for?: JudgeWait[];
   slice_metadata_status?: string;
   worst_slice?: { dimension?: string; value?: unknown; status?: string } | null;
-  slices?: Array<{ dimension?: string; value?: unknown; status?: string; cases?: number; reason?: string; thresholds?: TaskThreshold[] }>;
+  slices?: Array<{ dimension?: string; value?: unknown; status?: string; too_few_questions?: boolean; cases?: number; reason?: string; thresholds?: TaskThreshold[] }>;
   [key: string]: unknown;
 }
 

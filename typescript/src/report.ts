@@ -345,6 +345,10 @@ export interface Outcome {
   reason: string | null;
 }
 
+/** `words` when the server says that only the number of questions keeps this result below, else nothing. */
+const shortOfQuestions = (part: { status?: unknown; too_few_questions?: unknown }, words: string): string =>
+  part.status === "below" && part.too_few_questions === true ? words : "";
+
 /** Use the server's task verdict; never derive a second bar or confidence bound. */
 export function taskOutcome(exp: Experiment, verdict: TaskVerdict | null | undefined, error?: string | null): Outcome {
   if (!plainObject(exp) || typeof exp.id !== "string" || !plainObject(verdict) || verdict.experiment_id !== exp.id
@@ -369,7 +373,8 @@ export function taskOutcome(exp: Experiment, verdict: TaskVerdict | null | undef
     return { code: UNJUDGED, reason: "The experiment has no recorded commit SHA, so it cannot be verified against --commit." };
   }
   if (verdict.status === "below") {
-    return { code: REGRESSION, reason: `The candidate is below the task's signed bar version ${verdict.bar_version}.` };
+    return { code: REGRESSION, reason: `The candidate is below the task's signed bar version ${verdict.bar_version}`
+      + `${shortOfQuestions(verdict, ": not enough questions to confirm it")}.` };
   }
   const waiting = verdict.adopt_waits_for;
   if (waiting !== undefined && waiting !== null && !Array.isArray(waiting)) {
@@ -471,7 +476,7 @@ function taskMeasurementLines(v: Partial<TaskVerdict>): string[] {
     } else {
       [observation, notes] = resourceObservation(t);
     }
-    lines.push(`  ${label}: ${observation}. ${text(t.status)}.`);
+    lines.push(`  ${label}: ${observation}. ${text(t.status)}${shortOfQuestions(t, ", not enough questions")}.`);
     if (t.metric === "latency_p95_ms" || t.metric === "cost_per_row_usd" || t.metric === "cost_per_correct_task_usd") {
       for (const note of notes) lines.push(`    ${note}`);
     }
@@ -493,7 +498,8 @@ function taskMeasurementLines(v: Partial<TaskVerdict>): string[] {
 export function taskLines(task: Pick<AgentTask, "id" | "name">, verdict: TaskVerdict | null | undefined): string[] {
   const t = asRecord(task), v = plainObject(verdict) ? verdict : ({} as Partial<TaskVerdict>);
   const lines = [
-    `Task "${text(t.name)}" (${text(t.id)}): ${text(v.status)}. Signed bar version ${count(v.bar_version)}.`,
+    `Task "${text(t.name)}" (${text(t.id)}): ${text(v.status)}${shortOfQuestions(v, ", not enough questions")}. `
+      + `Signed bar version ${count(v.bar_version)}.`,
     ...taskMeasurementLines(v),
   ];
   if ("slice_metadata_status" in v && v.slice_metadata_status !== undefined) lines.push(`  Slice metadata: ${text(v.slice_metadata_status)}.`);
@@ -503,7 +509,7 @@ export function taskLines(task: Pick<AgentTask, "id" | "name">, verdict: TaskVer
   }
   for (const s of asArray(v.slices)) {
     if (!plainObject(s) || s.status === "meets") continue;
-    lines.push(`  Required slice ${text(s.dimension)}=${text(s.value)}: ${text(s.status)}, ${count(s.cases)} cases.`);
+    lines.push(`  Required slice ${text(s.dimension)}=${text(s.value)}: ${text(s.status)}${shortOfQuestions(s, ", not enough questions")}, ${count(s.cases)} cases.`);
     for (const line of taskMeasurementLines(s as Partial<TaskVerdict>)) lines.push(`  ${line}`);
     if (s.reason) lines.push(`    ${safeErrorText(s.reason).replaceAll("_", " ")}.`);
   }
@@ -735,7 +741,8 @@ export function prSummary(result: ReportResult): string {
   const task = plainObject(result.task) ? result.task : null;
   const lines = ["## Humax OS evaluation"];
   if (code === REGRESSION) {
-    lines.push(plainObject(result.task_verdict) && result.task_verdict.status === "below" ? "Result: below the task bar." : "Result: regression.");
+    lines.push(plainObject(result.task_verdict) && result.task_verdict.status === "below"
+      ? `Result: below the task bar${shortOfQuestions(result.task_verdict, ", not enough questions")}.` : "Result: regression.");
   } else if (code !== OK) {
     lines.push("Result: not judged.");
   } else if (task !== null) {

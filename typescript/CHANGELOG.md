@@ -2,6 +2,12 @@
 
 All notable changes to `@humax-os/sdk` are recorded here.
 
+## 0.1.5
+
+- **A finished Claude answer ends with status OK:** `wrapAnthropic()` and `modelCall()` now end the span with OpenTelemetry status OK when the stop reason is `end_turn` or `stop_sequence`, so Humax OS reads a request traced only by the wrapper as delivered. The same holds for a stream read to its end. Any other stop reason, such as `tool_use`, `pause_turn`, `refusal` or `max_tokens`, leaves the status unset, as before. So does a stream that was closed before its answer was complete, and a response the wrapper could not read. A call that failed still ends with ERROR, and a status that is already set is kept.
+- **A block that ends normally ends with status OK:** `span()` and `traced()` now end their span with OpenTelemetry status OK when the block ends normally, as the Python SDK does, so Humax OS can read a request traced inside them as delivered. Before, the status stayed unset. A block that throws or rejects still ends with ERROR, and a status set inside the block is kept. The status stays unset when the block recorded an exception, holds a span of `span()` or `traced()` that failed, ended the span itself, or returned a generator, an async iterator or a stream.
+- **"Not enough questions" in the task verdict:** When a share is at or above its level and only its 95% lower bound is under it, `humax-js gate` and `humax-js eval run --task` now print "below, not enough questions" instead of "below" for that row, its slice and the verdict. The exit code stays `1`. It needs a Humax OS server that sends `too_few_questions` with the verdict. With an older server the text stays as it was.
+
 ## 0.1.4
 
 - **`init({ onlyOwnSpans: true })`:** Sends only the spans that this SDK and its Anthropic, OpenAI Agents and LangGraph helpers make, instead of every OpenTelemetry span of the process. `HUMAX_ONLY_OWN_SPANS` (or `AQ_ONLY_OWN_SPANS`) set to `1`, `true`, `yes` or `on` does the same. It also covers `spanProcessor()`. A span whose maker cannot be read is not sent. Other exporters on the same tracer provider still get every span. A later `init` without the option keeps the setting. Without it, nothing changes.

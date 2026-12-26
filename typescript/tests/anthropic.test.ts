@@ -110,7 +110,7 @@ describe("wrapAnthropic", () => {
     const span = only();
     expect(span.name).toBe(`chat ${MODEL}`);
     expect(span.kind).toBe(SpanKind.CLIENT);
-    expect(span.status.code).toBe(SpanStatusCode.UNSET);
+    expect(span.status.code).toBe(SpanStatusCode.OK);
     expect(span.attributes).toMatchObject({
       "gen_ai.operation.name": "chat", "gen_ai.provider.name": "anthropic",
       "gen_ai.request.model": MODEL, "gen_ai.request.max_tokens": 64, "gen_ai.request.temperature": 0.2,
@@ -159,7 +159,7 @@ describe("wrapAnthropic", () => {
 
     const span = only();
     expect(span.name).toBe(`chat ${MODEL}`);
-    expect(span.status.code).toBe(SpanStatusCode.UNSET);
+    expect(span.status.code).toBe(SpanStatusCode.OK);
     expect(span.attributes).toMatchObject({
       "gen_ai.request.model": MODEL, "gen_ai.response.model": MODEL, "gen_ai.response.id": "msg_1",
       "gen_ai.response.finish_reasons": ["end_turn"],
@@ -781,7 +781,7 @@ describe("wrapAnthropic", () => {
       collected += step.value;
     }
     expect(collected).toBe(sse);
-    expect(only().status.code).toBe(SpanStatusCode.UNSET);
+    expect(only().status.code).toBe(SpanStatusCode.OK);
     expect(only().attributes["gen_ai.usage.output_tokens"]).toBe(12);
 
     exporter.reset();
@@ -1175,7 +1175,7 @@ describe("modelCall and toolCall", () => {
     expect(bufferedErr!.events).toEqual([]);
     expect(sseErr!.status).toEqual({ code: SpanStatusCode.ERROR, message: "overloaded_error" });
     expect(sseErr!.attributes["gen_ai.usage.input_tokens"]).toBe(100);
-    expect(recovered!.status.code).toBe(SpanStatusCode.UNSET);
+    expect(recovered!.status.code).toBe(SpanStatusCode.OK);
     expect(recovered!.attributes["gen_ai.usage.output_tokens"]).toBe(12);
     expect(thrownErr!.status).toEqual({ code: SpanStatusCode.ERROR, message: "Error" });
     expect(thrownErr!.events.map((e) => e.name)).toEqual(["exception"]);
@@ -1310,7 +1310,7 @@ describe("modelCall and toolCall", () => {
     const errTool = aq.toolCall("ping", {});
     errTool.end(new Error("explicit manual failure"));
     const [mClean, tClean, tErr] = ours();
-    expect(mClean!.status.code).toBe(SpanStatusCode.UNSET);
+    expect(mClean!.status.code).toBe(SpanStatusCode.OK);
     expect(tClean!.status.code).toBe(SpanStatusCode.UNSET);
     expect(tErr!.status).toEqual({ code: SpanStatusCode.ERROR, message: "Error" });
   });
@@ -1587,5 +1587,136 @@ describe("modelCall and toolCall", () => {
       { role: "user", parts: [{ type: "text", content: "ok" }] },
     ]);
     expect(span.attributes["aq.content.not_recorded"]).toBe('{"other":1}');
+  });
+});
+
+// Humax OS reads a request as delivered only when its span ends with status OK.
+describe("the status of a model call", () => {
+  const { UNSET, OK, ERROR } = SpanStatusCode;
+  const TEXT = [{ type: "text", text: "Category: travel" }];
+  const TOOL = [{ type: "tool_use", id: "toolu_1", name: "lookup", input: {} }];
+  const endsWith = (stop: string) => EVENTS.map((event) =>
+    (event.type === "message_delta" ? { ...event, delta: { stop_reason: stop, stop_sequence: null } } : event));
+
+  it.each(["end_turn", "stop_sequence"])("is OK for an answer that stopped with %s", async (stop) => {
+    const body = { ...message(), stop_reason: stop };
+    await aq.wrapAnthropic(sdkClient({ body })).messages.create(PARAMS);
+    aq.modelCall(PARAMS, (call) => call.response(body));
+    expect(ours().map((span) => span.status)).toEqual([{ code: OK }, { code: OK }]);
+  });
+
+  it.each([
+    ["tool_use", TOOL], ["tool_use", [...TEXT, ...TOOL]], ["pause_turn", TEXT], ["refusal", TEXT], ["max_tokens", TEXT],
+    ["model_context_window_exceeded", TEXT], ["a_new_reason", TEXT], [null, TEXT],
+  ])("stays unset for an answer that stopped with %s", async (stop, blocks) => {
+    const body = { ...message(), stop_reason: stop, content: blocks };
+    await aq.wrapAnthropic(sdkClient({ body })).messages.create(PARAMS);
+    aq.modelCall(PARAMS, (call) => call.response(body));
+    expect(ours().map((span) => span.status.code)).toEqual([UNSET, UNSET]);
+  });
+
+  /** An SDK client that streams `list`. After an event of type `until` the stream stays open until it is aborted. */
+  const streaming = (list: typeof EVENTS, until?: string): Anthropic => {
+    const fetch = async (_url: unknown, init: RequestInit) => new Response(new ReadableStream({
+      start(ctrl) {
+        for (const event of list) {
+          ctrl.enqueue(new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
+          if (event.type !== until) continue;
+          init.signal!.addEventListener("abort", () => ctrl.error(new DOMException("Aborted", "AbortError")));
+          return;
+        }
+        ctrl.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+    return aq.wrapAnthropic(new Anthropic({ apiKey: "not-a-real-key", maxRetries: 0, fetch: fetch as any }));
+  };
+
+  // Each form reads `list` to its end, or up to the first event of type `until`.
+  type Read = (list: typeof EVENTS, until?: string) => Promise<void>;
+  const forms: Array<[string, Read]> = [
+    ["create", async (list, until) => {
+      const stream = await streaming(list, until).messages.create({ ...PARAMS, stream: true });
+      for await (const event of stream) if (event.type === until) break;
+    }],
+    ["the stream helper", async (list, until) => {
+      const stream = streaming(list, until).messages.stream(PARAMS);
+      // The helper reads in the background, and refuses an answer that is not whole.
+      const read = async () => { for await (const event of stream) if (event.type === until) break; };
+      await read().catch(() => undefined);
+      await stream.done().catch(() => undefined);
+    }],
+    ["the response body", async (list, until) => {
+      const lines = list.map((event) => `data: ${JSON.stringify(event)}\n\n`);
+      const client = fakeClient(() => Object.assign(Promise.resolve(), {
+        _responseProps: async () => ({ response: new Response(new ReadableStream({
+          pull(ctrl) {
+            const line = lines.shift();
+            if (line) ctrl.enqueue(new TextEncoder().encode(line));
+            else ctrl.close();
+          },
+        }, { highWaterMark: 0 })) }),
+      }));
+      const props = await aq.wrapAnthropic(client).messages.create({ ...PARAMS, stream: true })._responseProps();
+      const reader = props.response.body.getReader();
+      for (const event of list) {
+        await reader.read();
+        if (event.type === until) return reader.cancel();
+      }
+      await reader.read();
+    }],
+    ["modelCall", async (list, until) => {
+      const end = list.findIndex((event) => event.type === until);
+      aq.modelCall(PARAMS, (call) => list.slice(0, end < 0 ? undefined : end + 1).forEach((event) => call.event(event)));
+    }],
+  ];
+
+  describe.each(forms)("of a stream read through %s", (_name, read) => {
+    it("is OK when a finished answer arrived whole", async () => {
+      await read(EVENTS);
+      expect(only().status).toEqual({ code: OK });
+    });
+
+    it.each(["tool_use", "max_tokens"])("stays unset when the whole answer stopped with %s", async (stop) => {
+      await read(endsWith(stop));
+      expect(only().status.code).toBe(UNSET);
+    });
+
+    it.each(["message_start", "content_block_delta", "message_delta"])("stays unset when closed at %s", async (until) => {
+      await read(EVENTS, until);
+      expect(only().status.code).toBe(UNSET);
+    });
+
+    it("stays unset when the stream ends without message_stop", async () => {
+      await read(EVENTS.slice(0, -1));
+      expect(only().status.code).toBe(UNSET);
+    });
+
+    it("is an error when an error event follows the stop reason", async () => {
+      const error = { type: "error", error: { type: "overloaded_error", message: "Overloaded" } };
+      await read([...EVENTS.slice(0, -1), error]).catch(() => undefined);
+      expect(only().status.code).toBe(ERROR);
+    });
+  });
+
+  it("is an error when a stream breaks off after the stop reason", async () => {
+    const boom = new Error("connection lost");
+    const client = aq.wrapAnthropic(fakeClient(async () => events(EVENTS.slice(0, -1), boom)));
+    const stream = await client.messages.create({ ...PARAMS, stream: true });
+    await expect((async () => { for await (const event of stream) void event; })()).rejects.toBe(boom);
+    expect(only().status).toEqual({ code: ERROR, message: "Error" });
+  });
+
+  it("keeps a status that is already set", () => {
+    aq.modelCall(PARAMS, (call) => {
+      trace.getActiveSpan()!.setStatus({ code: ERROR, message: "Refused by our own check" });
+      call.response(message());
+    });
+    expect(only().status).toEqual({ code: ERROR, message: "Refused by our own check" });
+  });
+
+  it("stays unset when the answer cannot be read", () => {
+    const body = { ...message(), get usage() { throw new Error("no usage"); } };
+    aq.modelCall(PARAMS, (call) => call.response(body));
+    expect(only().status.code).toBe(UNSET);
   });
 });

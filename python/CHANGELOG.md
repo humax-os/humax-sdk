@@ -2,6 +2,10 @@
 
 All notable changes to `humax-sdk` are recorded here.
 
+## Unreleased
+
+- **"Not enough questions" in the task verdict:** When a share is at or above its level and only its 95% lower bound is under it, `humax gate` and `humax eval run --task` now print "below, not enough questions" instead of "below" for that row, its slice and the verdict. The exit code stays `1`. It needs a Humax OS server that sends `too_few_questions` with the verdict. With an older server the text stays as it was.
+
 ## 0.1.4
 
 - **`init(only_own_spans=True)`:** Sends only the spans that `humax_sdk` and `humax_overrides` make, instead of every OpenTelemetry span of the process. `HUMAX_ONLY_OWN_SPANS` (or `AQ_ONLY_OWN_SPANS`) set to `1`, `true`, `yes` or `on` does the same. The framework spans of `instrument()` are left out too, because OpenInference makes them. A span whose maker cannot be read is not sent. Other exporters on the same tracer provider still get every span. A later `init` without the argument keeps the setting. Without it, nothing changes.

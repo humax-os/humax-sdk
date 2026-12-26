@@ -1,4 +1,4 @@
-import { context, propagation, SpanStatusCode, trace } from "@opentelemetry/api";
+import { context, propagation, SpanStatusCode, trace, type Span } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -193,6 +193,145 @@ describe("spans", () => {
     expect(() => aq.span("end-sync-err", () => { throw callerErr; })).toThrow(callerErr);
     await expect(aq.span("end-async-err", async () => { throw callerErr; })).rejects.toBe(callerErr);
     vi.restoreAllMocks();
+  });
+});
+
+// Humax OS reads a request as delivered only when its root span ends with status OK. The rule is the Python SDK's.
+describe("the status of a block", () => {
+  const { UNSET, OK, ERROR } = SpanStatusCode;
+  const boom = new Error("model timed out");
+  const wait = () => new Promise((resolve) => setTimeout(resolve, 1));
+  let exporter: InMemorySpanExporter;
+  beforeEach(() => { exporter = memory(); });
+  const statuses = () => Object.fromEntries(exporter.getFinishedSpans().map((s) => [s.name, s.status]));
+
+  // Each form runs `body` as the block of a span named "block".
+  type Body = (s: Span) => void;
+  const forms: Array<[string, (body: Body) => unknown]> = [
+    ["span, sync", (body) => aq.span("block", (s) => { body(s); return 1; })],
+    ["span, async", (body) => aq.span("block", async (s) => { await wait(); body(s); return 1; })],
+    ["traced, sync", (body) => aq.traced(() => { body(trace.getActiveSpan()!); return 1; }, { name: "block" })()],
+    ["traced, async", (body) => aq.traced(async () => {
+      await wait();
+      body(trace.getActiveSpan()!);
+      return 1;
+    }, { name: "block" })()],
+  ];
+
+  describe.each(forms)("%s", (_name, run) => {
+    it("is OK when it ends normally", async () => {
+      expect(await run(() => {})).toBe(1);
+      expect(statuses()).toEqual({ block: { code: OK } });
+    });
+
+    it("is an error when it throws", async () => {
+      await expect((async () => run(() => { throw boom; }))()).rejects.toBe(boom);
+      expect(statuses()).toEqual({ block: { code: ERROR, message: "model timed out" } });
+    });
+
+    it.each([{ code: ERROR, message: "no answer" }, { code: OK, message: "fine" }])("keeps the status %j", async (status) => {
+      await run((s) => { s.setStatus(status); });
+      const kept = exporter.getFinishedSpans()[0]!.status;
+      expect(kept.code).toBe(status.code);
+      if (status.code === ERROR) expect(kept.message).toBe("no answer");
+    });
+
+    it("stays unset when it recorded an exception", async () => {
+      await run((s) => s.recordException(boom));
+      expect(statuses()).toEqual({ block: { code: UNSET } });
+    });
+
+    it("stays unset when it holds a span that threw", async () => {
+      await run(() => { try { aq.span("child", () => { throw boom; }); } catch { /* handled */ } });
+      expect(statuses()).toMatchObject({ child: { code: ERROR }, block: { code: UNSET } });
+    });
+
+    it("stays unset when it ended the span itself", async () => {
+      await run((s) => s.end());
+      expect(statuses()).toEqual({ block: { code: UNSET } });
+    });
+  });
+
+  it("stays unset around an async child that rejected, set ERROR, or recorded an exception", async () => {
+    const children: Array<(s: Span) => Promise<void>> = [
+      async () => { await wait(); throw boom; },
+      async (s) => { await wait(); s.setStatus({ code: ERROR }); },
+      async (s) => { await wait(); s.recordException(boom); },
+    ];
+    for (const child of children) {
+      exporter.reset();
+      await aq.span("root", () => aq.span("middle", async () => { await aq.span("child", child).catch(() => undefined); }));
+      expect(statuses()).toMatchObject({ middle: { code: UNSET }, root: { code: UNSET } });
+    }
+  });
+
+  it("does not carry a failure to a span beside it or after it", async () => {
+    await aq.span("root", async () => {
+      await Promise.all([
+        aq.span("bad", async () => { await wait(); throw boom; }).catch(() => undefined),
+        aq.span("beside", async () => { await wait(); await wait(); }),
+      ]);
+    });
+    aq.span("next", () => 1);
+    expect(statuses()).toMatchObject({ bad: { code: ERROR }, beside: { code: OK }, root: { code: UNSET }, next: { code: OK } });
+  });
+
+  it("sees a failed child without a context manager", async () => {
+    context.disable();
+    await aq.span("root", async () => { await wait(); await aq.span("child", async () => { throw boom; }).catch(() => undefined); });
+    expect(statuses()).toMatchObject({ child: { code: ERROR }, root: { code: UNSET } });
+  });
+
+  it("stays unset for a result whose work runs after the span", async () => {
+    const lazy: Array<() => unknown> = [
+      function* () { yield 1; },
+      async function* () { yield 1; },
+      () => new ReadableStream(),
+      () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+    ];
+    for (const fn of lazy) {
+      exporter.reset();
+      aq.traced(fn, { name: "traced" })();
+      aq.span("span", fn);
+      expect(statuses()).toEqual({ traced: { code: UNSET }, span: { code: UNSET } });
+    }
+    exporter.reset();
+    expect(aq.span("list", () => [1, 2])).toEqual([1, 2]);
+    expect(statuses()).toEqual({ list: { code: OK } });
+  });
+
+  it("returns a result that cannot be inspected, without a status", () => {
+    const odd = { get [Symbol.asyncIterator]() { throw new Error("no"); } };
+    expect(aq.span("odd", () => odd)).toBe(odd);
+    expect(statuses()).toEqual({ odd: { code: UNSET } });
+  });
+
+  it("leaves a span without a readable status alone", async () => {
+    const setStatus = vi.fn();
+    const bare = { setStatus, end: vi.fn(), isRecording: () => true };
+    vi.spyOn(trace, "getTracer").mockReturnValue({
+      startActiveSpan: (_name: string, _options: unknown, fn: (s: unknown) => unknown) => fn(bare),
+    } as any);
+    expect(aq.span("bare", () => 1)).toBe(1);
+    expect(await aq.span("bare", async () => 2)).toBe(2);
+    expect(setStatus).not.toHaveBeenCalled();
+    expect(bare.end).toHaveBeenCalledTimes(2);
+    vi.restoreAllMocks();
+  });
+
+  it("makes no span while tracing is disabled", async () => {
+    vi.stubEnv("HUMAX_TRACING_DISABLED", "1");
+    expect(aq.span("off", () => 1)).toBe(1);
+    expect(await aq.traced(async () => 2)()).toBe(2);
+    vi.unstubAllEnvs();
+    expect(exporter.getFinishedSpans()).toEqual([]);
+  });
+
+  it.each([["end_turn", OK], ["tool_use", UNSET]])("is OK around a Claude call that stopped with %s", async (stop, code) => {
+    const answer = { id: "msg_1", model: "claude-sonnet-4-6", stop_reason: stop, content: [{ type: "text", text: "Paid." }] };
+    const client = aq.wrapAnthropic({ messages: { create: async (_params: any) => answer } });
+    await aq.span("request", () => client.messages.create({ model: "claude-sonnet-4-6", messages: [] }));
+    expect(statuses()).toEqual({ "chat claude-sonnet-4-6": { code }, request: { code: OK } });
   });
 });
 

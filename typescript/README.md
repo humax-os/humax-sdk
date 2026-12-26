@@ -23,8 +23,8 @@ If you are working from source or installing in an air-gapped environment:
 ```bash
 npm ci
 npm run build
-npm pack   # creates humax-os-sdk-0.1.4.tgz
-npm install ./humax-os-sdk-0.1.4.tgz
+npm pack   # creates humax-os-sdk-0.1.5.tgz
+npm install ./humax-os-sdk-0.1.5.tgz
 ```
 
 Import and CLI:
@@ -178,7 +178,17 @@ await humax.span("lookup", { tier: "gold" }, async (s) => {
 ```
 
 `span` works with sync and async functions. An error inside is recorded on the
-span and thrown again. If your program already registered an OpenTelemetry
+span and thrown again.
+
+`span` and `traced` end their span with status OK when the block ends normally,
+and with status ERROR when it throws or rejects. A status you set in the block
+is kept. A block that recorded an exception, or holds a span of `span` or
+`traced` that failed, is not marked OK. Neither is a function that returns a
+generator, an async iterator or a stream, because the span ends before that work
+runs. Humax OS counts a request as delivered only when its root span and the
+span that holds its answer end with status OK.
+
+If your program already registered an OpenTelemetry
 tracer provider, `init` adds the Humax OS exporter to it. If that cannot be done,
 call `init` with `traces: false` and add `humax.spanProcessor(config)` to your
 provider's `spanProcessors`. Await `humax.flush()` at the end of a short script.
@@ -501,7 +511,9 @@ Exit codes:
 Ctrl-C and SIGTERM cancel an experiment started by the CLI in Humax OS (they do
 not cancel an existing run inspected with `humax-js gate --experiment`). Only a
 regression (including `--fail-on-slice`), a `--development-must-pass` failure,
-or a below-bar `--task` verdict exits 1.
+or a below-bar `--task` verdict exits 1. When too few questions are all that
+keeps that verdict `below`, the output says "not enough questions" and the exit
+code is still 1.
 
 Use repeats of 3 or more in CI. A baseline of 20 rows with one attempt each is
 noisy: the same agent can score 40% and 60% on two runs, and a clearly worse

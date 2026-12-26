@@ -2,9 +2,10 @@
 
 All notable changes to `humax-overrides` are recorded here.
 
-## Unreleased
+## 0.1.3
 
 - **Tracing kill switch:** Setting `HUMAX_TRACING_DISABLED` (or legacy `AQ_TRACING_DISABLED`) to `1`, `true`, `yes`, or `on` (case-insensitive) skips OpenTelemetry span creation and span attribute writes across `anthropic.wrap()`, `anthropic.run()`, `model_call()`, `tool_call()`, `CallReceipts`, `record_span_attributes()`, `Skill.load()`, `fail_open`, `openai_agents`, and `strands` without altering calls, routing, or receipts. Added `ENV_TRACING_DISABLED` and `tracing_disabled()`.
+- **A finished Claude answer ends with status OK:** `anthropic.wrap()` and `model_call()` now end the span with OpenTelemetry status OK when the stop reason is `end_turn` or `stop_sequence`, so Humax OS reads a request traced only by the wrapper as delivered. The same holds for a stream read to its end and for a batch result that succeeded. Any other stop reason, such as `tool_use`, `pause_turn`, `refusal` or `max_tokens`, leaves the status unset, as before. So does a stream that was closed before its answer was complete or that broke off, and a response the wrapper could not read. A call that raised still ends with ERROR, and a status that is already set is kept.
 
 ## 0.1.2
 
