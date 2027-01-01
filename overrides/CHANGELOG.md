@@ -2,6 +2,11 @@
 
 All notable changes to `humax-overrides` are recorded here.
 
+## 0.1.4
+
+- **Reasoning effort on the newest Claude models:** `reasoning_effort` now works for Claude Sonnet 5.6, Opus 5.6, Fable 5.2 and Mythos 5.2, by their Bedrock names, and by their Claude API and Vertex AI names with `provider="anthropic"` or the Anthropic wrapper. Before, it was refused with "does not support reasoning_effort".
+- **Fail-open transports:** Removed the undocumented attribute `core.last_route`. `on_route` and `get_route_metadata()` give the same event.
+
 ## 0.1.3
 
 - **Tracing kill switch:** Setting `HUMAX_TRACING_DISABLED` (or legacy `AQ_TRACING_DISABLED`) to `1`, `true`, `yes`, or `on` (case-insensitive) skips OpenTelemetry span creation and span attribute writes across `anthropic.wrap()`, `anthropic.run()`, `model_call()`, `tool_call()`, `CallReceipts`, `record_span_attributes()`, `Skill.load()`, `fail_open`, `openai_agents`, and `strands` without altering calls, routing, or receipts. Added `ENV_TRACING_DISABLED` and `tracing_disabled()`.

@@ -379,7 +379,7 @@ class _FailOpenCore:
         self.proxy_base_url, self.local_off = _resolve_proxy_config(proxy_base_url, env)
         self.direct_base_url = direct_base_url.strip() if isinstance(direct_base_url, str) and direct_base_url.strip() else None
         self.connect_timeout_s, self.header_timeout_s = float(connect_timeout_s), (float(header_timeout_s) if header_timeout_s is not None else None)
-        self.proxy_headers, self.on_route, self.span, self.last_route = (dict(proxy_headers) if proxy_headers else {}), on_route, span, None
+        self.proxy_headers, self.on_route, self.span = (dict(proxy_headers) if proxy_headers else {}), on_route, span
         self.breaker = breaker or (get_circuit_breaker(self.proxy_base_url, failure_threshold=failure_threshold, cooldown_s=cooldown_s, clock=clock)
                                    if (self.proxy_base_url is not None and not self.local_off) else None)
 
@@ -469,7 +469,6 @@ class _FailOpenCore:
              direct_url: str | None = None, status_code: int | None = None, target_obj: Any = None) -> RouteEvent:
         event = RouteEvent(route_path, fallback_reason, proxy_url, direct_url,
                            self.breaker.state if self.breaker is not None else None, status_code)
-        self.last_route = event
         if (target := _writable_span(self.span)) is not None:
             target.set_attribute(ROUTE_PATH_ATTR, event.route_path)
             if event.fallback_reason is not None:

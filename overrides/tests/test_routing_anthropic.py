@@ -87,9 +87,8 @@ def _stream_events(model: str, text: str = "streamed", *, usage: object = "defau
 
 
 class _FakeStreamCtx:
-    def __init__(self, final_msg, *, is_async: bool = False, on_enter=None, on_exit=None, fail_on_enter: bool = False):
+    def __init__(self, final_msg, *, on_enter=None, on_exit=None, fail_on_enter: bool = False):
         self._final = final_msg
-        self._is_async = is_async
         self._on_enter = on_enter
         self._on_exit = on_exit
         self._fail_on_enter = fail_on_enter
@@ -226,7 +225,7 @@ class _FakeMessages:
     def stream(self, **params):
         step = self._next(params)
         msg = self._build_message(params, step)
-        return _FakeStreamCtx(msg, is_async=self._owner.is_async, on_enter=step.get("on_enter"),
+        return _FakeStreamCtx(msg, on_enter=step.get("on_enter"),
                               on_exit=step.get("on_exit"), fail_on_enter=bool(step.get("fail_on_enter")))
 
 
@@ -906,7 +905,7 @@ def test_stepdown_warmup_midflight_concurrent_async_and_threads(monkeypatch):
                 if tag == "second-cheap":
                     second_finished.set()
 
-            return _FakeStreamCtx(msg, is_async=True, on_enter=_enter, on_exit=_exit)
+            return _FakeStreamCtx(msg, on_enter=_enter, on_exit=_exit)
 
     conc_receipts = CallReceipts()
 

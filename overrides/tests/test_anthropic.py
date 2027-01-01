@@ -357,7 +357,8 @@ def test_overrides_are_checked_like_every_other_adapter(tracing):
 def test_reasoning_effort_per_claude_model_name():
     adaptive = {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}
     for name in ("claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-5-5", "eu.anthropic.claude-sonnet-4-6",
-                 "claude-opus-4-6@20260205"):
+                 "claude-opus-4-6@20260205", "claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2", "claude-mythos-5-2",
+                 "claude-sonnet-5-6@20261228", "global.anthropic.claude-sonnet-5-6"):
         assert anthropic_reasoning_params(name, "high", max_tokens=1024) == adaptive
     budget = {"thinking": {"type": "enabled", "budget_tokens": 4096}}
     for name in ("claude-sonnet-4-5", "claude-sonnet-4-5-20250929", "claude-sonnet-4-5@20250929",

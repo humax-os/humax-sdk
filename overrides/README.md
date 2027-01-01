@@ -30,7 +30,7 @@ pip install "humax-overrides[anthropic]"      # Anthropic SDK wrapper
 If you are building from source or installing in an air-gapped environment:
 
 ```bash
-pip install ./humax_overrides-0.1.3-py3-none-any.whl
+pip install ./humax_overrides-0.1.4-py3-none-any.whl
 ```
 
 The package has no required dependencies and works completely offline without

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import importlib
 import sys
-import tomllib
 import warnings
 from pathlib import Path
 
@@ -22,6 +21,7 @@ def fresh_aq_overrides():
 
 
 def test_pyproject_name_license_and_packages():
+    tomllib = pytest.importorskip("tomllib")
     data = tomllib.loads((ROOT / "pyproject.toml").read_text())
     project = data["project"]
     assert project["name"] == "humax-overrides"
